@@ -521,21 +521,31 @@ sinc_mono_vari_process (SRC_STATE *state, SRC_DATA *data)
 	return SRC_ERR_NO_ERROR ;
 } /* sinc_mono_vari_process */
 
-static inline void
-calc_output_stereo (SINC_FILTER *filter, int channels, increment_t increment, increment_t start_filter_index, double scale, float * output)
-{	double		fraction, left [2], right [2], icoeff ;
-	increment_t	filter_index, max_filter_index ;
-	int			data_index, coeff_count, indx ;
+/* Integral fixed-point steps retain their fractional phase at every tap.
+** Only the exact fraction conversion moves out of the tap loops; the float
+** coefficient subtraction and double interpolation keep their original order.
+** Constant-specialized entry points share this one filter body.
+*/
+#if defined (_MSC_VER)
+#define SINC_FORCE_INLINE __forceinline
+#define SINC_NOINLINE __declspec(noinline)
+#else
+#define SINC_FORCE_INLINE inline __attribute__((always_inline))
+#define SINC_NOINLINE __attribute__((noinline))
+#endif
 
-	/* Convert input parameters into fixed point. */
-	max_filter_index = int_to_fp (filter->coeff_half_len) ;
+static SINC_FORCE_INLINE void
+calc_output_stereo_impl (SINC_FILTER *filter, int channels, increment_t increment, increment_t start_filter_index, double scale, int coeff_quotient, increment_t coeff_remainder, float * output, int integral_step)
+{	double		fraction, left [2], right [2], icoeff ;
+	increment_t	filter_index ;
+	int			data_index, coeff_count, indx ;
 
 	/* A stereo output has complementary phases within one positive step. */
 	assert (increment > 0 && start_filter_index >= 0 && start_filter_index <= increment) ;
 
 	/* First apply the left half of the filter. */
 	filter_index = start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
+	coeff_count = coeff_quotient - (filter_index > coeff_remainder) ;
 	filter_index = filter_index + coeff_count * increment ;
 	data_index = filter->b_current - channels * coeff_count ;
 
@@ -555,8 +565,9 @@ calc_output_stereo (SINC_FILTER *filter, int channels, increment_t increment, in
 		} ;
 	left [0] = left [1] = 0.0 ;
 	__m128d left_pair = _mm_setzero_pd () ;
+	double left_fraction = fp_to_double (filter_index) ;
 	while (filter_index >= MAKE_INCREMENT_T (0))
-	{	fraction = fp_to_double (filter_index) ;
+	{	fraction = integral_step ? left_fraction : fp_to_double (filter_index) ;
 		indx = fp_to_int (filter_index) ;
 		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
 		__m128d input_pair = _mm_cvtps_pd (_mm_castsi128_ps (_mm_loadl_epi64 ((const __m128i *) (filter->buffer + data_index)))) ;
@@ -570,7 +581,7 @@ calc_output_stereo (SINC_FILTER *filter, int channels, increment_t increment, in
 
 	/* Now apply the right half of the filter. */
 	filter_index = increment - start_filter_index ;
-	coeff_count = (max_filter_index - filter_index) / increment ;
+	coeff_count = coeff_quotient - (filter_index > coeff_remainder) ;
 	filter_index = filter_index + coeff_count * increment ;
 	data_index = filter->b_current + channels * (1 + coeff_count) ;
 
@@ -580,8 +591,9 @@ calc_output_stereo (SINC_FILTER *filter, int channels, increment_t increment, in
 	assert (filter->b_current >= 0 && data_index + 1 < filter->b_len && data_index + 1 < filter->b_end) ;
 	right [0] = right [1] = 0.0 ;
 	__m128d right_pair = _mm_setzero_pd () ;
+	double right_fraction = fp_to_double (filter_index) ;
 	do
-	{	fraction = fp_to_double (filter_index) ;
+	{	fraction = integral_step ? right_fraction : fp_to_double (filter_index) ;
 		indx = fp_to_int (filter_index) ;
 		icoeff = filter->coeffs [indx] + fraction * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
 		__m128d input_pair = _mm_cvtps_pd (_mm_castsi128_ps (_mm_loadl_epi64 ((const __m128i *) (filter->buffer + data_index)))) ;
@@ -597,6 +609,29 @@ calc_output_stereo (SINC_FILTER *filter, int channels, increment_t increment, in
 	for (int ch = 0; ch < 2; ch++)
 		output [ch] = (float) (scale * (left [ch] + right [ch])) ;
 } /* calc_output_stereo */
+
+
+static SINC_NOINLINE void
+calc_output_stereo_integral (SINC_FILTER *filter, int channels, increment_t increment, increment_t start_filter_index, double scale, int coeff_quotient, increment_t coeff_remainder, float *output)
+{	calc_output_stereo_impl (filter, channels, increment, start_filter_index, scale, coeff_quotient, coeff_remainder, output, 1) ;
+}
+
+static SINC_NOINLINE void
+calc_output_stereo_general (SINC_FILTER *filter, int channels, increment_t increment, increment_t start_filter_index, double scale, int coeff_quotient, increment_t coeff_remainder, float *output)
+{	calc_output_stereo_impl (filter, channels, increment, start_filter_index, scale, coeff_quotient, coeff_remainder, output, 0) ;
+}
+
+static SINC_FORCE_INLINE void
+calc_output_stereo (SINC_FILTER *filter, int channels, increment_t increment, increment_t start_filter_index, double scale, int coeff_quotient, increment_t coeff_remainder, float *output)
+{	if (fp_fraction_part (increment) == 0)
+		calc_output_stereo_integral (filter, channels, increment, start_filter_index, scale, coeff_quotient, coeff_remainder, output) ;
+	else
+		calc_output_stereo_general (filter, channels, increment, start_filter_index, scale, coeff_quotient, coeff_remainder, output) ;
+}
+
+
+#undef SINC_FORCE_INLINE
+#undef SINC_NOINLINE
 
 static inline int
 sinc_stereo_samples_in_hand (const SINC_FILTER *filter)
@@ -626,7 +661,8 @@ sinc_stereo_vari_process (SRC_STATE *state, SRC_DATA *data)
 	double		input_index, src_ratio, count, terminate, rem, input_step, scale = 0.0 ;
 	increment_t	increment = 0, start_filter_index ;
 	double		float_increment = 0.0 ;
-	int			half_filter_chan_len, samples_in_hand ;
+	int			half_filter_chan_len, samples_in_hand, coeff_quotient = 0 ;
+	increment_t coeff_remainder = 0 ;
 
 	if (state->private_data == NULL)
 		return SRC_ERR_NO_PRIVATE ;
@@ -694,11 +730,16 @@ sinc_stereo_vari_process (SRC_STATE *state, SRC_DATA *data)
 			float_increment = filter->index_inc * (src_ratio < 1.0 ? src_ratio : 1.0) ;
 			increment = double_to_fp (float_increment) ;
 			scale = float_increment / filter->index_inc ;
+			/* Both complementary phases lie in [0, increment]. */
+			increment_t max_filter_index = int_to_fp (filter->coeff_half_len) ;
+			assert (increment > 0 && max_filter_index >= increment) ;
+			coeff_quotient = max_filter_index / increment ;
+			coeff_remainder = max_filter_index % increment ;
 			} ;
 
 		start_filter_index = double_to_fp (input_index * float_increment) ;
 
-		calc_output_stereo (filter, state->channels, increment, start_filter_index, scale, data->data_out + filter->out_gen) ;
+		calc_output_stereo (filter, state->channels, increment, start_filter_index, scale, coeff_quotient, coeff_remainder, data->data_out + filter->out_gen) ;
 		filter->out_gen += 2 ;
 
 		/* Figure out the next index. */

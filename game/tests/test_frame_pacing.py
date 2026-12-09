@@ -40,6 +40,7 @@ static uint64_t wake_at;
 static int timer_object;
 static int held=1;
 unsigned smt9_game_refresh_hz(void) { return hz; }
+float smt9_game_aspect(void) { return 4.0f/3.0f; }
 uint64_t xbox_ReadTimeStampCounter(void) { uint64_t value=now;now+=7333;return value; }
 void guest_cpu_part(void) { assert(held);held=0;parts++; }
 void guest_cpu_join(void) { assert(!held);now+=366667;held=1;joins++; }

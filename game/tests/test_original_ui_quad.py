@@ -10,9 +10,10 @@ def quad_probe(tmp_path_factory):
     compiler = shutil.which('cl')
     assert compiler, 'requires the existing MSVC environment'
     source = (Path(__file__).resolve().parents[1] / 'src/recomp_manual.c').read_text(encoding='utf-8')
-    helper = source[source.index('static void prepare_original_ui_quad(void)'):source.index('void recomp_call_arguments(uint32_t target)')]
+    helper = source[source.index('enum Smt9UiQuad {'):source.index('void smt9_apply_call_arguments(')]
     program = r'''
 #include <stdint.h>
+#include <xmmintrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +36,7 @@ static void check_dialogue_connector(void) {
     unsigned char original[160];memcpy(original,ram+0x4000,160);
     for(unsigned strip=0;strip<2;strip++) {
         MEM32(g_esp)=strip?0x00105F08:0x00105EEC;MEM32(g_esp+4)=6;MEM32(g_esp+8)=strip*4;MEM32(g_esp+12)=4;
-        prepare_original_ui_quad();
+        prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
         for(unsigned i=0;i<8;i++) {
             float want=aspect==4.0f/3.0f || i>strip*4+3?xy[i][0]:320+(xy[i][0]-320)*((4.0f/3.0f)/aspect);
             assert(MEMF(0x4000+i*20)==want);assert(!memcmp(original+i*20+4,ram+0x4004+i*20,16));
@@ -52,7 +53,7 @@ static void check_speech_anchor(void) {
         MEMF(0x4000)=heads[n];MEMF(0x4004)=150;MEMF(0x4008)=0.5f;
         MEMF(0x5000)=56;MEMF(0x5004)=80;MEMF(0x5008)=1;
         unsigned char original[12],box[12];memcpy(original,ram+0x4000,12);memcpy(box,ram+0x5000,12);
-        prepare_original_speech_anchor();
+        prepare_original_speech_anchor(g_esp);
         assert(!memcmp(original+4,ram+0x4004,8) && !memcmp(box,ram+0x5000,12));
         if(c==4)assert(!memcmp(original,ram+0x4000,12));
         else for(unsigned t=0;t<3;t++) {
@@ -77,7 +78,7 @@ static void check(float left,float top,float width,float height,int fullscreen) 
         MEM32(v+8)=0x3f000000+i;MEM32(v+12)=0x3f800000;MEM32(v+16)=0xfcffffff-i;
     }
     unsigned char before[80];memcpy(before,ram+0x4000,sizeof before);
-    prepare_original_ui_quad();
+    prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
     if(fullscreen || aspect==4.0f/3.0f)assert(!memcmp(before,ram+0x4000,sizeof before));
     else for(unsigned i=0;i<4;i++) {
         float original;memcpy(&original,before+i*20,4);
@@ -94,7 +95,7 @@ static void check_rgb(float width,int active) {
         MEM32(vertex+8)=0x3f000000+i;MEM32(vertex+12)=0x3f800000;MEM32(vertex+16)=0xff60d060+i;
     }
     unsigned char before[80];memcpy(before,ram+0x4000,sizeof before);
-    prepare_original_ui_quad();
+    prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
     if(aspect==4.0f/3.0f || !active)assert(!memcmp(before,ram+0x4000,sizeof before));
     else for(unsigned i=0;i<4;i++)assert(MEMF(0x4000+i*20)==320+(x[i]-320)*((4.0f/3.0f)/aspect));
     for(unsigned i=0;i<4;i++)assert(!memcmp(before+i*20+4,ram+0x4000+i*20+4,16));
@@ -109,10 +110,32 @@ static void check_menu_color(uint32_t caller,unsigned primitive,unsigned count,u
     if(caller==0x001482D5){g_ebx=0x2000;MEM32(g_ebx+0x18)=0x4000;MEM32(g_esp+8)=0;MEM32(g_esp+12)=count;}
     if(caller==0x000F4F82){MEM32(g_esi+8)=0x3000;MEM32(0x3004)=0x4000;MEM32(g_esp+8)=0;MEM32(g_esp+12)=count;}
     unsigned char before[6*28];memcpy(before,ram+0x4000,count*stride);
-    prepare_original_ui_quad();
+    prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
     if(aspect==4.0f/3.0f || !active)assert(!memcmp(before,ram+0x4000,count*stride));
     else for(unsigned i=0;i<count;i++)assert(MEMF(0x4000+i*stride)==320+(x[i]-320)*((4.0f/3.0f)/aspect));
     for(unsigned i=0;i<count;i++)assert(!memcmp(before+i*stride+4,ram+0x4000+i*stride+4,stride-4));
+}
+static void check_street_backdrop_grid(void) {
+    enum { count = 9600, stride = 28, buffer = 0x4000 };
+    static unsigned char expected[count * stride];
+    const float coordinates[] = {-0.0f, 0.00012345f, -0.00012345f, 0.375f, 320.0f, 639.75f};
+    memset(ram, 0, sizeof ram);
+    MEM32(g_esp) = 0x000F559C;
+    MEM32(g_esp+12) = count;
+    MEM32(g_esi+8) = 0x3000;
+    MEM32(0x3004) = buffer;
+    memset(ram+buffer, 0x59, sizeof expected);
+    for (unsigned i=0; i<count; i++)
+        MEMF(buffer+i*stride) = coordinates[i % (sizeof coordinates / sizeof *coordinates)];
+    memcpy(expected, ram+buffer, sizeof expected);
+    if (aspect != 4.0f/3.0f) {
+        for (unsigned i=0; i<count; i++) {
+            float x = 320.0f + (MEMF(buffer+i*stride)-320.0f)*((4.0f/3.0f)/aspect);
+            memcpy(expected+i*stride, &x, sizeof x);
+        }
+    }
+    prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
+    assert(!memcmp(ram+buffer, expected, sizeof expected));
 }
 static void check_portrait_strip(float left,float top,float height) {
     memset(ram,0,sizeof ram);MEM32(g_esp)=0x001452C5;
@@ -125,7 +148,7 @@ static void check_portrait_strip(float left,float top,float height) {
         for(unsigned offset=8;offset<28;offset+=4)MEM32(vertex+offset)=0x3f000000+i+offset;
     }
     unsigned char before[22*28];memcpy(before,ram+0x4000,sizeof before);
-    prepare_original_ui_quad();
+    prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
     for(unsigned i=0;i<22;i++) {
         float x;memcpy(&x,before+i*28,4);
         assert(MEMF(0x4000+i*28)==320+(x-320)*((4.0f/3.0f)/aspect));
@@ -145,7 +168,7 @@ static void check_original_backdrop_strip(void) {
             for(unsigned offset=8;offset<28;offset+=4)MEM32(v+offset)=0x3f000000+i+offset;
         }
         unsigned char before[22*28];memcpy(before,ram+0x4000,sizeof before);
-        prepare_original_ui_quad();assert(!memcmp(before,ram+0x4000,sizeof before));
+        prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);assert(!memcmp(before,ram+0x4000,sizeof before));
     }
 }
 static void check_settled_portrait(float width,float height,int fullscreen) {
@@ -162,7 +185,7 @@ static void check_settled_portrait(float width,float height,int fullscreen) {
         MEMF(v+20)=i&1?1:0;MEMF(v+24)=i&2?1:0;
     }
     unsigned char before[112];memcpy(before,ram+0x4000,sizeof before);
-    prepare_original_ui_quad();
+    prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
     float factor=(4.0f/3.0f)/aspect;
     for(unsigned i=0;i<4;i++) {
         unsigned v=0x4000+i*28;
@@ -198,7 +221,7 @@ static void check_original_backdrop_tiles(void) {
             MEMF(v+20)=i&1?(width-1)/(texture_width-1):0;MEMF(v+24)=i&2?479.0f/511:0;
         }
         unsigned char before[112];memcpy(before,ram+0x4000,sizeof before);
-        prepare_original_ui_quad();
+        prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
         /* Each original tile must keep its screen extent and UVs so the
          * complete background reaches both selected-aspect screen edges. */
         assert(!memcmp(before,ram+0x4000,sizeof before));
@@ -230,7 +253,7 @@ static void check_status_backdrop_tiles(void) {
         }
         unsigned char original[112];
         memcpy(original,ram+0x4000,sizeof original);
-        prepare_original_ui_quad();
+        prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
         for(unsigned i=0;i<4;++i) {
             unsigned v=0x4000+i*28;
             float x=bounds[kind][u_right[i]];
@@ -261,7 +284,7 @@ static void check_original_title_tiles(void) {
             MEMF(v+20)=i&1?(tile?127:511)/511.0f:0;MEMF(v+24)=i&2?479/511.0f:0;
         }
         unsigned char before[112];memcpy(before,ram+0x4000,sizeof before);
-        prepare_original_ui_quad();
+        prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
         assert(!memcmp(before,ram+0x4000,sizeof before));
     }
     /* Press Start remains proportional and uses the accepted title anchor. */
@@ -276,7 +299,7 @@ static void check_original_title_tiles(void) {
         unsigned v=0x4000+i*28;MEMF(v)=65+(i&1?256:0);MEMF(v+4)=250+(i&2?24:0);
         MEMF(v+20)=(128+(i&1?255:0))/511.0f;MEMF(v+24)=(64+(i&2?23:0))/511.0f;
     }
-    prepare_original_ui_quad();
+    prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
     for(unsigned i=0;i<4;i++) {
         float original=65+(i&1?256:0),factor=(4.0f/3.0f)/aspect;
         assert(MEMF(0x4000+i*28)==NINE_TITLE_UI_ORIGIN+(original-NINE_TITLE_UI_ORIGIN)*factor);
@@ -296,7 +319,7 @@ static void check_original_endchar_portrait(void) {
         MEMF(v+20)=(i&1?487.0f:128.0f)/511;MEMF(v+24)=i&2?1:0;
     }
     unsigned char before[112];memcpy(before,ram+0x4000,sizeof before);
-    prepare_original_ui_quad();
+    prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
     assert(fabsf((MEMF(0x401c)-MEMF(0x4000))*aspect-360*(4.0f/3.0f))<0.0001f);
     for(unsigned i=0;i<4;i++) {
         unsigned v=0x4000+i*28;
@@ -310,7 +333,7 @@ static void check_preview(uint32_t caller,int active) {
     memset(ram,0,sizeof ram);MEM32(g_esp)=caller;MEM32(g_esp+4)=0x4000;
     uint32_t original[6]={208,88,144,288,0x3e800000,0x3f800000};
     memcpy(ram+0x4000,original,sizeof original);
-    prepare_original_preview_viewport();
+    prepare_original_preview_viewport(g_esp);
     if(aspect==4.0f/3.0f || !active)assert(!memcmp(ram+0x4000,original,sizeof original));
     else {
         /* At 1280x720 the original panel is x448..712. The preview's
@@ -326,20 +349,20 @@ static void check_status_preview(void) {
     for(unsigned frame=0;frame<120;frame++) {
         memset(ram,0,sizeof ram);MEM32(g_esp)=0x001427E9;MEM32(g_esp+4)=0x4000;
         memcpy(ram+0x4000,original,sizeof original);
-        prepare_original_preview_viewport();
+        prepare_original_preview_viewport(g_esp);
         float effect_center=MEM32(0x4000)+MEM32(0x4008)*0.5f;
         /* Body c36 and fixed-function animated effects share this preview. */
         MEM32(g_esp)=0x001427AE;MEM32(g_esp+4)=0x5000;
         MEMF(0x5000)=144;MEMF(0x5004)=176;
         MEMF(g_esp+8)=184.0f/168;MEMF(g_esp+12)=84;
-        prepare_original_preview_projection();
+        prepare_original_preview_projection(g_esp);
         assert(fabsf(effect_center-MEMF(0x5000))<0.001f);
         assert(fabsf(MEM32(0x4008)-168*factor)<0.001f);
         assert(MEM32(0x4004)==84 && !memcmp(ram+0x400c,original+3,12));
         if(aspect==4.0f/3.0f)assert(!memcmp(ram+0x4000,original,sizeof original));
         MEM32(g_esp)=0x00142A5A;MEM32(g_esp+4)=0x4000;
         uint32_t scene[6]={0,0,640,480,0,0x3f800000};
-        memcpy(ram+0x4000,scene,sizeof scene);prepare_original_preview_viewport();
+        memcpy(ram+0x4000,scene,sizeof scene);prepare_original_preview_viewport(g_esp);
         assert(!memcmp(ram+0x4000,scene,sizeof scene));
     }
 }
@@ -347,7 +370,7 @@ static void check_projection(uint32_t caller,int active,float x,float y,float ra
     memset(ram,0,sizeof ram);MEM32(g_esp)=caller;MEM32(g_esp+4)=0x4000;
     MEMF(g_esp+8)=ratio;MEMF(g_esp+12)=scale;
     MEMF(0x4000)=x;MEMF(0x4004)=y;MEM32(0x4008)=0x3f000000;
-    prepare_original_preview_projection();
+    prepare_original_preview_projection(g_esp);
     float factor=(4.0f/3.0f)/aspect;
     int appearance=active && caller!=0x001427AE && caller!=0x0010DFFF;
     if(!active || aspect==4.0f/3.0f)assert(MEMF(0x4000)==x);
@@ -373,7 +396,7 @@ static void check_sword_preview(void) {
     for(unsigned mode=0;mode<3;mode++) {
         aspect=mode==1?4.0f/3.0f:selected;
         for(unsigned frame=0;frame<120;frame++) {
-            prepare_original_preview_viewport();
+            prepare_original_preview_viewport(g_esp);
             float factor=(4.0f/3.0f)/aspect;
             assert(MEM32(0x00333FD0)==(uint32_t)(320+(200-320)*factor+0.5f));
             assert(MEM32(0x00333FD8)==(uint32_t)(112*factor+0.5f));
@@ -385,7 +408,7 @@ static void check_sword_preview(void) {
     }
     aspect=selected;MEM32(g_esp+4)=0x00333FE8;
     uint32_t full[6]={0,0,640,480,0,0x3f800000};memcpy(ram+0x00333FE8,full,sizeof full);
-    prepare_original_preview_viewport();assert(!memcmp(ram+0x00333FE8,full,sizeof full));
+    prepare_original_preview_viewport(g_esp);assert(!memcmp(ram+0x00333FE8,full,sizeof full));
 }
 static void check_window_transition(void) {
     memset(ram,0,sizeof ram);g_ecx=0x2000;
@@ -414,7 +437,7 @@ static void check_item_icons(void) {
             for(unsigned offset=8;offset<28;offset+=4)MEM32(vertex+offset)=0x3f000000+i+offset;
         }
         unsigned char before[112];memcpy(before,ram+0x4000,sizeof before);
-        prepare_original_ui_quad();
+        prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
         float factor=(4.0f/3.0f)/aspect;
         float panel_left=320+(208-320)*factor,text_left=320+(248-320)*factor;
         for(unsigned i=0;i<4;i++) {
@@ -439,7 +462,7 @@ static void check_font_up(void) {
             MEMF(v+20)=(float)(i&1?48:32)/512;MEMF(v+24)=(float)(i&2?80:64)/512;
         }
         unsigned char before[112];memcpy(before,ram+0x4000,sizeof before);
-        prepare_original_ui_quad();
+        prepare_original_ui_quad(g_esp, g_ebx, g_esi, g_edi, g_ebp);
         float factor=(4.0f/3.0f)/aspect;
         unsigned selected_scale=!style && language?scale:1;
         float inset=0.5f/(512*selected_scale),trim=(style?1.0f:0.0f)/512+inset;
@@ -462,6 +485,7 @@ int main(int argc,char **argv) {
     check(0,0,640,480,1);check(-0.5f,-0.5f,640,480,1);
     check(12,285,224,40,0);check(12,0,100,480,0);
     check_rgb(0,1);check_rgb(0.5f,1);check_rgb(32,1);check_rgb(80,1);check_rgb(127.5f,1);check_rgb(80,0);
+    check_street_backdrop_grid();
     check_portrait_strip(352,164,272);check_portrait_strip(171,217,216);check_portrait_strip(202,163,80);
     check_settled_portrait(320,480,0);check_settled_portrait(512,512,0);
     check_settled_portrait(320,479,0);check_settled_portrait(640,480,1);
@@ -527,6 +551,8 @@ def test_fusion_disc_anchor(tmp_path):
     row = next(item for item in recipe['functions'] if item['address'] == 0x368F3)
     edit = next(item for item in row['edits'] if 'disc anchors' in item[2])
     production = edit[2]
+    manual = (root / 'game/src/recomp_manual.c').read_text(encoding='utf-8')
+    anchor = manual[manual.index('float smt9_disc_anchor_x('):manual.index('float smt9_battle_camera_constant(')]
     source = r'''
 #include <stdint.h>
 #include <string.h>
@@ -537,6 +563,7 @@ static unsigned char ram[4096];
 #define MEMF(a) (*(float *)(ram+(a)))
 static float aspect;
 float smt9_game_aspect(void){return aspect;}
+'''+anchor+r'''
 static void place(void){uint32_t ecx=512,ebp=256;
 '''+production+r'''
 }

@@ -78,20 +78,14 @@ static inline uint32_t float_to_24b(float value)
 }
 
 #if defined(_MSC_VER) && defined(_M_X64)
-static inline __m128i float_pair_to_24b(__m128d samples)
-{
-    const __m128d scaled = _mm_mul_pd(samples, _mm_set1_pd(0x800000));
-    /* A NaN in the second operand survives either clamp. */
-    const __m128d lower = _mm_max_pd(_mm_set1_pd(-0x800000), scaled);
-    return _mm_cvtpd_epi32(_mm_min_pd(_mm_set1_pd(0x7fffff), lower));
-}
-
 static inline void float_quad_to_24b(uint32_t *output, const float *input)
 {
+    /* Both PCM endpoints are exact in float. Clip first so scaling by a
+     * power of two stays exact even for the largest finite input. */
     const __m128 samples = _mm_loadu_ps(input);
-    const __m128i low = float_pair_to_24b(_mm_cvtps_pd(samples));
-    const __m128i high = float_pair_to_24b(_mm_cvtps_pd(_mm_movehl_ps(samples, samples)));
-    const __m128i packed = _mm_unpacklo_epi64(low, high);
+    const __m128 lower = _mm_max_ps(_mm_set1_ps(-1.0f), samples);
+    const __m128 clipped = _mm_min_ps(_mm_set1_ps(8388607.0f / 8388608.0f), lower);
+    const __m128i packed = _mm_cvtps_epi32(_mm_mul_ps(clipped, _mm_set1_ps(8388608.0f)));
     if (_mm_movemask_epi8(_mm_cmpeq_epi32(packed, _mm_set1_epi32(INT32_MIN))))
         _set_errno(EDOM);
     _mm_storeu_si128((__m128i *)output, _mm_and_si128(packed, _mm_set1_epi32(0xffffff)));

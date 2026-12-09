@@ -14,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
+#include "nv2a_progress.h"
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
  * Morton order, not a second one that can disagree with it. */
@@ -49,6 +50,18 @@ static int surface_hits_image(uint32_t base, uint32_t bytes)
 }
 
 /* DMA offsets use the PGRAPH object's original RAMIN descriptor. */
+static inline uint32_t dma_resolve_on(NV2AState *gpu, uint32_t instance,
+                                      uint32_t offset, uint32_t bytes)
+{
+    return XBOX_CONTIG_BASE + (uint32_t)nv_dma_span_offset(gpu, instance, offset, bytes);
+}
+
+static inline uint32_t dma_resolve_vertex_offset(NV2AState *gpu, uint32_t raw)
+{
+    uint32_t instance = (raw & 0x80000000u) ? gpu->pgraph.dma_vertex_b : gpu->pgraph.dma_vertex_a;
+    return XBOX_CONTIG_BASE + (uint32_t)nv_dma_byte_offset(gpu, instance, raw & 0x7FFFFFFFu);
+}
+
 static uint32_t dma_resolve(uint32_t instance, uint32_t offset, uint32_t bytes)
 {
     NV2AState *gpu = nv2a_get_state();
@@ -56,8 +69,7 @@ static uint32_t dma_resolve(uint32_t instance, uint32_t offset, uint32_t bytes)
         fprintf(stderr, "[STOP] pixel consumer has no connected GPU\n");
         exit(5);
     }
-    uint8_t *data = nv_dma_span(gpu, instance, offset, bytes);
-    return XBOX_CONTIG_BASE + (uint32_t)(data - gpu->vram_ptr);
+    return dma_resolve_on(gpu, instance, offset, bytes);
 }
 
 static uint32_t color_dma_resolve(uint32_t offset, uint32_t bytes)
@@ -322,24 +334,22 @@ static uint32_t texture_volume_bytes(const Texture *t)
 
 static void note_unhandled(uint32_t method, uint32_t param);
 
-static void tex_update_valid(Texture *t, unsigned stage)
+static void tex_update_valid(NV2AState *gpu, Texture *t, unsigned stage)
 {
-    struct PGRAPHState *pg = &nv2a_get_state()->pgraph;
+    struct PGRAPHState *pg = &gpu->pgraph;
     uint32_t control = pg->regs[NV_PGRAPH_TEXCTL0_0 + stage * 4];
     /* Swizzled textures supply their dimensions through FORMAT. Only
      * linear textures need a row pitch. */
     t->valid = (control & NV_PGRAPH_TEXCTL0_0_ENABLE)
             && t->offset_set && t->width && t->height
-            && (tex_size_from_format(t->color) || t->pitch);
+            && (t->pitch || tex_size_from_format(t->color));
     if (!t->valid) return;
-    if (t->valid) {
-        t->offset = dma_resolve((t->dma_format & 3) == 2 ? pg->dma_b : pg->dma_a,
-                                t->dma_offset, 1);
-    }
+    t->offset = dma_resolve_on(gpu, (t->dma_format & 3) == 2 ? pg->dma_b : pg->dma_a,
+                               t->dma_offset, 1);
     if (t->palette_set) {
-        t->palette = dma_resolve((t->dma_palette & 1) ? pg->dma_b : pg->dma_a,
-                                 t->dma_palette & ~0x3Fu,
-                                 1024u >> ((t->dma_palette >> 2) & 3));
+        t->palette = dma_resolve_on(gpu, (t->dma_palette & 1) ? pg->dma_b : pg->dma_a,
+                                    t->dma_palette & ~0x3Fu,
+                                    1024u >> ((t->dma_palette >> 2) & 3));
     }
 }
 
@@ -2355,6 +2365,13 @@ static uint32_t primitive_polygon_info(uint32_t a,uint32_t b,uint32_t c,uint32_t
 }
 
 typedef struct { uint64_t depth_fail, pixels; uint32_t zpass; } XfCount;
+static inline bool texgen_modes_enabled(uint32_t csv1_a, uint32_t csv1_b)
+{
+    const uint32_t stage_mask = NV_PGRAPH_CSV1_A_T0_S | NV_PGRAPH_CSV1_A_T0_T |
+                                NV_PGRAPH_CSV1_A_T0_R | NV_PGRAPH_CSV1_A_T0_Q;
+    return ((csv1_a | csv1_b) & (stage_mask | (stage_mask << 16))) != 0;
+}
+
 #if defined(_WIN32)
 #include "nv2a_d3d11_bridge.inc"
 #endif
@@ -2982,6 +2999,12 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
 }
 
 static Nv2aVshOutput s_xf[NV_MAX_INDICES];
+/* Keep the frequently read query count off the vertex-index scratch line. */
+#if defined(_MSC_VER)
+__declspec(align(64))
+#else
+_Alignas(64)
+#endif
 static uint32_t s_xf_positions[NV_MAX_INDICES];
 
 static int transform_vertex(uint32_t index, uint32_t inputs, Nv2aVshOutput *out)
@@ -3142,9 +3165,38 @@ static void raster_indexed_line(uint32_t i0,uint32_t i1,uint32_t p)
     raster_vertex_line(&a,&b,&provoking,0,0);
 }
 
+#if defined(_WIN32)
+/* The Vulkan input assembler can read this interleaved stream as-is. A
+ * consecutive index range lets the FIFO copy it in one operation. */
+static const uint8_t *hw_xyzrhw_color_uv_range(const unsigned *attributes,
+                                               unsigned attribute_count, uint32_t n)
+{
+    if (attribute_count != 3 || attributes[0] != 0 || attributes[1] != 3 ||
+        attributes[2] != 9) return NULL;
+    const VertexAttr *pos = &s_gpu.attr[0], *color = &s_gpu.attr[3], *uv = &s_gpu.attr[9];
+    if (pos->type != 2 || pos->size != 4 || pos->stride != 28 || !pos->offset ||
+        pos->offset > UINT32_MAX - 20u ||
+        color->type != 0 || color->size != 4 || color->stride != 28 ||
+        color->offset != pos->offset + 16 ||
+        uv->type != 2 || uv->size != 2 || uv->stride != 28 ||
+        uv->offset != pos->offset + 20 || !nvk_packed28_vertex_input_supported()) return NULL;
+
+    const uint32_t first = s_gpu.idx[0];
+    if (first > UINT32_MAX - (n - 1)) return NULL;
+    for (uint32_t i = 1; i < n; ++i) {
+        if (s_gpu.idx[i] != first + i) return NULL;
+    }
+    return (const uint8_t *)g_xbox_mem_offset + pos->offset + (size_t)first * 28;
+}
+#endif
+
 static void raster_batch_vertices(int fixed,int report_enabled)
 {
     uint32_t i, n = s_gpu.idx_count;
+#if defined(_WIN32)
+    /* An appended prefix is a CPU consumer; finish it before changing state. */
+    if(s_hw_deferred_indices.pending)hw_prepare_program_indices(NULL);
+#endif
     /* Point batches do not select a provoking vertex. */
     struct PGRAPHState *pg=s_gpu.prim==NV_PRIM_POINTS?NULL:&nv2a_get_state()->pgraph;
 #if defined(_WIN32)
@@ -3188,7 +3240,60 @@ static void raster_batch_vertices(int fixed,int report_enabled)
     HwVertexBatch *cache=NULL;
     if(cache_locked) {hw_enter();cache=hw_vertex_batch_begin(inputs,attribute_count,&cache_hit);}
     s_hw_vertex_batch=cache;
-    if(!cache_hit) {
+    s_hw_program_current_bytes=0;
+    s_hw_program_current_slots=0;
+    unsigned current_attributes[16],current_count=0;
+    if(s_hw_program_active && !fixed && !s_gpu.inline_active && !cache && n>=16 && d3d8_IsNativeVulkan()) {
+        unsigned array_count=0;
+        for(unsigned slot=0;slot<attribute_count;++slot) {
+            if(s_gpu.attr[attributes[slot]].size) {
+                s_hw_program_attribute_offsets[slot]=array_count*16u;
+                attributes[array_count++]=attributes[slot];
+            } else {
+                s_hw_program_current_slots|=1u<<slot;
+                s_hw_program_attribute_offsets[slot]=current_count*16u;
+                current_attributes[current_count++]=attributes[slot];
+            }
+        }
+        if(array_count && current_count) {
+            attribute_count=array_count;
+            s_hw_program_vertex_stride=array_count*16u;
+            s_hw_program_current_bytes=current_count*16u;
+        } else {
+            s_hw_program_current_slots=0;
+        }
+    }
+    uint32_t *vertex_rows=cache ? (uint32_t *)(cache->data+n*4u) : s_hw_program_vertex_rows;
+    const uint8_t *packed_range = s_hw_program_current_bytes && reuse
+        ? hw_xyzrhw_color_uv_range(attributes, attribute_count, n) : NULL;
+    const int native_strip = packed_range && !s_hw_output_active && s_gpu.prim == NV_PRIM_TRIANGLE_STRIP &&
+        !s_gpu.depth_test && !s_gpu.zpass_enable &&
+        !(pg->regs[NV_PGRAPH_CONTROL_1] & NV_PGRAPH_CONTROL_1_STENCIL_TEST_ENABLE) &&
+        (pg->regs[NV_PGRAPH_CONTROL_3] & NV_PGRAPH_CONTROL_3_SHADEMODE) &&
+        !(pg->regs[NV_PGRAPH_SETUPRASTER] & (NV_PGRAPH_SETUPRASTER_FRONTFACEMODE |
+          NV_PGRAPH_SETUPRASTER_BACKFACEMODE | NV_PGRAPH_SETUPRASTER_CULLENABLE)) &&
+        !(pg->regs[NV_PGRAPH_CSV0_C] & NV_PGRAPH_CSV0_C_LIGHT_TWO_SIDE_ENABLE);
+    if (packed_range) {
+        const size_t bytes = (size_t)n * 28;
+        if (native_strip) {
+            hw_vk_check(nvk_begin_vertex_snapshot(&s_hw_strip_snapshot, bytes+s_hw_program_current_bytes),
+                        "packed vertex snapshot");
+            packed=(float (*)[4])s_hw_strip_snapshot.mapped;
+            ++s_gpu.hardware_vertex_stream_uploads;
+            if(!s_hw_strip_snapshot.offset)++s_gpu.hardware_vertex_stream_starts;
+        }
+        memcpy(packed, packed_range, bytes);
+        packed = (float (*)[4])((uint8_t *)packed + bytes);
+        if (s_gpu.idx[0] == 0) {
+            vertex_rows = s_gpu.idx;
+        } else if (!native_strip) {
+            for (uint32_t row = 0; row < n; ++row) vertex_rows[row] = row;
+        }
+        s_hw_program_vertex_stride = 28;
+        s_hw_program_vertex_count = n;
+    }
+    if(!cache_hit && !packed_range) {
+    if(cache) packed=(float (*)[4])(cache->data+n*8u);
     /* Disabled arrays are constant throughout an inline batch. Decode their
      * current register once and retain the normal decoder for arrays. */
     float inline_current[16][4];
@@ -3218,7 +3323,7 @@ static void raster_batch_vertices(int fixed,int report_enabled)
             const uint32_t previous=s_xf_positions[slot]-1;
             if(previous<i && s_gpu.idx[previous]==index) {
 #if defined(_WIN32)
-                if(s_hw_program_active) s_hw_program_vertex_rows[i]=s_hw_program_vertex_rows[previous];
+                if(s_hw_program_active) vertex_rows[i]=vertex_rows[previous];
                 else
 #endif
                 s_xf[i]=s_xf[previous];
@@ -3229,7 +3334,7 @@ static void raster_batch_vertices(int fixed,int report_enabled)
         }
 #if defined(_WIN32)
         if(s_hw_program_active) {
-            uint32_t row=s_hw_program_vertex_count++;s_hw_program_vertex_rows[i]=row;
+            uint32_t row=s_hw_program_vertex_count++;vertex_rows[i]=row;
             if(s_hw_output_active) {
                 Nv2aVshOutput output={0};
                 if(!fetch_screen_vertex(index,&output)) hw_check(E_FAIL,"screen vertex output");
@@ -3255,6 +3360,10 @@ static void raster_batch_vertices(int fixed,int report_enabled)
         }
     }
 #if defined(_WIN32)
+    }
+    if(s_hw_program_current_bytes) {
+        for(unsigned i=0;i<current_count;++i)
+            fetch_attr(&s_gpu.attr[current_attributes[i]],0,*packed++);
     }
     if(cache_locked) {if(!cache_hit)hw_vertex_batch_end(cache,attribute_count);hw_leave();}
     gpu_timing_finish(transform_start, &s_gpu.vertex_ticks);
@@ -3330,8 +3439,7 @@ static void raster_batch_vertices(int fixed,int report_enabled)
         !(pg->regs[NV_PGRAPH_CSV0_C] & (NV_PGRAPH_CSV0_C_LIGHTING | NV_PGRAPH_CSV0_C_LIGHT_TWO_SIDE_ENABLE)) &&
         !(pg->regs[NV_PGRAPH_CSV0_D] & NV_PGRAPH_CSV0_D_SKIN) &&
         !(pg->regs[NV_PGRAPH_SETUPRASTER] & (NV_PGRAPH_SETUPRASTER_FRONTFACEMODE |
-          NV_PGRAPH_SETUPRASTER_BACKFACEMODE | NV_PGRAPH_SETUPRASTER_CULLENABLE |
-          NV_PGRAPH_SETUPRASTER_POFFSETFILLENABLE)) &&
+          NV_PGRAPH_SETUPRASTER_BACKFACEMODE | NV_PGRAPH_SETUPRASTER_CULLENABLE)) &&
         hw_direct_fill_bounds(s_hw_program_upload.vertex, n, attribute_count, (const float (*)[4])nv2a_vsh_constant(0),
                               s_gpu.zpass_enable ? NULL : &s_hw_fill_column_x16)) {
         /* Inline rows are already in strip order. The shared vertex output
@@ -3341,15 +3449,50 @@ static void raster_batch_vertices(int fixed,int report_enabled)
         note_drawn();
         return;
     }
+    /* The packed range already proves consecutive original vertices. Keep
+     * the ordinary geometry operations, but let Vulkan assemble the strip. */
+    if (native_strip) {
+        s_hw_topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+        s_hw_count = n;
+        note_drawn();
+        return;
+    }
     /* This command still owns the FIFO. Invalidation cannot free the map,
      * and eviction or checkpoint restore cannot overlap primitive assembly. */
-    s_hw_program_row_view=cache_hit
-        ? (const uint32_t *)(cache->data+n*sizeof s_hw_program_vertex_rows[0])
-        : s_hw_program_vertex_rows;
+    s_hw_program_row_view=vertex_rows;
 #endif
     /* FIFO owns the primitive and its shading state until this batch ends. */
     const ProvokingVertex vertex=provoking_vertex(pg,s_gpu.prim,n);
     s_program_polygon_modes=pg && polygon_modes_active(pg);
+#if defined(_WIN32)
+    if(cache_hit && cache && cache->valid && !fixed && s_hw_program_active &&
+       !s_hw_output_active && d3d8_IsNativeVulkan() && (s_gpu.prim==NV_PRIM_TRIANGLES || s_gpu.prim==NV_PRIM_TRIANGLE_STRIP) &&
+       !s_program_polygon_modes && !s_gpu.zpass_enable &&
+       !(pg->regs[NV_PGRAPH_CSV0_C]&NV_PGRAPH_CSV0_C_LIGHT_TWO_SIDE_ENABLE)) {
+        /* This is exactly the original complete-triangle loop's count.
+         * A prior nonzero prefix cannot establish this batch's identity. */
+        const uint32_t index_count=s_gpu.prim==NV_PRIM_TRIANGLE_STRIP?
+            (n>2u?(n-2u)*6u:0u):(n/3u)*6u;
+        if(index_count) {
+            const uint32_t provoking=pg->regs[NV_PGRAPH_CONTROL_3]&NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX;
+            if(!s_hw_count && cache->upload_primitive==s_gpu.prim &&
+               cache->upload_provoking==provoking && cache->upload_indices==index_count) {
+                s_hw_deferred_indices.rows=vertex_rows;
+                s_hw_deferred_indices.owner=cache;
+                s_hw_deferred_indices.vertices=n;
+                s_hw_deferred_indices.primitive=s_gpu.prim;
+                s_hw_deferred_indices.provoking=vertex;
+                s_hw_deferred_indices.pending=1;
+            } else {
+                hw_write_program_triangles(s_hw_program_upload.indices+s_hw_count,
+                                           vertex_rows,n,vertex,s_gpu.prim);
+            }
+            if(!s_hw_count)note_drawn();
+            s_hw_count+=index_count;
+        }
+        goto program_primitives_complete;
+    }
+#endif
     switch (s_gpu.prim) {
     case NV_PRIM_POINTS:
 #if defined(_WIN32)
@@ -3403,6 +3546,7 @@ static void raster_batch_vertices(int fixed,int report_enabled)
         break;
     }
 #if defined(_WIN32)
+program_primitives_complete: ;
     s_hw_program_row_view=NULL;
 #endif
 }
@@ -3456,19 +3600,22 @@ static void raster_batch(int report_enabled)
     /* CSV1 texgen and texture matrices belong to the original fixed vertex
      * path. Program output coordinates must not be generated a second time. */
     struct PGRAPHState *pg=&nv2a_get_state()->pgraph;
-    int fixed_texture=0;
-    for(unsigned stage=0;stage<4;stage++) {
-        for(unsigned component=0;component<4;component++) {
-            uint32_t mask=NV_PGRAPH_CSV1_A_T0_S<<(component*3+(stage%2)*16);
-            uint32_t mode=GET_MASK(pg->regs[stage<2?NV_PGRAPH_CSV1_A:NV_PGRAPH_CSV1_B],mask);
-            if(mode) {
-                if(mode<=NV_PGRAPH_CSV1_A_T0_S_OBJECT_LINEAR || ((mode==4 || mode==5) && component<3) || (mode==3 && component<2)) {fixed_texture=1;continue;}
+    const bool generate_texcoords = texgen_modes_enabled(pg->regs[NV_PGRAPH_CSV1_A],
+                                                        pg->regs[NV_PGRAPH_CSV1_B]);
+    const bool fixed_texture = generate_texcoords || pg->texture_matrix_enable[0] ||
+        pg->texture_matrix_enable[1] || pg->texture_matrix_enable[2] || pg->texture_matrix_enable[3];
+    if (generate_texcoords) {
+        for (unsigned stage = 0; stage < 4; stage++) {
+            const uint32_t modes = pg->regs[stage < 2 ? NV_PGRAPH_CSV1_A : NV_PGRAPH_CSV1_B];
+            for (unsigned component = 0; component < 4; component++) {
+                const unsigned shift = 4 + component * 3 + (stage % 2) * 16;
+                const uint32_t mode = (modes >> shift) & (NV_PGRAPH_CSV1_A_T0_S >> 4);
+                if (mode <= NV_PGRAPH_CSV1_A_T0_S_OBJECT_LINEAR ||
+                    ((mode == 4 || mode == 5) && component < 3) || (mode == 3 && component < 2))
+                    continue;
                 fprintf(stderr,"[STOP] fixed vertex texgen requires consumer: stage=%u component=%u mode=%u\n",stage,component,mode);
                 exit(5);
             }
-        }
-        if(pg->texture_matrix_enable[stage]) {
-            fixed_texture=1;
         }
     }
     if((s_gpu.xf_mode&3)==0 && fixed_texture
@@ -4133,6 +4280,7 @@ static NV_NOINLINE void tex_stage_method(uint32_t method, uint32_t param)
     uint32_t stage = (method - NV_TEX_FIRST) / 0x40;
     uint32_t reg = NV_TEX_FIRST + ((method - NV_TEX_FIRST) & 0x3F);
     Texture *t = &s_gpu.texs[stage];
+    NV2AState *gpu = nv2a_get_state();
 
     switch (reg) {
     case NV097_SET_TEXTURE_OFFSET:
@@ -4163,14 +4311,14 @@ static NV_NOINLINE void tex_stage_method(uint32_t method, uint32_t param)
          * software and native paths. Border colour is standing stage state. */
         t->addr_u =  param        & 0xF;
         t->addr_v = (param >>  8) & 0xF;
-        nv2a_get_state()->pgraph.regs[NV_PGRAPH_TEXADDRESS0+stage*4]=param;
+        gpu->pgraph.regs[NV_PGRAPH_TEXADDRESS0+stage*4]=param;
         break;
     case NV097_SET_TEXTURE_BORDER_COLOR:
         t->border_color = param;
-        nv2a_get_state()->pgraph.regs[NV_PGRAPH_BORDERCOLOR0 + stage * 4] = param;
+        gpu->pgraph.regs[NV_PGRAPH_BORDERCOLOR0 + stage * 4] = param;
         break;
     case NV097_SET_TEXTURE_CONTROL0:
-        nv2a_get_state()->pgraph.regs[NV_PGRAPH_TEXCTL0_0 + stage * 4] = param;
+        gpu->pgraph.regs[NV_PGRAPH_TEXCTL0_0 + stage * 4] = param;
         break;
     case NV097_SET_TEXTURE_SET_BUMP_ENV_MAT:
     case NV097_SET_TEXTURE_SET_BUMP_ENV_MAT+4:
@@ -4178,12 +4326,12 @@ static NV_NOINLINE void tex_stage_method(uint32_t method, uint32_t param)
     case NV097_SET_TEXTURE_SET_BUMP_ENV_MAT+12:
         if(stage) {
             static const unsigned swizzle[]={NV_PGRAPH_BUMPMAT00,NV_PGRAPH_BUMPMAT01,NV_PGRAPH_BUMPMAT11,NV_PGRAPH_BUMPMAT10};
-            nv2a_get_state()->pgraph.regs[swizzle[(reg-NV097_SET_TEXTURE_SET_BUMP_ENV_MAT)/4]+(stage-1)*4]=param;
+            gpu->pgraph.regs[swizzle[(reg-NV097_SET_TEXTURE_SET_BUMP_ENV_MAT)/4]+(stage-1)*4]=param;
         }
         break;
     case NV097_SET_TEXTURE_SET_BUMP_ENV_SCALE:
     case NV097_SET_TEXTURE_SET_BUMP_ENV_OFFSET:
-        if(stage)nv2a_get_state()->pgraph.regs[(reg==NV097_SET_TEXTURE_SET_BUMP_ENV_SCALE?NV_PGRAPH_BUMPSCALE1:NV_PGRAPH_BUMPOFFSET1)+(stage-1)*4]=param;
+        if(stage)gpu->pgraph.regs[(reg==NV097_SET_TEXTURE_SET_BUMP_ENV_SCALE?NV_PGRAPH_BUMPSCALE1:NV_PGRAPH_BUMPOFFSET1)+(stage-1)*4]=param;
         break;
     case NV097_SET_TEXTURE_CONTROL1:
         t->pitch = param >> 16;          /* linear formats only */
@@ -4198,7 +4346,7 @@ static NV_NOINLINE void tex_stage_method(uint32_t method, uint32_t param)
     default:
         break;
     }
-    tex_update_valid(t, stage);
+    tex_update_valid(gpu, t, stage);
     if (stage == 0)
         record_tex_reg(method, param);
 }
@@ -4210,13 +4358,34 @@ void nv2a_pb_index_words(const uint32_t *words,uint32_t count)
     require_batch_space("index",s_gpu.idx_count,count*2,NV_MAX_INDICES);
     const uint8_t edge = (uint8_t)nv2a_get_state()->pgraph.edge_flag;
     uint32_t index = s_gpu.idx_count;
-    for (uint32_t i=0;i<count;++i) {
-        uint32_t value=words[i];
+#if defined(_WIN32)
+    const __m128i zero = _mm_setzero_si128();
+    uint32_t i = 0;
+    if (count >= 4) {
+        const __m128i edges = _mm_set1_epi8((char)edge);
+        /* Four packed words hold eight unsigned 16-bit indices. */
+        for (; i + 4 <= count; i += 4, index += 8) {
+            const __m128i packed = _mm_loadu_si128((const __m128i *)(words + i));
+            _mm_storeu_si128((__m128i *)(s_gpu.idx + index), _mm_unpacklo_epi16(packed, zero));
+            _mm_storeu_si128((__m128i *)(s_gpu.idx + index + 4), _mm_unpackhi_epi16(packed, zero));
+            _mm_storel_epi64((__m128i *)(s_gpu.idx_edge + index), edges);
+        }
+    }
+    const uint16_t edge_pair = (uint16_t)(edge * 0x0101u);
+    for (; i < count; ++i, index += 2) {
+        const __m128i packed = _mm_cvtsi32_si128((int)words[i]);
+        _mm_storel_epi64((__m128i *)(s_gpu.idx + index), _mm_unpacklo_epi16(packed, zero));
+        memcpy(s_gpu.idx_edge + index, &edge_pair, sizeof edge_pair);
+    }
+#else
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t value = words[i];
         s_gpu.idx_edge[index] = edge;
         s_gpu.idx[index++] = (uint16_t)value;
         s_gpu.idx_edge[index] = edge;
-        s_gpu.idx[index++] = (uint16_t)(value>>16);
+        s_gpu.idx[index++] = (uint16_t)(value >> 16);
     }
+#endif
     s_gpu.idx_count = index;
 }
 
@@ -4228,6 +4397,24 @@ static inline void nv2a_pb_store_combiner_register(unsigned reg, uint32_t param)
     };
     unsigned index = reg - 1;
     fields[index / 8][index % 8] = param;
+}
+
+static void store_vertex_format(uint32_t method, uint32_t param)
+{
+    VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
+    a->type = param & 0x0F;
+    a->size = (param >> 4) & 0x0F;
+    a->stride = (param >> 8) & 0xFF;
+}
+
+static inline void store_inline_array_word(uint32_t word)
+{
+    /* The vertex format is only fully known at END. */
+    if (s_gpu.prim) {
+        require_batch_space("inline", s_gpu.inline_count, 1, NV_MAX_INLINE);
+        s_gpu.inline_edge[s_gpu.inline_count] = (uint8_t)nv2a_get_state()->pgraph.edge_flag;
+        s_gpu.inline_buf[s_gpu.inline_count++] = word;
+    }
 }
 
 static int nv2a_pb_exec_state(uint32_t method, uint32_t param, uint8_t *output)
@@ -4249,7 +4436,7 @@ static int nv2a_pb_exec_state(uint32_t method, uint32_t param, uint8_t *output)
         break;
     case NV097_WAIT_FOR_IDLE:
 #if defined(_WIN32)
-        if(hw_enabled() && hw_pending_output(NULL,0,0)) hw_collect_queries(1);
+        hw_wait_idle();
 #endif
         break;
     case NV097_BREAK_VERTEX_BUFFER_CACHE:
@@ -4400,14 +4587,13 @@ static int nv2a_pb_exec_state(uint32_t method, uint32_t param, uint8_t *output)
             s_gpu.imm_count = 0;
         } else {
             /* DMA bindings can change without another offset method. */
-            for (unsigned i = 0; i < 4; ++i) tex_update_valid(&s_gpu.texs[i], i);
+            NV2AState *gpu = nv2a_get_state();
+            for (unsigned i = 0; i < 4; ++i) tex_update_valid(gpu, &s_gpu.texs[i], i);
             if (!s_gpu.imm_count && !s_gpu.inline_count) {
-                struct PGRAPHState *pg = &nv2a_get_state()->pgraph;
                 for (unsigned i = 0; i < NV_VERTEX_ATTRS; ++i) {
                     VertexAttr *a = &s_gpu.attr[i];
                     if (a->dma_bound)
-                        a->offset = dma_resolve((a->dma_offset & 0x80000000u) ? pg->dma_vertex_b : pg->dma_vertex_a,
-                                                a->dma_offset & 0x7FFFFFFFu, 1);
+                        a->offset = dma_resolve_vertex_offset(gpu, a->dma_offset);
                 }
             }
             /* Three ways a batch can have arrived, and only one is in use at
@@ -4426,13 +4612,7 @@ static int nv2a_pb_exec_state(uint32_t method, uint32_t param, uint8_t *output)
         break;
 
     case NV097_INLINE_ARRAY:
-        /* Vertex data, not a pointer to it. Buffered rather than decoded here
-         * because the format is only fully known at END. */
-        if (s_gpu.prim) {
-            require_batch_space("inline", s_gpu.inline_count, 1, NV_MAX_INLINE);
-            s_gpu.inline_edge[s_gpu.inline_count]=(uint8_t)nv2a_get_state()->pgraph.edge_flag;
-            s_gpu.inline_buf[s_gpu.inline_count++] = param;
-        }
+        store_inline_array_word(param);
         break;
 
     case NV097_DRAW_ARRAYS: {
@@ -4453,7 +4633,20 @@ static int nv2a_pb_exec_state(uint32_t method, uint32_t param, uint8_t *output)
         require_batch_space("index", s_gpu.idx_count, count, NV_MAX_INDICES);
         const uint8_t edge = (uint8_t)nv2a_get_state()->pgraph.edge_flag;
         const uint32_t first = s_gpu.idx_count;
-        for (i = 0; i < count; i++) {
+        i = 0;
+#if defined(_WIN32)
+        if (count >= 4) {
+            __m128i indices = _mm_add_epi32(_mm_set1_epi32((int)start), _mm_setr_epi32(0, 1, 2, 3));
+            const __m128i advance = _mm_set1_epi32(4);
+            const uint32_t edges = edge * 0x01010101u;
+            for (; i + 4 <= count; i += 4) {
+                _mm_storeu_si128((__m128i *)(s_gpu.idx + first + i), indices);
+                memcpy(s_gpu.idx_edge + first + i, &edges, sizeof edges);
+                indices = _mm_add_epi32(indices, advance);
+            }
+        }
+#endif
+        for (; i < count; ++i) {
             s_gpu.idx_edge[first + i] = edge;
             s_gpu.idx[first + i] = start + i;
         }
@@ -4526,14 +4719,9 @@ static int nv2a_pb_exec_state(uint32_t method, uint32_t param, uint8_t *output)
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
         xbox_Nv2aFrameCounterFlip();
-        /* Hand the window a copy of the frame just finished.
-         *
-         * The buffer the title has finished is the one the last batch drew
-         * into, which is what drawn_offset holds and why it exists: by the
-         * flip, color_offset has already moved to the next buffer. Copying
-         * here, rather than letting the window read guest memory on its own
-         * clock, is what stops it showing a surface the rasteriser is still
-         * writing. */
+        /* Publish the completed frame, even if color_offset already names the
+         * next target. The native renderer owns the finished image under its
+         * context lock; RAM presentation takes its own snapshot below. */
         {
             extern void xbox_FramebufferWindowFrameStats(uint32_t);
             static uint32_t draws_at_flip;
@@ -4696,14 +4884,10 @@ static int nv2a_pb_exec_state(uint32_t method, uint32_t param, uint8_t *output)
             VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4];
             a->dma_offset = param;
             a->dma_bound = 1;
-            a->offset = dma_resolve((param & 0x80000000u) ? nv2a_get_state()->pgraph.dma_vertex_b : nv2a_get_state()->pgraph.dma_vertex_a,
-                                    param & 0x7FFFFFFFu, 1);
+            a->offset = dma_resolve_vertex_offset(nv2a_get_state(), param);
         } else if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT
                 && method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) {
-            VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
-            a->type   =  param        & 0x0F;
-            a->size   = (param >> 4)  & 0x0F;
-            a->stride = (param >> 8)  & 0xFF;
+            store_vertex_format(method, param);
         } else if (!imm_vertex_method(method, param)) {
             note_unhandled(method, param);
         }
@@ -4797,6 +4981,39 @@ void nv2a_pb_exec_combiner_register(uint32_t subchannel, uint32_t method,
     nv2a_pb_store_combiner_register(reg, param);
 }
 
+/* Only the first original method establishes the packet context.
+ * Retain every original diagnostic callback. */
+void nv2a_pb_exec_vertex_format(uint32_t subch, uint32_t method, uint32_t param)
+{
+    if (s_pb_exec_verbose || s_ftrace == 2) {
+        nv2a_pb_exec_diagnostic(subch, method, param, NULL);
+        return;
+    }
+    store_vertex_format(method, param);
+}
+
+void nv2a_pb_exec_inline_word(uint32_t subchannel, uint32_t word)
+{
+    if (s_pb_exec_verbose || s_ftrace == 2) {
+        nv2a_pb_exec_diagnostic(subchannel, NV097_INLINE_ARRAY, word, NULL);
+        return;
+    }
+    store_inline_array_word(word);
+}
+
+void nv2a_pb_exec_vertex_load(bool program, uint32_t param)
+{
+    if (s_pb_exec_verbose || s_ftrace == 2) {
+        nv2a_pb_exec_diagnostic(0, program ? NV097_SET_TRANSFORM_PROGRAM_LOAD
+                                           : NV097_SET_TRANSFORM_CONSTANT_LOAD, param, NULL);
+        return;
+    }
+    if (program)
+        nv2a_vsh_set_load_slot(param);
+    else
+        nv2a_vsh_set_constant_load(param);
+}
+
 int nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param, uint8_t *output)
 {
     if(s_pb_exec_verbose || s_ftrace==2)
@@ -4805,30 +5022,30 @@ int nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param, uint8_t
 }
 
 #if defined(_WIN32)
-static NV_NOINLINE void nv2a_pb_request_progress_without_worker(void)
+NV_NOINLINE void nv2a_pb_request_progress_without_worker(void)
 {
     if (hw_enabled()) hw_collect_queries(0);
 }
-#endif
 
+void nv2a_pb_request_progress_nonempty(void)
+{
+    const int action = nv2a_pb_schedule_progress_worker();
+    if (action == NV2A_PROGRESS_SYNCHRONOUS)
+        nv2a_pb_request_progress_without_worker();
+    else if (action == NV2A_PROGRESS_WAKE)
+        nv2a_fifo_wake_worker();
+}
+#endif
 /* Both modes collect the same ordered completion queries. */
 void nv2a_pb_request_progress(void)
 {
-#if defined(_WIN32)
-    if (ReadAcquire64(&s_hw_query_count)) {
-        NV2AState *d=nv2a_get_state();
-        if (d && d->pfifo.thread.thread) {
-            if (!(ReadAcquire(&d->pfifo.fifo_kick) & NV2A_FIFO_PROGRESS_PENDING))
-                nv2a_fifo_request_progress(d);
-        } else nv2a_pb_request_progress_without_worker();
-    }
-#endif
+    nv2a_pb_request_progress_inline();
 }
 /* The PFIFO worker calls this with its device lock held. */
 void nv2a_pb_progress(int submit_pending)
 {
 #if defined(_WIN32)
-    if(hw_enabled() && ReadAcquire64(&s_hw_query_count)) {
+    if(hw_enabled() && nv2a_pb_request_progress_pending()) {
         hw_context_enter();
         hw_collect_queries_locked(submit_pending?HW_COMPLETION_POLL:HW_COMPLETION_RETIRE_READY);
         LeaveCriticalSection(&s_hw_lock);

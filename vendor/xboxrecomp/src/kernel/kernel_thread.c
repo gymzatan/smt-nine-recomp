@@ -192,6 +192,7 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
 
     DWORD result=xbox_checkpoint_wait(0,NULL,FALSE,WaitMode,Alertable,ms);
     if(result==XBOX_WAIT_USER_APC)return (NTSTATUS)0xc0;
+    if(result==WAIT_FAILED)return STATUS_UNSUCCESSFUL;
     return result==WAIT_IO_COMPLETION?STATUS_ALERTED:STATUS_SUCCESS;
 }
 

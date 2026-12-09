@@ -87,7 +87,8 @@ void recomp_icall_not_code_log(uint32_t va) { recomp_icall_fail_log(va); }
 RECOMP_TLS double g_fp_stack[8];
 RECOMP_TLS int g_fp_top, g_fp_cmp;
 RECOMP_TLS uint16_t g_fp_control_word=0x027f, g_fp_cc;
-RECOMP_TLS uint16_t g_fp_status_word,g_fp_tag_word;
+RECOMP_TLS uint16_t g_fp_status_word;
+RECOMP_TLS uint8_t recomp_fp_live_tags[8]={3,3,3,3,3,3,3,3};
 RECOMP_TLS RecompFpMetadata g_fp_metadata;
 RECOMP_TLS uint32_t g_mxcsr;
 RECOMP_TLS uint8_t g_fp_raw[8][10],g_fp_alias_dirty;

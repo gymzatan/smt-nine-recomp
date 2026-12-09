@@ -29,7 +29,7 @@ static void verify_software_depth_ram(void) {
     pg->regs[NV_PGRAPH_CLEARRECTX]=127u<<16;pg->regs[NV_PGRAPH_CLEARRECTY]=127u<<16;method(NV097_SET_ZSTENCIL_CLEAR_VALUE,0xffffffa5);method(NV097_CLEAR_SURFACE,3);
     ZetaSurface surface=zeta_surface();
     /* CPU alias writes must affect the very next existing comparison. */
-    XboxSharedMemoryViews views;assert(xbox_GetSharedMemoryViews(surface.memory,(size_t)surface.pitch*surface.height,&views));uint8_t *alias=(uint8_t *)views.cpu_views[views.view_count-1]+views.offset;
+    XboxSharedMemoryRange views;assert(xbox_GetSharedMemoryViews(surface.memory,(size_t)surface.pitch*surface.height,&views));uint8_t *alias=(uint8_t *)views.memory->cpu_views[views.memory->view_count-1].base+views.offset;
     *(uint32_t *)alias=0x000000a5;
     struct {float x,y,z,w;uint32_t color;} data[3]={{0,0,1,1,0xffff0000},{128,0,1,1,0xffff0000},{0,128,1,1,0xffff0000}};
     memcpy((void *)(xbox_GetMemoryOffset()+0x80040000u),data,sizeof data);

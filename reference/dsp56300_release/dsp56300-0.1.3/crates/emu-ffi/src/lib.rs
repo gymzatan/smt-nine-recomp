@@ -336,6 +336,18 @@ pub unsafe extern "C" fn dsp56300_set_cycle_count(dsp: *mut DspJit, count: u32) 
 pub unsafe extern "C" fn dsp56300_invalidate_cache(dsp: *mut DspJit) {
     let dsp = unsafe { &mut *dsp };
     dsp.jit.invalidate_cache();
+    dsp.state.pram_dirty.modified_since_invalidation = false;
+}
+
+/// Whether the program has remained unmodified since full invalidation.
+/// The caller must also compare the entire externally owned program buffer.
+///
+/// # Safety
+/// `dsp` must be valid and exclusively owned, with the same memory mapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dsp56300_program_cache_clean(dsp: *const DspJit) -> bool {
+    let dsp = unsafe { &*dsp };
+    !dsp.state.pram_dirty.modified_since_invalidation
 }
 
 /// Read a word from DSP memory.
@@ -554,6 +566,35 @@ mod tests {
             },
         };
         unsafe { dsp56300_create(&info) }
+    }
+
+    #[test]
+    fn test_reload_history_survives_dirty_clear_and_generation_wrap() {
+        unsafe {
+            let dsp = make_dsp();
+            assert!(dsp56300_program_cache_clean(dsp));
+            dsp56300_write_memory(dsp, CMemSpace::P, 5, 0x123);
+            assert!(!dsp56300_program_cache_clean(dsp));
+            (*dsp).state.pram_dirty.clear_dirty_range(0, PRAM_SIZE as u32);
+            (*dsp).state.pram_dirty.generation = u32::MAX;
+            dsp56300_write_memory(dsp, CMemSpace::P, 5, 0);
+            assert_eq!((*dsp).state.pram_dirty.generation, 0);
+            assert_eq!((*dsp).state.map.read_pram(5), 0);
+            (*dsp).state.pram_dirty.clear_dirty_range(0, PRAM_SIZE as u32);
+            assert!(!dsp56300_program_cache_clean(dsp));
+            dsp56300_invalidate_cache(dsp);
+            assert!(dsp56300_program_cache_clean(dsp));
+            dsp56300_write_memory(dsp, CMemSpace::P, 5, 0);
+            assert!(dsp56300_program_cache_clean(dsp));
+            dsp56300_write_memory(dsp, CMemSpace::X, 5, 0x123);
+            assert!(dsp56300_program_cache_clean(dsp));
+            dsp56300_write_memory(dsp, CMemSpace::P, PRAM_SIZE as u32, 0x123);
+            assert!(dsp56300_program_cache_clean(dsp));
+            dsp56300_write_memory(dsp, CMemSpace::P, 5, 1);
+            dsp56300_reset(dsp);
+            assert!(dsp56300_program_cache_clean(dsp));
+            dsp56300_destroy(dsp);
+        }
     }
 
     #[test]

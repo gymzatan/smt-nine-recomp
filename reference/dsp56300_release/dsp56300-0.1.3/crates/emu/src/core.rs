@@ -300,6 +300,8 @@ pub struct PramDirtyBitmap {
     /// Cached blocks store the generation they were compiled at; if it matches,
     /// the dirty bitmap scan is skipped entirely.
     pub generation: u32,
+    /// Sticky across dirty-range clearing and generation wrap; reset only after a full cache invalidation.
+    pub modified_since_invalidation: bool,
 }
 
 impl PramDirtyBitmap {
@@ -308,6 +310,7 @@ impl PramDirtyBitmap {
             pram_size,
             dirty: vec![0u64; pram_size.div_ceil(64)],
             generation: 0,
+            modified_since_invalidation: false,
         }
     }
 
@@ -317,6 +320,7 @@ impl PramDirtyBitmap {
         if addr < self.pram_size {
             self.dirty[addr / 64] |= 1u64 << (addr % 64);
             self.generation = self.generation.wrapping_add(1);
+            self.modified_since_invalidation = true;
         }
     }
 

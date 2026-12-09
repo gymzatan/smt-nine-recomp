@@ -29,6 +29,7 @@ static unsigned layout_attributes_for_test(NvkShader *shader,uint32_t input_mask
 static uint64_t native_vertex_generation;
 static uint32_t native_vertex_offset;
 static unsigned native_vertex_bytes,native_stream_bytes,native_vertex_stride;
+static NvkDraw *ingress_record;
 /* Observe the production caller's exact binding and payload, before the native
  * backend consumes it. Native upload immutability has a separate pixel test. */
 static unsigned char native_uniform_bytes[32][4096];
@@ -54,6 +55,7 @@ static int native_draw_for_test(NvkDraw *draw) {
         assert(u->binding<32 && u->bytes<=4096);
         memcpy(native_uniform_bytes[u->binding],u->data,u->bytes);native_uniform_sizes[u->binding]=u->bytes;
     }
+    if(ingress_record)*ingress_record=*draw;
     int result=nvk_draw(draw);
     native_vertex_generation=*draw->upload_generation;native_vertex_offset=*draw->upload_offset;
     native_vertex_bytes=(unsigned)draw->vertex_bytes;native_stream_bytes=native_vertex_bytes+(draw->indices?draw->count*4:0);native_vertex_stride=draw->stride;
@@ -74,10 +76,39 @@ static void readback_present_for_test(const void *pixels,unsigned pitch,unsigned
 }
 #define xbox_FramebufferWindowPresentHost readback_present_for_test
 static uintptr_t depth_guard_watch;
-static unsigned depth_guard_test_calls,depth_transfer_test_reads;
+static unsigned depth_guard_test_calls,depth_transfer_test_reads,depth_transfer_test_uploads;
 static size_t depth_expected_output_bytes;
-static int depth_transfer_for_test(NvkImage *image,void *pixels,int upload,unsigned read_step) {if(!upload){++depth_transfer_test_reads;if(depth_expected_output_bytes && _msize(pixels)>depth_expected_output_bytes+15){fprintf(stderr,"[DEPTH SAMPLE] oversized RAM tuple output %zu expected %zu\n",_msize(pixels),depth_expected_output_bytes);exit(5);}}return nvk_depth_transfer(image,pixels,upload,read_step);}
+static int depth_transfer_for_test(NvkImage *image,void *pixels,int upload,unsigned read_step) {if(upload)++depth_transfer_test_uploads;if(!upload){++depth_transfer_test_reads;if(depth_expected_output_bytes && _msize(pixels)>depth_expected_output_bytes+15){fprintf(stderr,"[DEPTH SAMPLE] oversized RAM tuple output %zu expected %zu\n",_msize(pixels),depth_expected_output_bytes);exit(5);}}return nvk_depth_transfer(image,pixels,upload,read_step);}
 #define nvk_depth_transfer depth_transfer_for_test
+static int depth_read_published_for_test(NvkImage *image,void *destination,unsigned step,NvkDepthPublisher publish) {
+    ++depth_transfer_test_reads;
+    return nvk_depth_read_published(image,destination,step,publish);
+}
+#define nvk_depth_read_published depth_read_published_for_test
+static size_t depth_region_test_bytes;
+static int depth_read_regions_for_test(NvkImage *image,const NvkDepthRead *reads,unsigned count,unsigned step) {
+    ++depth_transfer_test_reads;
+    for(unsigned i=0;i<count;++i) {
+        unsigned bytes=((reads[i].aspects&VK_IMAGE_ASPECT_DEPTH_BIT)?4:0)+
+                       ((reads[i].aspects&VK_IMAGE_ASPECT_STENCIL_BIT)?1:0);
+        depth_region_test_bytes+=(size_t)reads[i].width*reads[i].height*step*step*bytes;
+    }
+    return nvk_depth_read_regions(image,reads,count,step);
+}
+#define nvk_depth_read_regions depth_read_regions_for_test
+static unsigned depth_stencil_test_uploads;
+static int depth_stencil_upload_for_test(NvkImage *image,NvkTextureWriter writer,const void *source) {
+    int result=nvk_depth_stencil_upload_written(image,writer,source);
+    if(result)++depth_stencil_test_uploads;
+    return result;
+}
+#define nvk_depth_stencil_upload_written depth_stencil_upload_for_test
+static HRESULT depth_image_create_for_test(ID3D11Device *device,const D3D11_TEXTURE2D_DESC *desc,const D3D11_SUBRESOURCE_DATA *data,ID3D11Texture2D **texture) {
+    if(data && desc->Format==DXGI_FORMAT_D32_FLOAT_S8X24_UINT && (desc->BindFlags&D3D11_BIND_DEPTH_STENCIL))++depth_transfer_test_uploads;
+    return ID3D11Device_CreateTexture2D(device,desc,data,texture);
+}
+#undef ID3D11Device_CreateTexture2D
+#define ID3D11Device_CreateTexture2D depth_image_create_for_test
 static unsigned protection_test_calls,protection_test_identical,protection_test_inspect=1;
 static BOOL protection_for_test(void *address,SIZE_T bytes,DWORD protection,DWORD *previous) {
     MEMORY_BASIC_INFORMATION region;
@@ -102,6 +133,7 @@ static __declspec(noinline) ptrdiff_t attribute_offset_for_test(void) {
 #define xbox_GetMemoryOffset attribute_offset_for_test
 static unsigned query_status_calls,query_event_payload_calls;
 static unsigned query_context_getter_calls;
+static unsigned cache_invalidation_scans;
 static UINT vertex_stream_test_bytes;
 static UINT vertex_upload_for_test(const void *data,UINT vertex_bytes,const void *indices,UINT index_bytes,ID3D11Buffer **buffer) {
     vertex_stream_test_bytes=vertex_bytes+index_bytes;
@@ -145,11 +177,17 @@ static HRESULT pixel_state_map_for_test(ID3D11DeviceContext *,ID3D11Resource *,U
 #define d3d8_GetD3D11Context query_context_for_test
 #define memcmp texture_compare_for_test
 #include "nv2a/nv2a_state.h"
+#include "kernel/nv2a_progress.h"
 static unsigned progress_kick_calls;
-static void progress_kick_for_test(NV2AState *gpu) {
-    ++progress_kick_calls;nv2a_fifo_request_progress(gpu);
+static int progress_kick_for_test(void) {
+    NV2AState *gpu=nv2a_get_state();
+    const LONG pending=gpu ? ReadAcquire(&gpu->pfifo.fifo_kick)&NV2A_FIFO_PROGRESS_PENDING : 0;
+    int result=nv2a_pb_schedule_progress_worker();
+    if(gpu && !pending && (ReadAcquire(&gpu->pfifo.fifo_kick)&NV2A_FIFO_PROGRESS_PENDING))
+        ++progress_kick_calls;
+    return result;
 }
-#define nv2a_fifo_request_progress progress_kick_for_test
+#define nv2a_pb_schedule_progress_worker progress_kick_for_test
 static unsigned prep_watch,prep_batch_calls,prep_pixel_calls,prep_geometry_calls,prep_draw_calls,prep_geometry_draws,prep_stage_unpack_calls,prep_in_geometry,prep_gs_cb_calls,prep_vs_cb_calls;
 static int prep_program,prep_fixed,prep_output;
 static unsigned prep_border_unpack_calls;
@@ -158,7 +196,16 @@ static unsigned cold_upload_watch,cold_upload_samples;
 static unsigned lru_selection_visits;
 static unsigned diagnostic_probes,diagnostic_dump_count,diagnostic_indices[128],dxt_palette_work;
 static void prep_validate_bindings(ID3D11DeviceContext *ctx);
+extern uint64_t g_nvk_timings[8];
+static unsigned ring_vk_waits;
+static int ring_wait_watch;
+static int ring_wait_for_test(uint64_t serial) {
+    if(ring_wait_watch)++ring_vk_waits;
+    return nvk_wait(serial);
+}
+#define nvk_wait ring_wait_for_test
 #include "prep_src/kernel/nv2a_pb_exec.c"
+#undef nvk_wait
 #undef nv2a_fifo_kick
 #undef memcmp
 #undef d3d8_upload_vertices
@@ -423,10 +470,10 @@ static void verify_swizzled_regions(void) {
     unrelated->dirty=1;
     hw_protect(unrelated->memory,unrelated->memory_offset,hw_color_bytes(unrelated),PAGE_NOACCESS,HW_PROTECT_NORMAL);
     uint32_t *output=(uint32_t *)(xbox_GetMemoryOffset()+0x80180000u);
-    hw_defer_output((uint8_t *)output,0x12345678);assert(s_hw_query_count==1);
+    hw_defer_output((uint8_t *)output,0x12345678);assert(nv2a_pb_completion_count()==1);
     readbacks=s_gpu.hardware_color_readbacks;
     method(NV097_SET_SURFACE_FORMAT,0x08070224);assert(hw_color(0)==color);
-    assert(!s_hw_query_count && *output==0x12345678 && !unrelated->dirty);
+    assert(!nv2a_pb_completion_count() && *output==0x12345678 && !unrelated->dirty);
     assert(s_gpu.hardware_color_readbacks==readbacks+1);
     fprintf(stderr,"[CLEAN LAYOUT] clean equal extent skips unrelated publication; native new-layout pixels, dirty old-layout encoding, retained taller extent and pending output preserved\n");
 
@@ -494,10 +541,10 @@ static HANDLE fault_observed;
 #include "d3d8_swizzle.h"
 
 /* Original API readback, including the actual bound D3D resource. */
-static void alias_read_bound(uint32_t *out,unsigned width,unsigned height,HwColor *guest) {
+static void alias_read_bound(uint32_t *out,unsigned width,unsigned height,HwColor *guest,NvkImage *bound_image) {
     if(d3d8_IsNativeVulkan()) {
-        if(guest)assert(s_hw_vk_textures[0]==guest->native_surface);
-        assert(nvk_image_read(s_hw_vk_textures[0],out,width*4));
+        if(guest)assert(bound_image==guest->native_surface);
+        assert(nvk_image_read(bound_image,out,width*4));
     } else {
         ID3D11DeviceContext *ctx=d3d8_GetD3D11Context();
         ID3D11ShaderResourceView *srv=NULL;ID3D11Resource *resource=NULL;
@@ -534,6 +581,7 @@ static const void *alias_asset(const void *raw,size_t bytes,unsigned width,unsig
     ++alias_normal_calls;*ow=width;*oh=height;return alias_asset_pixels;
 }
 static void verify_swizzled_argb_alias(void) {
+    NvkImage *bound_image=NULL;
     seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();
     method(NV097_SET_SURFACE_COLOR_OFFSET,0x400000);
     method(NV097_SET_SURFACE_CLIP_HORIZONTAL,1024u<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,512u<<16);
@@ -563,32 +611,32 @@ static void verify_swizzled_argb_alias(void) {
     target->upload_needed=1;
     uint64_t color_uploads=s_gpu.hardware_color_uploads;
     uint64_t reads=s_gpu.hardware_color_readbacks,uploads=s_gpu.hardware_texture_uploads;
-    hw_texture_bind(0,target);
+    bound_image=hw_texture_bind(0,target);
     assert(s_gpu.hardware_color_readbacks==reads && source->dirty && unrelated->dirty);
     assert(s_gpu.hardware_texture_uploads==uploads && s_gpu.hardware_color_uploads==color_uploads+1);
     MEMORY_BASIC_INFORMATION source_page;assert(VirtualQuery((void *)(xbox_GetMemoryOffset()+source->address),&source_page,sizeof source_page));assert(source_page.Protect==PAGE_NOACCESS);
-    alias_read_bound(actual,w,h,source);assert(!memcmp(actual,reference,n*4));
+    alias_read_bound(actual,w,h,source,bound_image);assert(!memcmp(actual,reference,n*4));
     /* Read backing through a temporarily restored protection, without publishing it. */
     hw_protect(source->memory,source->memory_offset,hw_color_bytes(source),PAGE_READWRITE,HW_PROTECT_NORMAL);
     for(size_t i=0;i<n*4;i++)assert(ram[i]==0xA5);
     hw_protect(source->memory,source->memory_offset,hw_color_bytes(source),PAGE_NOACCESS,HW_PROTECT_NORMAL);
-    hw_texture_bind(0,target);alias_read_bound(actual,w,h,source);assert(!memcmp(actual,reference,n*4));
+    bound_image=hw_texture_bind(0,target);alias_read_bound(actual,w,h,source,bound_image);assert(!memcmp(actual,reference,n*4));
     assert(s_gpu.hardware_color_readbacks==reads && source->dirty && unrelated->dirty);
     /* Actual guest read goes through the original fault/publication path. */
     assert(BRIDGE_MEM32(source->address)==reference[0]);assert(!source->dirty);
     xbox_unswizzle_rect(actual,ram,w,h,4);assert(!memcmp(actual,reference,n*4));
     /* CPU write makes the source ineligible and the original texture path observes it. */
-    BRIDGE_MEM32(source->address)=0x7F123456;hw_texture_bind(0,target);
-    alias_read_bound(actual,w,h,NULL);xbox_unswizzle_rect(reference,ram,w,h,4);assert(!memcmp(actual,reference,n*4));
+    BRIDGE_MEM32(source->address)=0x7F123456;bound_image=hw_texture_bind(0,target);
+    alias_read_bound(actual,w,h,NULL,bound_image);xbox_unswizzle_rect(reference,ram,w,h,4);assert(!memcmp(actual,reference,n*4));
     /* Partial publication: GPU is changed everywhere, RAM only inside original rect. */
     const RECT partial={17,129,119,233};memcpy(saved,ram,n*4);
     for(size_t i=0;i<n*scale*scale;i++)pattern[i]^=0x5A6B7C8Du;
     alias_dirty(source,partial);alias_write_render(source,pattern);
     target->upload_needed=1;color_uploads=s_gpu.hardware_color_uploads;
-    reads=s_gpu.hardware_color_readbacks;hw_texture_bind(0,target);
+    reads=s_gpu.hardware_color_readbacks;bound_image=hw_texture_bind(0,target);
     assert(s_gpu.hardware_color_readbacks>reads && !source->dirty);
     assert(target->upload_needed && s_gpu.hardware_color_uploads==color_uploads);
-    xbox_unswizzle_rect(reference,ram,w,h,4);alias_read_bound(actual,w,h,NULL);assert(!memcmp(actual,reference,n*4));
+    xbox_unswizzle_rect(reference,ram,w,h,4);alias_read_bound(actual,w,h,NULL,bound_image);assert(!memcmp(actual,reference,n*4));
     xbox_unswizzle_rect(actual,saved,w,h,4);
     for(unsigned y=0;y<h;y++)for(unsigned x=0;x<w;x++)
         if(x<(unsigned)partial.left || x>=(unsigned)partial.right || y<(unsigned)partial.top || y>=(unsigned)partial.bottom)
@@ -603,30 +651,30 @@ static void verify_swizzled_argb_alias(void) {
     }
     assert(actual[0]!=reference[0]);
     /* Clean-after-partial remains on the RAM-decoded path. */
-    hw_texture_bind(0,target);alias_read_bound(actual,w,h,NULL);assert(!memcmp(actual,reference,n*4));
+    bound_image=hw_texture_bind(0,target);alias_read_bound(actual,w,h,NULL,bound_image);assert(!memcmp(actual,reference,n*4));
     /* Pending relevant output must be published before raw texture decode. */
     alias_dirty(source,(RECT){0,0,w,h});hw_defer_output((uint8_t *)(xbox_GetMemoryOffset()+source->address),0xCC445566);
-    hw_texture_bind(0,target);assert(!s_hw_query_count && BRIDGE_MEM32(source->address)==0xCC445566);
-    xbox_unswizzle_rect(reference,ram,w,h,4);alias_read_bound(actual,w,h,NULL);assert(!memcmp(actual,reference,n*4));
+    bound_image=hw_texture_bind(0,target);assert(!nv2a_pb_completion_count() && BRIDGE_MEM32(source->address)==0xCC445566);
+    xbox_unswizzle_rect(reference,ram,w,h,4);alias_read_bound(actual,w,h,NULL,bound_image);assert(!memcmp(actual,reference,n*4));
     /* Other dirty color or depth in the complete source storage must exclude reuse. */
     for(unsigned kind=0;kind<2;kind++) {
         alias_dirty(source,(RECT){0,0,w,h});
         if(!kind)alias_dirty(overlap,(RECT){0,0,8,8});else {depth->dirty=1;hw_protect(depth->memory,depth->memory_offset,hw_depth_bytes(depth),PAGE_NOACCESS,HW_PROTECT_NORMAL);}
-        reads=s_gpu.hardware_color_readbacks;hw_texture_bind(0,target);assert(s_gpu.hardware_color_readbacks>reads && !source->dirty);
-        xbox_unswizzle_rect(reference,ram,w,h,4);alias_read_bound(actual,w,h,NULL);assert(!memcmp(actual,reference,n*4));
+        reads=s_gpu.hardware_color_readbacks;bound_image=hw_texture_bind(0,target);assert(s_gpu.hardware_color_readbacks>reads && !source->dirty);
+        xbox_unswizzle_rect(reference,ram,w,h,4);alias_read_bound(actual,w,h,NULL,bound_image);assert(!memcmp(actual,reference,n*4));
     }
     /* Distinct color pointer with the same physical memory is feedback, too. */
     assert(overlap!=source && overlap->memory==source->memory && hw_ranges_overlap(source->memory_offset,tex_face_stride(&texture),overlap->memory_offset,hw_color_bytes(overlap)));
-    alias_dirty(source,(RECT){0,0,w,h});reads=s_gpu.hardware_color_readbacks;hw_texture_bind(0,overlap);
+    alias_dirty(source,(RECT){0,0,w,h});reads=s_gpu.hardware_color_readbacks;bound_image=hw_texture_bind(0,overlap);
     assert(s_gpu.hardware_color_readbacks>reads && !source->dirty);
-    xbox_unswizzle_rect(reference,ram,w,h,4);alias_read_bound(actual,w,h,NULL);assert(!memcmp(actual,reference,n*4));
+    xbox_unswizzle_rect(reference,ram,w,h,4);alias_read_bound(actual,w,h,NULL,bound_image);assert(!memcmp(actual,reference,n*4));
     /* Query token is not rendered; the original normal callback chooses actual pixels. */
     alias_asset_pixels=malloc(n*4);assert(alias_asset_pixels);for(size_t i=0;i<n;i++)alias_asset_pixels[i]=0x7F1177AA;
     for(size_t i=0;i<n*scale*scale;i++)pattern[i]=0x2A5B8C9D;
     d3d8_SetTextureAssetLookup(alias_asset);alias_dirty(source,(RECT){0,0,w,h});alias_write_render(source,pattern);
     unsigned ow=123,oh=456;assert(d3d8_TextureAsset(NULL,tex_face_stride(&texture),w,h,&ow,&oh)==alias_asset_pixels && ow==123 && oh==456 && !alias_normal_calls);
-    hw_texture_bind(0,target);assert(alias_query_calls>=1 && alias_normal_calls>=1 && !source->dirty);
-    alias_read_bound(actual,w,h,NULL);assert(!memcmp(actual,alias_asset_pixels,n*4));
+    bound_image=hw_texture_bind(0,target);assert(alias_query_calls>=1 && alias_normal_calls>=1 && !source->dirty);
+    alias_read_bound(actual,w,h,NULL,bound_image);assert(!memcmp(actual,alias_asset_pixels,n*4));
     d3d8_SetTextureAssetLookup(NULL);free(alias_asset_pixels);alias_asset_pixels=NULL;
     /* Byte-disjoint targets on the same physical page must not weaken dirty source protection. */
     method(NV097_SET_SURFACE_CLIP_HORIZONTAL,8u<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,8u<<16);
@@ -639,8 +687,8 @@ static void verify_swizzled_argb_alias(void) {
     alias_dirty(page_source,(RECT){0,0,8,8});alias_write_render(page_source,tiny);samepage->upload_needed=1;
     s_gpu.texs[0]=(Texture){.offset=page_source->address,.width=8,.height=8,.pitch=32,.color=6,.levels=1,.valid=1};
     color_uploads=s_gpu.hardware_color_uploads;reads=s_gpu.hardware_color_readbacks;
-    hw_texture_bind(0,samepage);assert(!page_source->dirty && s_gpu.hardware_color_readbacks>reads && samepage->upload_needed && s_gpu.hardware_color_uploads==color_uploads);
-    alias_read_bound(actual,8,8,NULL);uint8_t *smallram=page_source->memory->host_view+page_source->memory_offset;
+    bound_image=hw_texture_bind(0,samepage);assert(!page_source->dirty && s_gpu.hardware_color_readbacks>reads && samepage->upload_needed && s_gpu.hardware_color_uploads==color_uploads);
+    alias_read_bound(actual,8,8,NULL,bound_image);uint8_t *smallram=page_source->memory->host_view+page_source->memory_offset;
     xbox_unswizzle_rect(reference,smallram,8,8,4);assert(!memcmp(actual,reference,8u*8u*4u));assert(BRIDGE_MEM32(page_source->address)==reference[0]);free(tiny);
     free(pattern);free(reference);free(actual);free(saved);
     fprintf(stderr,"[SW ARGB ALIAS] full pixels/alpha, retained RAM, repeat, CPU read/write, partial/clean, pending, color/depth overlap, physical feedback and asset contract\n");
@@ -650,6 +698,7 @@ static void verify_swizzled_argb_alias(void) {
  * Requires the previously prepared alias_write_render/alias_read_bound helpers.
  * Intentionally never calls a preserve/publication helper between the two binds. */
 static void verify_alias_followup_linear_consumer(void) {
+    NvkImage *bound_image=NULL;
     seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();
     method(NV097_SET_SURFACE_COLOR_OFFSET,0xA00000);
     method(NV097_SET_SURFACE_CLIP_HORIZONTAL,32u<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,32u<<16);
@@ -677,16 +726,16 @@ static void verify_alias_followup_linear_consumer(void) {
     s_gpu.rc.stage_program=1;
     s_gpu.texs[0]=(Texture){.offset=source->address,.width=32,.height=32,.pitch=128,.color=6,.levels=1,.valid=1};
     uint64_t reads=s_gpu.hardware_color_readbacks;
-    hw_texture_bind(0,target);
+    bound_image=hw_texture_bind(0,target);
     assert(source->dirty && s_gpu.hardware_color_readbacks==reads);
     for(unsigned i=0;i<sizeof reference;i++)assert(ram[i]==0xA5);
-    alias_read_bound(bound,32,32,source);
+    alias_read_bound(bound,32,32,source,bound_image);
     /* The next original linear alias must consume the source publication before upload. */
     s_gpu.texs[0]=(Texture){.offset=linear->address,.width=64,.height=16,.pitch=256,.color=0x12,.levels=1,.valid=1};
-    hw_texture_bind(0,target);
+    bound_image=hw_texture_bind(0,target);
     assert(!source->dirty && !linear->upload_needed && s_gpu.hardware_color_readbacks==reads+1);
     assert(!memcmp(ram,reference,sizeof reference));
-    if(d3d8_IsNativeVulkan())assert(s_hw_vk_textures[0]==hw_vk_render(linear));
+    if(d3d8_IsNativeVulkan())assert(bound_image==hw_vk_render(linear));
     else {
         ID3D11ShaderResourceView *srv=NULL;ID3D11Resource *resource=NULL;
         ID3D11DeviceContext_PSGetShaderResources(d3d8_GetD3D11Context(),0,1,&srv);assert(srv);
@@ -694,7 +743,7 @@ static void verify_alias_followup_linear_consumer(void) {
         assert(resource==(ID3D11Resource *)((D3D8Surface *)hw_render_surface(linear))->d3d11_texture);
         ID3D11Resource_Release(resource);ID3D11ShaderResourceView_Release(srv);
     }
-    alias_read_bound(bound,64*scale,16*scale,NULL);
+    alias_read_bound(bound,64*scale,16*scale,NULL,bound_image);
     for(unsigned y=0;y<16*scale;y++)for(unsigned x=0;x<64*scale;x++)
         assert(bound[(size_t)y*64*scale+x]==reference[(size_t)(y/scale)*64+x/scale]);
     assert(BRIDGE_MEM32(source->address)==reference[0]);
@@ -731,12 +780,12 @@ static void verify_clean_texture_overlap(void) {
      * this clean texture overlaps a retained colour identity. */
     hw_defer_output((uint8_t *)(xbox_GetMemoryOffset()+0x80180000u),0x11223344);
     hw_texture_bind(0,hw_color(0));
-    assert(s_hw_query_count==1 && unrelated->dirty && s_gpu.hardware_color_readbacks==readbacks);
+    assert(nv2a_pb_completion_count()==1 && unrelated->dirty && s_gpu.hardware_color_readbacks==readbacks);
     /* The existing physical texture-range query still collects relevant output,
      * including earlier queued outputs, before reading the texture bytes. */
     hw_defer_output((uint8_t *)(xbox_GetMemoryOffset()+source_color->address),0xffabcdef);
     hw_texture_bind(0,hw_color(0));
-    assert(!s_hw_query_count && memory[0]==0xffabcdef && unrelated->dirty);
+    assert(!nv2a_pb_completion_count() && memory[0]==0xffabcdef && unrelated->dirty);
     assert(BRIDGE_MEM32(0x80180000u)==0x11223344);
     assert(s_gpu.hardware_color_readbacks==readbacks);
     assert(!memcmp(s_hw_textures->raw,memory,128u*256u*4u));
@@ -761,26 +810,26 @@ static void verify_host_write_scope(const char *path) {
     HwColor *color=hw_color(0);HwDepth *depth=hw_depth();assert(color->dirty && depth->dirty);
     uint64_t reads=s_gpu.hardware_color_readbacks;
     uint32_t *unrelated=(uint32_t *)(xbox_GetMemoryOffset()+0x80180000u);
-    hw_defer_output((uint8_t *)unrelated,0x11223344);assert(s_hw_query_count==1);
+    hw_defer_output((uint8_t *)unrelated,0x11223344);assert(nv2a_pb_completion_count()==1);
     HANDLE file=CreateFileA(path,GENERIC_READ|GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);assert(file!=INVALID_HANDLE_VALUE);
     uint32_t word=0xff123456;DWORD written=0;assert(WriteFile(file,&word,4,&written,NULL) && written==4);
     LARGE_INTEGER offset={0};XBOX_IO_STATUS_BLOCK ios={0};
     uint32_t *disjoint=(uint32_t *)(xbox_GetMemoryOffset()+0x80200000u);disjoint[1]=0xaabbccdd;
     assert(xbox_NtReadFile(file,NULL,NULL,NULL,&ios,disjoint,8,&offset)==STATUS_SUCCESS);
     assert(ios.Information==4 && disjoint[0]==word && disjoint[1]==0xaabbccdd);
-    assert(color->dirty && depth->dirty && s_gpu.hardware_color_readbacks==reads && s_hw_query_count==1);
+    assert(color->dirty && depth->dirty && s_gpu.hardware_color_readbacks==reads && nv2a_pb_completion_count()==1);
     assert(xbox_NtReadFile(INVALID_HANDLE_VALUE,NULL,NULL,NULL,&ios,disjoint,8,&offset)<0);
-    assert(color->dirty && depth->dirty && s_gpu.hardware_color_readbacks==reads && s_hw_query_count==1);
+    assert(color->dirty && depth->dirty && s_gpu.hardware_color_readbacks==reads && nv2a_pb_completion_count()==1);
     /* Query on the destination page but outside the bytes must finish first,
      * including preceding unrelated FIFO entries. */
-    uint32_t *c=(uint32_t *)((uint8_t *)color->memory->views.cpu_views[1]+color->memory_offset);
+    uint32_t *c=(uint32_t *)((uint8_t *)color->memory->views.cpu_views[1].base+color->memory_offset);
     hw_defer_output((uint8_t *)c+1024,0x55667788);
     assert(xbox_NtReadFile(file,NULL,NULL,NULL,&ios,c+1,8,&offset)==STATUS_SUCCESS);
     const uint32_t *cm=(const uint32_t *)(color->memory->host_view+color->memory_offset);
     assert(ios.Information==4 && cm[0]==0xff334455 && cm[1]==word && cm[2]==0xff334455);
     assert(!color->dirty && color->upload_needed && depth->dirty && s_gpu.hardware_color_readbacks==reads+1);
-    assert(!s_hw_query_count && *unrelated==0x11223344 && cm[256]==0x55667788);
-    uint32_t *d=(uint32_t *)((uint8_t *)depth->memory->views.cpu_views[1]+depth->memory_offset);
+    assert(!nv2a_pb_completion_count() && *unrelated==0x11223344 && cm[256]==0x55667788);
+    uint32_t *d=(uint32_t *)((uint8_t *)depth->memory->views.cpu_views[1].base+depth->memory_offset);
     assert(xbox_NtReadFile(file,NULL,NULL,NULL,&ios,d+1,8,&offset)==STATUS_SUCCESS);
     const uint32_t *dm=(const uint32_t *)(depth->memory->host_view+depth->memory_offset);
     assert(ios.Information==4 && dm[0]==0x2468ac7b && dm[1]==word && dm[2]==0x2468ac7b);
@@ -795,7 +844,7 @@ static void verify_host_write_scope(const char *path) {
     HwDepth *second=hw_depth();
     assert(second!=depth && second->memory==depth->memory && second->memory==color->memory);
     assert(!color->upload_needed && !depth->upload_needed && !second->upload_needed);
-    assert(!color->dirty && !depth->dirty && !second->dirty && !s_hw_query_count);
+    assert(!color->dirty && !depth->dirty && !second->dirty && !nv2a_pb_completion_count());
     const uint32_t *dm2=(const uint32_t *)(second->memory->host_view+second->memory_offset);
     uint32_t old_depth[2]={dm[0],dm[1]},old_second=dm2[0];
     unsigned protects=protection_test_calls;
@@ -835,33 +884,41 @@ static void verify_texture_content_reuse(const char *snapshot,const char *memory
     uint32_t *raw=(uint32_t *)(xbox_GetMemoryOffset()+0x80080000u);
     for(unsigned i=0;i<4096;i++) raw[i]=0xff335577;
     Texture source={.offset=0x80080000u,.width=64,.height=64,.pitch=256,.color=6,.levels=1,.valid=1};
-    s_gpu.texs[0]=source;s_gpu.rc.stage_program=1;hw_texture_bind(0,hw_color(0));
+    s_gpu.texs[0]=source;s_gpu.rc.stage_program=1;
+    NvkImage *bound_image=hw_texture_bind(0,hw_color(0));
     HwTexture *entry=s_hw_textures;assert(entry && entry->raw_size==16384 && entry->content_valid);
+    assert(bound_image==entry->native);
+    s_gpu.rc.stage_program=0;assert(hw_texture_bind(0,hw_color(0))==NULL);
+    s_gpu.rc.stage_program=1;assert(hw_texture_bind(0,hw_color(0))==bound_image);
+    s_gpu.texs[1]=source;s_gpu.rc.stage_program|=1u<<5;
+    assert(hw_texture_bind(1,hw_color(0))==bound_image);
+    s_gpu.rc.stage_program=1;assert(hw_texture_bind(1,hw_color(0))==NULL);
+    assert(hw_texture_bind(0,hw_color(0))==bound_image);
     texture_compare_left=entry->raw;texture_compare_calls=0;
     uint64_t uploads=s_gpu.hardware_texture_uploads;
-    for(unsigned i=0;i<100;i++) hw_texture_bind(0,hw_color(0));
+    for(unsigned i=0;i<100;i++) assert(hw_texture_bind(0,hw_color(0))==bound_image);
     assert(!texture_compare_calls && s_gpu.hardware_texture_uploads==uploads);
     assert(texture_first_pixel(entry)==0xff335577);
     for(unsigned view=0;view<entry->memory->views.view_count;view++) {
-        volatile uint32_t *alias=(volatile uint32_t *)((uint8_t *)entry->memory->views.cpu_views[view]+entry->memory_offset);
+        volatile uint32_t *alias=(volatile uint32_t *)((uint8_t *)entry->memory->views.cpu_views[view].base+entry->memory_offset);
         uint32_t expected=0xff446600+view;
         uint32_t *unrelated=(uint32_t *)(xbox_GetMemoryOffset()+0x80180000u);
         hw_defer_output((uint8_t *)unrelated,0x11223300+view);
-        assert(s_hw_query_count==1 && s_hw_queries[0].pending);
+        assert(nv2a_pb_completion_count()==1 && s_hw_queries[0].pending);
         alias[0]=expected;alias[1024]=expected+1;
         /* A guarded texture write has no dependency on another physical page.
          * Preserve the existing queued output until an actual consumer needs it. */
-        assert(s_hw_query_count==1 && s_hw_queries[0].pending);
+        assert(nv2a_pb_completion_count()==1 && s_hw_queries[0].pending);
         assert(!entry->content_valid);hw_texture_bind(0,hw_color(0));
         assert(entry->content_valid && !memcmp(entry->raw,raw,entry->raw_size));
         assert(texture_first_pixel(entry)==expected);
-        assert(s_hw_query_count==1 && s_hw_queries[0].pending);
+        assert(nv2a_pb_completion_count()==1 && s_hw_queries[0].pending);
         /* A write sharing an output page must still collect the original queue
          * before making that page writable, including every earlier output. */
         hw_defer_output((uint8_t *)(alias+2),0xffabcdef);
         hw_defer_output((uint8_t *)alias,0xff654321);
         alias[0]=expected;
-        assert(!s_hw_query_count && raw[0]==expected && raw[2]==0xffabcdef);
+        assert(!nv2a_pb_completion_count() && raw[0]==expected && raw[2]==0xffabcdef);
         assert(*unrelated==0x11223300+view && !entry->content_valid);
         hw_texture_bind(0,hw_color(0));assert(texture_first_pixel(entry)==expected);
     }
@@ -878,7 +935,7 @@ static void verify_texture_content_reuse(const char *snapshot,const char *memory
     uint32_t file_pixel=0xff123456;DWORD written=0;
     assert(WriteFile(file,&file_pixel,4,&written,NULL) && written==4);
     LARGE_INTEGER offset={0};XBOX_IO_STATUS_BLOCK ios={0};
-    uint32_t *alias=(uint32_t *)((uint8_t *)entry->memory->views.cpu_views[1]+entry->memory_offset);
+    uint32_t *alias=(uint32_t *)((uint8_t *)entry->memory->views.cpu_views[1].base+entry->memory_offset);
     assert(xbox_NtReadFile(file,NULL,NULL,NULL,&ios,alias,4,&offset)==STATUS_SUCCESS);
     assert(ios.Information==4 && !entry->content_valid && !overlap->content_valid);hw_texture_bind(0,hw_color(0));
     assert(texture_first_pixel(entry)==file_pixel);
@@ -889,7 +946,9 @@ static void verify_texture_content_reuse(const char *snapshot,const char *memory
     xbox_MmSetAddressProtect(alias,4096,PAGE_READWRITE);CloseHandle(file);
     hw_texture_bind(0,hw_color(0));
     hw_defer_output((uint8_t *)raw,0xffabcdef);hw_texture_bind(0,hw_color(0));
-    assert(!s_hw_query_count && texture_first_pixel(entry)==0xffabcdef);
+    assert(!nv2a_pb_completion_count() && texture_first_pixel(entry)==0xffabcdef);
+    hw_defer_output((uint8_t *)raw,0xff112233);hw_texture_bind(0,hw_color(0));
+    assert(!nv2a_pb_completion_count() && texture_first_pixel(entry)==0xff112233);
 
     uint32_t *palette=(uint32_t *)(xbox_GetMemoryOffset()+0x80090000u);
     uint32_t *palette2=(uint32_t *)(xbox_GetMemoryOffset()+0x80091000u);
@@ -903,16 +962,19 @@ static void verify_texture_content_reuse(const char *snapshot,const char *memory
     uint32_t *gap=(uint32_t *)(xbox_GetMemoryOffset()+0x80088000u);
     hw_defer_output((uint8_t *)gap,0x10203040);
     hw_texture_bind(0,hw_color(0));
-    assert(s_hw_query_count==1 && s_hw_queries[0].pending);
+    assert(nv2a_pb_completion_count()==1 && s_hw_queries[0].pending);
     hw_defer_output((uint8_t *)palette,0xff446688);
     hw_texture_bind(0,hw_color(0));
-    assert(!s_hw_query_count && *gap==0x10203040 && texture_first_pixel(paletted)==0xff446688);
+    assert(!nv2a_pb_completion_count() && *gap==0x10203040 && texture_first_pixel(paletted)==0xff446688);
+    hw_defer_output((uint8_t *)palette,0xff774411);
+    hw_texture_bind(0,hw_color(0));
+    assert(!nv2a_pb_completion_count() && texture_first_pixel(paletted)==0xff774411);
     hw_defer_output((uint8_t *)raw,0x01010101);
     hw_texture_bind(0,hw_color(0));
-    assert(!s_hw_query_count && texture_first_pixel(paletted)==palette[1]);
+    assert(!nv2a_pb_completion_count() && texture_first_pixel(paletted)==palette[1]);
     hw_defer_output((uint8_t *)raw,0);
     hw_texture_bind(0,hw_color(0));
-    assert(!s_hw_query_count && texture_first_pixel(paletted)==0xff446688);
+    assert(!nv2a_pb_completion_count() && texture_first_pixel(paletted)==0xff774411);
     source.palette=0x80091000u;s_gpu.texs[0]=source;hw_texture_bind(0,hw_color(0));
     assert(texture_first_pixel(paletted)==palette2[0]);
     palette2[0]=0xff112233;assert(!paletted->content_valid);hw_texture_bind(0,hw_color(0));
@@ -954,6 +1016,247 @@ static void verify_vertex_bytes(const unsigned char *expected,UINT bytes,UINT ve
     ID3D11DeviceContext_Unmap(ctx,(ID3D11Resource *)staging,0);
     ID3D11Buffer_Release(staging);ID3D11Buffer_Release(vb);ID3D11Buffer_Release(ib);
 }
+
+static void verify_mixed_vertex_ingress(void) {
+    if(!d3d8_IsNativeVulkan())return;
+    NvkDraw observed={0};
+    seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();
+    const unsigned n=4096;const uint32_t mask=0x1fff, arrays=(1u<<0)|(1u<<3);
+    assert((uint64_t)n*(13*16u+8u)>HW_VERTEX_CACHE_ENTRY_BYTES);
+    for(unsigned attr=0;attr<16;attr++) {
+        method(NV097_SET_VERTEX_DATA_ARRAY_FORMAT+attr*4,(arrays&(1u<<attr))?0x1042:0);
+        method(NV097_SET_VERTEX_DATA_ARRAY_OFFSET+attr*4,attr==3?0xA0000:0x80000);
+        for(unsigned j=0;j<4;j++) {
+            float v=(float)(attr*8+j+1)/128;uint32_t bits;memcpy(&bits,&v,4);
+            method(NV097_SET_VERTEX_DATA4F_M+attr*16+j*4,bits);
+        }
+    }
+    for(unsigned attr=0;attr<4;attr+=3) {
+        float *data=(float *)(xbox_GetMemoryOffset()+0x80000000u+(attr?0xA0000:0x80000));
+        for(unsigned row=0;row<n;row++)for(unsigned j=0;j<4;j++)data[row*4+j]=(float)((row%29)+j+1)/128;
+    }
+    unsigned slot=0;
+    for(unsigned attr=0;attr<16;attr++)if(mask&(1u<<attr)) {
+        uint32_t word[4]={0,(1u<<21)|(attr<<9)|0x1b,2u<<26,(15u<<12)|(1u<<11)|(attr?3u<<3:0)};
+        if(!(mask&(~0u<<(attr+1))))word[3]|=1;
+        nv2a_vsh_set_instruction(slot++,word);
+    }
+    nv2a_vsh_set_start_slot(0);assert(nv2a_vsh_inputs_used()==mask);
+    method(NV097_SET_TRANSFORM_EXECUTION_MODE,2);
+    ingress_record=&observed;
+    method(NV097_SET_BEGIN_END,5);
+    /* Original DRAW_ARRAYS accepts256 vertices per method; preserve one draw. */
+    for(unsigned first=0;first<n;first+=256)method(NV097_DRAW_ARRAYS,first|(255u<<24));
+    method(NV097_SET_BEGIN_END,0);
+    assert(!s_hw_vertex_batch && s_hw_program_vertex_count==n);
+    NvkDraw *draw=&observed;
+    assert(draw->current_bytes==11*16 && draw->stride==2*16);
+    assert(draw->vertex_bytes==(size_t)n*32+11*16 && draw->indices);
+    size_t total=draw->vertex_bytes+(size_t)draw->count*4;
+    unsigned char *actual=malloc(total);assert(actual);
+    assert(nvk_read_upload(native_vertex_generation,native_vertex_offset,actual,total));
+    VkVertexInputAttributeDescription original[16];
+    unsigned attributes=nvk_shader_vertex_attributes(draw->vertex,mask,original);
+    assert(attributes==draw->attribute_count);
+    unsigned checked=0,array_locations=0,current_locations=0;
+    for(unsigned i=0;i<attributes;i++) {
+        unsigned rank=original[i].offset/16,attr=0;
+        for(;attr<16;attr++)if(mask&(1u<<attr)){if(!rank)break;--rank;}
+        assert(attr<16);
+        VkVertexInputAttributeDescription *bound=NULL;
+        for(unsigned j=0;j<draw->attribute_count;j++)if(draw->attributes[j].location==original[i].location)bound=&draw->attributes[j];
+        assert(bound && bound->format==original[i].format);
+        assert(bound->binding==((arrays&(1u<<attr))?0:1));
+        if(bound->binding)++current_locations;else ++array_locations;
+        size_t base=bound->binding?draw->vertex_bytes-draw->current_bytes:0;
+        for(unsigned row=0;row<n;row++) {
+            float expected[4];fetch_attr(&s_gpu.attr[attr],row,expected);
+            size_t address=base+bound->offset+(bound->binding?0:(size_t)row*draw->stride);
+            assert(address+16<=draw->vertex_bytes && !memcmp(actual+address,expected,16));++checked;
+        }
+    }
+    assert(array_locations && current_locations);
+    /* Original producer index assembly is authoritative; check the entireupload. */
+    assert(!memcmp(actual+draw->vertex_bytes,s_hw_program_upload.indices,(size_t)draw->count*4));
+    unsigned indices=draw->count;free(actual);
+    method(NV097_SET_BEGIN_END,5);method(NV097_DRAW_ARRAYS,2u<<24);method(NV097_SET_BEGIN_END,0);
+    draw=&observed;assert(draw->current_bytes==0 && draw->stride==13*16);
+    for(unsigned i=0;i<draw->attribute_count;i++)assert(draw->attributes[i].binding==0);
+    fprintf(stderr,"[MIXED INGRESS] rows=%u fields=%u full_indices=%u bindings=%u/%u current=176 stride=32; subsequent3rowdraw originalstride208/current0 PASS\n",n,checked,indices,array_locations,current_locations);
+    ingress_record=NULL;
+    nv2a_pb_checkpoint_publish();
+}
+
+
+static void verify_packed28_vertex_ingress(void) {
+    if(!d3d8_IsNativeVulkan())return;
+    seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();
+    const unsigned n=9600;
+    const uint32_t mask=0x1f9b,arrays=(1u<<0)|(1u<<3)|(1u<<9);
+    assert((uint64_t)n*(10*16u+8u)>HW_VERTEX_CACHE_ENTRY_BYTES);
+    for(unsigned attr=0;attr<16;++attr) {
+        unsigned format=attr==0?0x1c42:attr==3?0x1c40:attr==9?0x1c22:0;
+        unsigned offset=0x80000+(attr==3?16:attr==9?20:0);
+        method(NV097_SET_VERTEX_DATA_ARRAY_FORMAT+attr*4,format);
+        method(NV097_SET_VERTEX_DATA_ARRAY_OFFSET+attr*4,offset);
+        for(unsigned j=0;j<4;++j) {
+            float value=(float)(attr*4+j+1)/128;uint32_t bits;
+            memcpy(&bits,&value,4);
+            method(NV097_SET_VERTEX_DATA4F_M+attr*16+j*4,bits);
+        }
+    }
+    unsigned char *source=(unsigned char *)(xbox_GetMemoryOffset()+0x80080000u);
+    const uint32_t colors[]={0x71496dabu,0xc300ff39u,0xff0102feu,0xffffffffu};
+    for(unsigned row=0;row<n;++row) {
+        float position[4]={(float)(row%160),(float)(row/160),1,1};
+        float uv[2]={(float)(row%160)/160,(float)(row/160)/60};
+        memcpy(source+row*28,position,16);
+        memcpy(source+row*28+16,&colors[row%4],4);
+        memcpy(source+row*28+20,uv,8);
+    }
+    method(NV097_SET_TRANSFORM_EXECUTION_MODE,2);
+    method(NV097_SET_PROVOKING_VERTEX,1);
+    NvkDraw observed={0};ingress_record=&observed;
+    char *strip_source=d3d8_vsh_program_strip_source();assert(strip_source);
+    const char *ordinary_source=d3d8_vsh_geometry_source();
+    assert(!memcmp(strip_source,ordinary_source,strlen(ordinary_source)));
+    assert(!strstr(ordinary_source,"main_strip") && strstr(strip_source+strlen(ordinary_source),"main_strip"));
+    free(strip_source);
+    for(unsigned pass=0;pass<5;++pass) {
+        if(pass>=3) {
+            method(NV097_SET_DEPTH_TEST_ENABLE,0);method(NV097_SET_STENCIL_TEST_ENABLE,0);
+            method(0x17CC,0);method(NV097_SET_CULL_FACE_ENABLE,0);
+            method(NV097_SET_LIGHT_TWO_SIDE_ENABLE,0);
+            method(NV097_SET_FRONT_POLYGON_MODE,0x1b02);method(NV097_SET_BACK_POLYGON_MODE,0x1b02);
+            method(NV097_SET_SHADE_MODE,pass==4?NV097_SET_SHADE_MODE_V_FLAT:NV097_SET_SHADE_MODE_V_SMOOTH);
+        }
+        /* Keep BGRA live in the first draw and float2/default lanes live in
+         * the last draw; unused VSH outputs may otherwise be removed by DXC. */
+        unsigned slot=0;
+        for(unsigned attr=0;attr<16;++attr)if(mask&(1u<<attr)) {
+            unsigned output=attr==0?0:attr==(pass==2?9:3)?3:4;
+            uint32_t word[4]={0,(1u<<21)|(attr<<9)|0x1b,2u<<26,(15u<<12)|(1u<<11)|(output<<3)};
+            if(!(mask&(~0u<<(attr+1))))word[3]|=1;
+            nv2a_vsh_set_instruction(slot++,word);
+        }
+        nv2a_vsh_set_start_slot(0);assert(nv2a_vsh_inputs_used()==mask);
+        method(NV097_SET_BEGIN_END,6);
+        if(pass==1) {
+            /* Reversed guest indices must retain the original expanded path. */
+            for(unsigned row=0;row<n;++row)method(NV097_ARRAY_ELEMENT32,n-1-row);
+        } else {
+            for(unsigned first=0;first<n;first+=256) {
+                unsigned count=n-first<256?n-first:256;
+                method(NV097_DRAW_ARRAYS,first|((count-1u)<<24));
+            }
+        }
+        const int packed=pass!=1 && nvk_packed28_vertex_input_supported();
+        const int strip=pass==3 && packed;
+        const size_t strip_bytes=(size_t)n*28+7*16;
+        const uint64_t uploads=s_gpu.hardware_vertex_stream_uploads;
+        if(strip)memset(s_hw_program_upload.vertex,0xa5,strip_bytes);
+        method(NV097_SET_BEGIN_END,0);
+        const NvkDraw *draw=&observed;
+        if(strip) {
+            assert(draw->upload_generation==&s_hw_strip_snapshot.generation);
+            assert(!s_hw_strip_snapshot.mapped && s_gpu.hardware_vertex_stream_uploads==uploads+1);
+            for(size_t byte=0;byte<strip_bytes;++byte)
+                assert(((const unsigned char *)s_hw_program_upload.vertex)[byte]==0xa5);
+        }
+        assert(!s_hw_vertex_batch && s_hw_program_vertex_count==n);
+        assert(draw->current_bytes==7*16 && draw->stride==(packed?28:48));
+        assert(draw->vertex_bytes==(size_t)n*draw->stride+7*16);
+        assert(draw->count==(strip?n:(n-2)*6));
+        assert(strip?!draw->indices:draw->indices!=NULL);
+        assert(draw->topology==(strip?VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY));
+        size_t total=draw->vertex_bytes+(draw->indices?(size_t)draw->count*4:0);
+        unsigned char *actual=malloc(total);assert(actual);
+        assert(nvk_read_upload(native_vertex_generation,native_vertex_offset,actual,total));
+        if(packed)assert(!memcmp(actual,source,n*28));
+        else for(unsigned row=0;row<n;++row) {
+            const unsigned active[]={0,3,9};
+            for(unsigned field=0;field<3;++field) {
+                float expected[4];fetch_attr(&s_gpu.attr[active[field]],pass==1?n-1-row:row,expected);
+                assert(!memcmp(actual+(size_t)row*48+field*16,expected,16));
+            }
+        }
+        unsigned current=0;
+        for(unsigned attr=0;attr<16;++attr)if((mask&(1u<<attr)) && !(arrays&(1u<<attr))) {
+            float expected[4];fetch_attr(&s_gpu.attr[attr],0,expected);
+            assert(!memcmp(actual+(size_t)n*draw->stride+current++*16,expected,16));
+        }
+        assert(current==7);
+        VkVertexInputAttributeDescription original[16];
+        unsigned count=nvk_shader_vertex_attributes(draw->vertex,mask,original);
+        assert(count && count<=10 && count==draw->attribute_count);
+        unsigned raw_color=0,raw_uv=0;
+        for(unsigned i=0;i<count;++i) {
+            unsigned rank=original[i].offset/16,attr=0;
+            for(;attr<16;++attr)if(mask&(1u<<attr)){if(!rank)break;--rank;}
+            assert(attr<16);
+            const VkVertexInputAttributeDescription *bound=NULL;
+            for(unsigned j=0;j<count;++j)if(draw->attributes[j].location==original[i].location)bound=&draw->attributes[j];
+            assert(bound && bound->binding==((arrays&(1u<<attr))?0:1));
+            if(packed && !bound->binding) {
+                raw_color+=attr==3;raw_uv+=attr==9;
+                assert(bound->offset==(attr==0?0:attr==3?16:20));
+                assert(bound->format==(attr==0?VK_FORMAT_R32G32B32A32_SFLOAT:attr==3?VK_FORMAT_B8G8R8A8_UNORM:VK_FORMAT_R32G32_SFLOAT));
+            } else {
+                assert(bound->format==VK_FORMAT_R32G32B32A32_SFLOAT);
+                size_t base=bound->binding?draw->vertex_bytes-draw->current_bytes:0;
+                for(unsigned row=0;row<n;++row) {
+                    float expected[4];fetch_attr(&s_gpu.attr[attr],pass==1?n-1-row:row,expected);
+                    size_t at=base+bound->offset+(bound->binding?0:(size_t)row*draw->stride);
+                    assert(at+16<=draw->vertex_bytes && !memcmp(actual+at,expected,16));
+                }
+            }
+        }
+        if(packed)assert(pass==2?raw_uv:raw_color);
+        if(!strip) {
+            assert(!memcmp(actual+draw->vertex_bytes,s_hw_program_upload.indices,(size_t)draw->count*4));
+            const uint32_t *indices=(const uint32_t *)(actual+draw->vertex_bytes);
+            for(unsigned triangle=0;triangle<n-2;++triangle) {
+                unsigned a=triangle+(triangle&1),b=triangle+1-(triangle&1),c=triangle+2;
+                const uint32_t expected[6]={a,triangle,b,triangle,c,triangle};
+                assert(!memcmp(indices+triangle*6,expected,sizeof expected));
+            }
+        }
+        free(actual);
+        fprintf(stderr,"[PACKED28 INGRESS] pass=%u packed=%d rows=%u stride=%u full_indices=%u PASS\n",pass,packed,n,draw->stride,draw->count);
+    }
+    method(NV097_SET_DEPTH_TEST_ENABLE,1);method(NV097_SET_SHADE_MODE,NV097_SET_SHADE_MODE_V_SMOOTH);
+    /* Short indexed text quads normally reuse their converted vertices.
+     * Once the game rewrites them, the native upload owns its copy. */
+    if(nvk_packed28_vertex_input_supported()) {
+        for(unsigned pass=0;pass<4;++pass) {
+            const uint64_t hits=s_hw_vertex_cache_hits;
+            const uint64_t faults=s_gpu.hardware_cpu_write_faults;
+            if(pass>=2)source[16]^=1;
+            assert(s_gpu.hardware_cpu_write_faults-faults==(pass==2?1u:0u));
+            method(NV097_SET_BEGIN_END,NV_PRIM_QUADS);
+            method(NV097_DRAW_ARRAYS,87u<<24);
+            method(NV097_SET_BEGIN_END,0);
+            assert(s_hw_vertex_cache_hits-hits==(pass==1?1u:0u));
+            assert((s_hw_vertex_batch!=NULL)==(pass<2));
+            assert(observed.stride==(pass<2?160u:28u));
+            assert(observed.current_bytes==(pass<2?0u:7u*16u));
+            if(pass>=2) {
+                unsigned char uploaded[88*28];
+                assert(nvk_read_upload(native_vertex_generation,native_vertex_offset,uploaded,sizeof uploaded));
+                assert(!memcmp(uploaded,source,sizeof uploaded));
+            }
+        }
+    }
+    /* A following small draw must not inherit either binding1 or raw formats. */
+    method(NV097_SET_BEGIN_END,6);method(NV097_DRAW_ARRAYS,2u<<24);method(NV097_SET_BEGIN_END,0);
+    assert(observed.current_bytes==0 && observed.stride==10*16);
+    for(unsigned i=0;i<observed.attribute_count;++i) {
+        assert(!observed.attributes[i].binding);
+        assert(observed.attributes[i].format==VK_FORMAT_R32G32B32A32_SFLOAT);
+    }
+    ingress_record=NULL;nv2a_pb_checkpoint_publish();
+}
+
 static void verify_vertex_payloads(void) {
     seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();
     method(NV097_SET_VERTEX_DATA_ARRAY_OFFSET+15*4,0x40010);
@@ -999,6 +1302,85 @@ static void draw_reused_vertex_payload(void) {
     assert(bytes==192);memcpy(expected+bytes,s_hw_program_upload.indices,48);
     verify_vertex_bytes(expected,240,192,32);
 }
+
+enum {
+    LARGE_SOURCE_INDICES = 2046,
+    LARGE_VERTEX_BYTES = 6 * 32,
+    LARGE_MAX_INDICES = (LARGE_SOURCE_INDICES - 2) * 6
+};
+static void draw_large_repeated_vertex_payload(unsigned primitive, uint32_t *reference,
+                                               unsigned index_count, int first_draw) {
+    NvkDraw captured = {0};
+    ingress_record = &captured;
+    method(NV097_SET_BEGIN_END, primitive);
+    for (unsigned i = 0; i < LARGE_SOURCE_INDICES; i += 2)
+        method(NV097_ARRAY_ELEMENT16, (i % 6) | (((i + 1) % 6) << 16));
+    assert(s_gpu.idx_count == LARGE_SOURCE_INDICES);
+    method(NV097_SET_BEGIN_END, 0);
+    ingress_record = NULL;
+
+    assert(s_hw_vertex_batch && s_hw_vertex_batch->valid);
+    assert(s_hw_vertex_batch->count == LARGE_SOURCE_INDICES && s_hw_vertex_batch->vertices == 6);
+    assert(s_hw_vertex_batch->allocation_bytes == LARGE_SOURCE_INDICES * 40u);
+    assert(s_hw_program_vertex_count == 6 && captured.count == index_count && captured.draw_count == index_count);
+    unsigned char expected[LARGE_VERTEX_BYTES + LARGE_MAX_INDICES * sizeof(uint32_t)];
+    unsigned used = 0;
+    const unsigned inputs = nv2a_vsh_inputs_used();
+    for (unsigned row = 0; row < 6; row++) {
+        for (unsigned attr = 0; attr < 16; attr++) {
+            if (!(inputs & (1u << attr))) continue;
+            float value[4];
+            fetch_attr(&s_gpu.attr[attr], row, value);
+            memcpy(expected + used, value, sizeof value);
+            used += sizeof value;
+        }
+    }
+    assert(used == LARGE_VERTEX_BYTES);
+    const size_t index_bytes = index_count * sizeof *reference;
+    if (first_draw) memcpy(reference, s_hw_program_upload.indices, index_bytes);
+    memcpy(expected + used, reference, index_bytes);
+    verify_vertex_bytes(expected, used + (unsigned)index_bytes, used, 32);
+}
+static void verify_large_vertex_gpu_reuse(unsigned primitive) {
+    seed();
+    method(NV097_SET_BEGIN_END, 0);
+    nv2a_pb_checkpoint_publish();
+    assert(d3d8_IsNativeVulkan());
+    uint32_t *raw = (uint32_t *)(xbox_GetMemoryOffset() + 0x80040000u);
+    memcpy(raw + 15, raw, 60);
+    const unsigned count = primitive == NV_PRIM_TRIANGLES ? LARGE_SOURCE_INDICES / 3 * 6 : LARGE_MAX_INDICES;
+    const unsigned bytes = count * sizeof(uint32_t);
+    uint32_t reference[LARGE_MAX_INDICES];
+    uint64_t uploads = s_gpu.hardware_vertex_stream_uploads, hits = s_hw_vertex_cache_hits;
+
+    draw_large_repeated_vertex_payload(primitive, reference, count, 1);
+    assert(s_gpu.hardware_vertex_stream_uploads == uploads + 1);
+    HwVertexBatch *entry = s_hw_vertex_batch;
+    unsigned char vertices[LARGE_VERTEX_BYTES];
+    memcpy(vertices, entry->data + entry->count * 8, sizeof vertices);
+
+    /* A resident draw must still produce the first GPU bytes even if the CPU
+     * scratch no longer contains a valid index stream. */
+    memset(s_hw_program_upload.indices, 0xCD, bytes);
+    draw_large_repeated_vertex_payload(primitive, reference, count, 0);
+    assert(s_hw_vertex_batch == entry && s_hw_vertex_cache_hits == hits + 1);
+    assert(s_gpu.hardware_vertex_stream_uploads == uploads + 1);
+    assert(!memcmp(vertices, entry->data + entry->count * 8, sizeof vertices));
+    for (unsigned i = 0; i < count; i++) assert(s_hw_program_upload.indices[i] == 0xCDCDCDCDu);
+
+    XboxSharedMemoryRange views;
+    assert(xbox_GetSharedMemoryViews(raw, 120, &views) && views.memory->view_count >= 2);
+    uint32_t *alias = (uint32_t *)((uint8_t *)views.memory->cpu_views[views.memory->view_count - 1].base + views.offset);
+    alias[4] = 0xff12ab34;
+    assert(!entry->valid);
+    draw_large_repeated_vertex_payload(primitive, reference, count, 0);
+    assert(s_gpu.hardware_vertex_stream_uploads == uploads + 2);
+    assert(memcmp(vertices, entry->data + entry->count * 8, sizeof vertices));
+    assert(!memcmp(s_hw_program_upload.indices, reference, bytes));
+    draw_large_repeated_vertex_payload(primitive, reference, count, 0);
+    assert(s_gpu.hardware_vertex_stream_uploads == uploads + 2);
+    fprintf(stderr, "[LARGE GPU REUSE] primitive %u, %u indices verified\n", primitive, count);
+}
 static void verify_vertex_conversion_reuse(const char *snapshot,const char *memory_path) {
     seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();
     uint32_t *raw=(uint32_t *)(xbox_GetMemoryOffset()+0x80040000u);
@@ -1016,6 +1398,20 @@ static void verify_vertex_conversion_reuse(const char *snapshot,const char *memo
         raw[4]^=0x00332211;
     }
     assert(s_hw_vertex_cache_hits==small_hits && s_hw_vertex_cache_misses==small_misses);
+    /* Five rows place packed attributes at an eight-byte, not sixteen-byte,
+     * offset from malloc; the original float decoder requires only four. */
+    method(NV097_SET_BEGIN_END,1);method(NV097_DRAW_ARRAYS,4u<<24);method(NV097_SET_BEGIN_END,0);
+    assert(s_hw_vertex_batch && s_hw_vertex_batch->count==5);
+    assert(((uintptr_t)(s_hw_vertex_batch->data+40)&7)==0);
+    unsigned char odd_expected[5*32+5*4];
+    unsigned odd_bytes=0;
+    for(unsigned row=0;row<5;row++)for(unsigned attr=0;attr<16;attr++)if(nv2a_vsh_inputs_used()&(1u<<attr)) {
+        float value[4];fetch_attr(&s_gpu.attr[attr],row,value);
+        memcpy(odd_expected+odd_bytes,value,16);odd_bytes+=16;
+    }
+    assert(odd_bytes==160);
+    memcpy(odd_expected+160,s_hw_program_upload.indices,20);
+    verify_vertex_bytes(odd_expected,180,160,32);
     draw_reused_vertex_payload();
     uint64_t hits=s_hw_vertex_cache_hits;
     for(unsigned i=0;i<4;i++)draw_reused_vertex_payload();
@@ -1050,12 +1446,20 @@ static void verify_vertex_conversion_reuse(const char *snapshot,const char *memo
     assert(!memcmp(s_hw_program_vertex_rows,stale_rows,sizeof stale_rows));
     method(NV097_SET_PROVOKING_VERTEX,0);
 
-    XboxSharedMemoryViews views;assert(xbox_GetSharedMemoryViews(raw,60,&views));
-    for(unsigned view=0;view<views.view_count;view++) {
-        uint32_t *alias=(uint32_t *)((uint8_t *)views.cpu_views[view]+views.offset);
+    /* A cache miss writes its owned row map and packed vertices directly.
+     * The original GPU byte checks below still inspect actual drawn bytes. */
+    unsigned char miss_staging[128];memset(miss_staging,0xD3,sizeof miss_staging);
+    uint32_t miss_rows[6]={99,98,97,96,95,94};
+    memcpy(s_hw_program_upload.vertex,miss_staging,sizeof miss_staging);
+    memcpy(s_hw_program_vertex_rows,miss_rows,sizeof miss_rows);
+    XboxSharedMemoryRange views;assert(xbox_GetSharedMemoryViews(raw,60,&views));
+    for(unsigned view=0;view<views.memory->view_count;view++) {
+        uint32_t *alias=(uint32_t *)((uint8_t *)views.memory->cpu_views[view].base+views.offset);
         hits=s_hw_vertex_cache_hits;alias[4]=0xff335500+view;
         draw_reused_vertex_payload();assert(s_hw_vertex_cache_hits==hits);
         draw_reused_vertex_payload();assert(s_hw_vertex_cache_hits==hits+1);
+        assert(!memcmp(s_hw_program_upload.vertex,miss_staging,sizeof miss_staging));
+        assert(!memcmp(s_hw_program_vertex_rows,miss_rows,sizeof miss_rows));
     }
     HANDLE file=CreateFileA(memory_path,GENERIC_READ|GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
     assert(file!=INVALID_HANDLE_VALUE);uint32_t colour=0xff123456;DWORD written;
@@ -1065,7 +1469,10 @@ static void verify_vertex_conversion_reuse(const char *snapshot,const char *memo
     assert(xbox_NtReadFile(file,NULL,NULL,NULL,&ios,raw+4,4,&offset)==STATUS_SUCCESS);CloseHandle(file);
     draw_reused_vertex_payload();assert(s_hw_vertex_cache_hits==hits);
     draw_reused_vertex_payload();assert(s_hw_vertex_cache_hits==hits+1);
-    hits=s_hw_vertex_cache_hits;hw_defer_output((uint8_t *)(raw+4),0xffabcdef);
+    hits=s_hw_vertex_cache_hits;hw_defer_output((uint8_t *)(raw+4),0xfffedcba);
+    hw_collect_queries(1);draw_reused_vertex_payload();assert(s_hw_vertex_cache_hits==hits);
+    assert(s_hw_vertex_batch && s_hw_vertex_batch->valid);
+    hw_defer_output((uint8_t *)(raw+4),0xffabcdef);
     hw_collect_queries(1);draw_reused_vertex_payload();assert(s_hw_vertex_cache_hits==hits);
     FILE *saved=fopen(snapshot,"wb");assert(saved && nv2a_gpu_save_checkpoint(saved));fclose(saved);
     saved=fopen(memory_path,"wb");assert(saved && xbox_SavePhysicalMemory(saved));fclose(saved);
@@ -1091,6 +1498,136 @@ static void verify_vertex_conversion_reuse(const char *snapshot,const char *memo
     assert(VirtualQuery(raw,&page,sizeof page) && page.Protect==PAGE_READWRITE);
     fprintf(stderr,"[VERTEX REUSE] actual GPU bytes after unchanged draws, both CPU views, native IO, GPU writes and checkpoint restoration\n");
 }
+
+static void verify_command_ring_publication(void)
+{
+    assert(_putenv_s("RECOMP_GPU_TIMING","1")==0);
+    NV2AState *gpu=nv2a_get_state();
+    ((uint32_t *)gpu->ramin_ptr)[0x200/4]=NV_KELVIN_PRIMITIVE;
+    method(0,0x200);
+    hw_initialize();
+    assert(d3d8_IsNativeVulkan() && !nv2a_pb_completion_count());
+    const uint32_t guest_device=xbox_ContiguousAlloc(4096,4096);
+    const uint32_t guest_ring=xbox_ContiguousAlloc(4096,4096);
+    assert(guest_device && guest_ring && guest_device!=guest_ring);
+    const uint32_t device_slot=guest_device+0x80;
+    const uint32_t field=guest_device+0x34;
+    uint8_t *ring=(uint8_t *)((uintptr_t)g_xbox_mem_offset+guest_ring);
+    XboxSharedMemoryRange range;
+    assert(!xbox_GetNv2aCommandRingFence(&range));
+    xbox_SetNv2aCommandRingFence(device_slot,0x34);
+    assert(!xbox_GetNv2aCommandRingFence(&range));
+    BRIDGE_MEM32(device_slot)=guest_device;
+    BRIDGE_MEM32(field)=guest_ring+1;
+    assert(!xbox_GetNv2aCommandRingFence(&range));
+    BRIDGE_MEM32(field)=guest_ring;
+    assert(xbox_GetNv2aCommandRingFence(&range) && range.offset==guest_ring-XBOX_CONTIG_BASE);
+    HwMemory *memory=hw_memory(range.memory);
+    NvkImage *image=nvk_image_create(4,4,1,VK_FORMAT_B8G8R8A8_UNORM,0);
+    assert(image);
+    const float color[4]={0,1,0,1};
+    ring_wait_watch=1;
+    unsigned before=ring_vk_waits;
+    assert(nvk_image_clear(image,color));
+    hw_defer_output(ring,0x11223344);
+    hw_defer_output(ring,0x55667788);
+    assert(hw_ring_outputs_are_private(2));
+    const uint64_t serial=nvk_fence();
+    uint64_t submits=g_nvk_timings[4];
+    assert(nvk_submit()==serial && g_nvk_timings[4]==++submits);
+    method(NV097_WAIT_FOR_IDLE,0);
+    assert(ring_vk_waits==before && !nv2a_pb_completion_count());
+    assert(g_nvk_timings[4]==submits && ldl_le_p(ring)==0x55667788);
+
+    /* Reuse the ring while two uploads are still in the same command buffer. */
+    NvkImage *uploads[2];
+    const uint32_t pixels[]={0xff113355,0xff664422};
+    const uint32_t fences[]={0x12345678,0x76543210};
+    for (unsigned i=0; i<2; ++i) {
+        uploads[i]=nvk_image_create(1,1,1,VK_FORMAT_B8G8R8A8_UNORM,0);
+        assert(uploads[i]);
+    }
+    for (unsigned i=0; i<2; ++i) {
+        stl_le_p(ring+64,pixels[i]);
+        assert(nvk_image_upload(uploads[i],ring+64,sizeof(uint32_t)));
+        hw_defer_output(ring,fences[i]);
+        hw_enter();
+        hw_collect_queries_locked(i ? HW_COMPLETION_RETIRE_READY : HW_COMPLETION_POLL);
+        hw_leave();
+        assert(g_nvk_timings[4]==submits && ring_vk_waits==before &&
+               !nv2a_pb_completion_count() && ldl_le_p(ring)==fences[i]);
+    }
+    stl_le_p(ring+64,0xff000000);
+    const uint64_t recording=nvk_fence();
+    assert(recording==serial+1 && nvk_submit()==recording && g_nvk_timings[4]==++submits);
+    for (unsigned i=0; i<2; ++i) {
+        uint32_t copied;
+        assert(nvk_image_read(uploads[i],&copied,sizeof copied) && copied==pixels[i]);
+        nvk_image_destroy(uploads[i]);
+    }
+
+    /* Even a second output in the same page requires the original wait. */
+    assert(nvk_image_clear(image,color));
+    hw_defer_output(ring,0x3456789a);
+    hw_defer_output(ring+4,0x56789abc);
+    assert(!hw_ring_outputs_are_private(2));
+    const uint64_t mixed_submits=g_nvk_timings[4];
+    hw_enter();
+    hw_collect_queries_locked(HW_COMPLETION_RETIRE_READY);
+    hw_leave();
+    assert(nv2a_pb_completion_count()==2 && g_nvk_timings[4]==mixed_submits);
+    assert(ldl_le_p(ring)==fences[1]);
+    assert(nvk_submit());
+    method(NV097_WAIT_FOR_IDLE,0);
+    assert(ring_vk_waits==++before && ldl_le_p(ring)==0x3456789a && ldl_le_p(ring+4)==0x56789abc);
+
+    /* Aliased colour or depth storage conservatively owns the entire page. */
+    assert(nvk_image_clear(image,color));
+    hw_defer_output(ring,0x789abcde);
+    HwColor owner={.pitch=4,.height=1,.memory=memory,.memory_offset=range.offset+64,.next=s_hw_colors};
+    s_hw_colors=&owner;
+    assert(!hw_ring_outputs_are_private(1) && nvk_submit());
+    method(NV097_WAIT_FOR_IDLE,0);
+    s_hw_colors=owner.next;
+    assert(ring_vk_waits==++before && ldl_le_p(ring)==0x789abcde);
+    HwDepth depth={.width=1,.height=1,.pitch=4,.memory=memory,.memory_offset=range.offset+128,.next=s_hw_depths};
+    s_hw_depths=&depth;
+    assert(nvk_image_clear(image,color));
+    hw_defer_output(ring,0x98765432);
+    assert(!hw_ring_outputs_are_private(1));
+    s_hw_depths=depth.next;
+    hw_collect_queries(1);
+    assert(ring_vk_waits==++before && ldl_le_p(ring)==0x98765432);
+
+    /* Checkpoint and report publication use the real GPU timeline. */
+    assert(nvk_image_clear(image,color));
+    hw_defer_output(ring,0x13579bdf);
+    assert(nvk_submit());
+    nv2a_pb_checkpoint_publish();
+    before+=2;
+    assert(ring_vk_waits==before && ldl_le_p(ring)==0x13579bdf && !nv2a_pb_completion_count());
+    assert(nvk_image_clear(image,color));
+    hw_defer_output(ring,0x2468ace0);
+    assert(nvk_submit());
+    method(NV097_CLEAR_REPORT_VALUE,0);
+    assert(ring_vk_waits==++before && ldl_le_p(ring)==0x2468ace0 && !nv2a_pb_completion_count());
+
+    BRIDGE_MEM32(field)=guest_ring+4;
+    assert(xbox_GetNv2aCommandRingFence(&range) && range.offset==guest_ring+4-XBOX_CONTIG_BASE);
+    assert(nvk_image_clear(image,color));
+    hw_defer_output(ring+4,0x10203040);
+    assert(nvk_submit());
+    method(NV097_WAIT_FOR_IDLE,0);
+    assert(ring_vk_waits==before && ldl_le_p(ring+4)==0x10203040);
+
+    uint32_t actual[16];
+    assert(nvk_image_read(image,actual,4*sizeof actual[0]) && actual[0]==0xff00ff00);
+    nvk_image_destroy(image);
+    ring_wait_watch=0;
+    xbox_SetNv2aCommandRingFence(0,0);
+    fprintf(stderr,"[COMMAND RING] recorded ring, combined submission, mixed output, aliases, checkpoint and report passed\n");
+}
+
 
 static void verify_semaphore_outputs(void) {
     seed();NV2AState *gpu=nv2a_get_state();
@@ -1121,7 +1658,7 @@ static void verify_semaphore_outputs(void) {
         verify_vertex_bytes(expected,sizeof expected,96,32);
     }
     uint8_t *output=nv_dma_span(gpu,0x100,0x60ffe,4);
-    XboxSharedMemoryViews views;assert(xbox_GetSharedMemoryViews(output,4,&views));
+    XboxSharedMemoryRange views;assert(xbox_GetSharedMemoryViews(output,4,&views));
     method(NV097_SET_CONTEXT_DMA_SEMAPHORE,0x100);
     method(NV097_SET_SEMAPHORE_OFFSET,0x60ffe);
     memset(output,0xa5,4);
@@ -1133,7 +1670,7 @@ static void verify_semaphore_outputs(void) {
         assert(VirtualQuery(output,&page,sizeof page) && page.Protect==PAGE_READONLY);
         assert(VirtualQuery(output+3,&page,sizeof page) && page.Protect==PAGE_READONLY);
         assert(ldl_le_p(output)==0xa5a5a5a5);
-        HwMemory *memory=hw_memory(&views);
+        HwMemory *memory=hw_memory(views.memory);
         assert(ldl_le_p(memory->host_view+views.offset)==0xa5a5a5a5);
         assert(s_gpu.hardware_gpu_completions==completions);
         method(NV097_SET_SEMAPHORE_OFFSET,0x62004);
@@ -1142,7 +1679,7 @@ static void verify_semaphore_outputs(void) {
         method(NV097_BACK_END_WRITE_SEMAPHORE_RELEASE,0x76543210);
         hw_enter();fault_observed=CreateEventW(NULL,TRUE,FALSE,NULL);assert(fault_observed);
         PVOID handler=AddVectoredExceptionHandler(1,observe_output_fault);assert(handler);
-        uint8_t *alias=(uint8_t *)views.cpu_views[1]+views.offset;
+        uint8_t *alias=(uint8_t *)views.memory->cpu_views[1].base+views.offset;
         HANDLE reader=CreateThread(NULL,0,write_output,alias,0,NULL);assert(reader);
         assert(WaitForSingleObject(fault_observed,5000)==WAIT_OBJECT_0);
         hw_collect_queries(1);
@@ -1156,15 +1693,15 @@ static void verify_semaphore_outputs(void) {
         assert(ldl_le_p(output)==0x33445566 && ldl_le_p(output+0x1006)==0xabcdef01);
         *(volatile uint32_t *)alias=0x33445566;assert(ldl_le_p(output)==0x33445566);
         method(NV097_BACK_END_WRITE_SEMAPHORE_RELEASE,0x87654321);
-        nv2a_pb_checkpoint_publish();assert(!s_hw_query_count && ldl_le_p(output)==0x87654321);
+        nv2a_pb_checkpoint_publish();assert(!nv2a_pb_completion_count() && ldl_le_p(output)==0x87654321);
         assert(BRIDGE_MEM32(s_gpu.color_base)==0xff0000ff);
         method(NV097_BACK_END_WRITE_SEMAPHORE_RELEASE,0x13572468);
         method(NV097_CLEAR_REPORT_VALUE,0);assert(ldl_le_p(output)==0x13572468 && s_gpu.zpass_count==0);
         method(NV097_BACK_END_WRITE_SEMAPHORE_RELEASE,0x24681357);
         DWORD deadline=GetTickCount()+5000;
-        assert(nv2a_get_state() && !nv2a_get_state()->pfifo.thread.thread && ReadAcquire64(&s_hw_query_count)>0);
-        while(ReadAcquire64(&s_hw_query_count) && (LONG)(GetTickCount()-deadline)<0) {nv2a_pb_request_progress();SwitchToThread();}
-        assert(ldl_le_p(output)==0x24681357 && !s_hw_query_count);
+        assert(nv2a_get_state() && !nv2a_get_state()->pfifo.thread.thread && nv2a_pb_completion_count()>0);
+        while(nv2a_pb_completion_count() && (LONG)(GetTickCount()-deadline)<0) {nv2a_pb_request_progress();SwitchToThread();}
+        assert(ldl_le_p(output)==0x24681357 && !nv2a_pb_completion_count());
     } else assert(ldl_le_p(output)==0x12345678);
     method(NV097_SET_ZPASS_PIXEL_COUNT_ENABLE,0);seed();
     verify();verify_consumers();
@@ -1174,24 +1711,25 @@ static void verify_vsh_upload_updates(void) {
     nv2a_vsh_set_start_slot(5);nv2a_vsh_set_load_slot(5);vsh_decode_calls=0;
     for(unsigned i=0;i<4;i++)nv2a_vsh_program_word(words[i]);
     assert(!vsh_decode_calls);
-    assert(nv2a_vsh_inputs_used()==(1u<<3) && vsh_decode_calls==1);
+    assert(nv2a_vsh_inputs_used()==(1u<<3) && !vsh_decode_calls);
     int length=0;uint32_t used=0;uint64_t original_revision=0,revision=0;
     const uint32_t *program=nv2a_vsh_program(&length,&used,&original_revision);
     assert(used==(1u<<3));
-    assert(program && length==1 && !memcmp(program,words,sizeof words) && vsh_decode_calls==1);
+    assert(program && length==1 && !memcmp(program,words,sizeof words) && !vsh_decode_calls);
     assert(original_revision && nv2a_vsh_program(&length,&used,&revision)==program && revision==original_revision);
     float inputs[16][4]={{0}};const float value[4]={1.25f,-2.5f,3.75f,4};memcpy(inputs[3],value,sizeof value);
     Nv2aVshOutput output;assert(nv2a_vsh_run(inputs,&output) && !memcmp(output.pos,value,sizeof value));
+    assert(vsh_decode_calls==1);
     unsigned before=vsh_decode_calls;nv2a_vsh_set_load_slot(5);
     for(unsigned i=0;i<4;i++)nv2a_vsh_program_word(words[i]);
     assert(nv2a_vsh_inputs_used()==(1u<<3) && vsh_decode_calls==before);
     assert(nv2a_vsh_program(&length,&used,&revision)==program && revision==original_revision);
     nv2a_vsh_set_load_slot(5);nv2a_vsh_program_word(0xaabbccddu);
     nv2a_vsh_program_word((1u<<21)|(7u<<9)|(1u<<8)|0x1bu);
-    assert(nv2a_vsh_inputs_used()==(1u<<7) && vsh_decode_calls==before+1);
+    assert(nv2a_vsh_inputs_used()==(1u<<7) && vsh_decode_calls==before);
     assert(nv2a_vsh_program(&length,&used,&revision)==program && revision!=original_revision);
     uint64_t edited_revision=revision;
-    memcpy(inputs[7],value,sizeof value);assert(nv2a_vsh_run(inputs,&output));
+    memcpy(inputs[7],value,sizeof value);assert(nv2a_vsh_run(inputs,&output) && vsh_decode_calls==before+1);
     for(unsigned i=0;i<4;i++)assert(output.pos[i]==-value[i]);
     nv2a_vsh_program_word(words[2]);nv2a_vsh_program_word(words[3]);
     nv2a_vsh_set_load_slot(5);nv2a_vsh_program_word(words[0]);
@@ -1216,7 +1754,8 @@ static void verify_vsh_upload_updates(void) {
     for(unsigned i=0;i<4;i++)nv2a_vsh_program_word(words[i]);
     nv2a_vsh_set_load_slot(NV2A_VSH_SLOTS-1);
     for(unsigned i=0;i<4;i++)nv2a_vsh_program_word(words[i]);
-    assert(nv2a_vsh_inputs_used()==(1u<<3) && vsh_decode_calls==before+2);
+    assert(nv2a_vsh_inputs_used()==(1u<<3) && vsh_decode_calls==before);
+    assert(nv2a_vsh_run(inputs,&output) && vsh_decode_calls==before+2);
     for(unsigned slot=0;slot<NV2A_VSH_SLOTS;slot++) {
         Nv2aVshInstruction expected;nv2a_vsh_decode_instruction(s_program[slot],&expected);
         assert(!memcmp(&expected,&s_decoded[slot],sizeof expected));
@@ -1235,7 +1774,33 @@ static void verify_vsh_upload_updates(void) {
     assert(!nv2a_vsh_program(&length,&used,&revision) && length==-1 && used==0x12345678 && revision==UINT64_MAX);
     nv2a_vsh_set_start_slot(NV2A_VSH_SLOTS);
     assert(!nv2a_vsh_program(&length,&used,&revision) && length==-1 && used==0x12345678 && revision==UINT64_MAX);
-    fprintf(stderr,"[VSH] four changed upload words use one original decode; partial consumer, raw identity, output, direct setter, dump and pending checkpoint passed\n");
+    uint32_t repeated[8];
+    memcpy(repeated,words,sizeof words);repeated[3]&=~1u;
+    memcpy(repeated+4,words,sizeof words);
+    nv2a_vsh_set_instruction(5,repeated);nv2a_vsh_set_instruction(6,repeated+4);
+    nv2a_vsh_set_start_slot(5);
+    assert(nv2a_vsh_program(&length,&used,&original_revision) && length==2);
+    before=vsh_decode_calls;
+    for(unsigned repeat=0;repeat<4;repeat++) {
+        nv2a_vsh_set_load_slot(5);nv2a_vsh_program_words(repeated,8);
+        assert(s_load_slot==7 && s_load_word==0);
+        assert(nv2a_vsh_program(&length,&used,&revision) && revision==original_revision);
+        assert(vsh_decode_calls==before && !memcmp(s_program[5],repeated,sizeof repeated));
+    }
+    nv2a_vsh_set_load_slot(5);nv2a_vsh_program_words(s_program[5],8);
+    assert(s_load_slot==7 && s_load_word==0 && vsh_decode_calls==before);
+    nv2a_vsh_program_word(0x12345678u);
+    assert(s_program[7][0]==0x12345678u && s_load_slot==7 && s_load_word==1);
+    assert(nv2a_vsh_program(&length,&used,&original_revision));
+    before=vsh_decode_calls;
+    repeated[5]=(1u<<21)|(7u<<9)|0x1bu;
+    nv2a_vsh_set_load_slot(5);nv2a_vsh_program_words(repeated,8);
+    assert(s_load_slot==7 && s_load_word==0 && !memcmp(s_program[5],repeated,sizeof repeated));
+    assert(nv2a_vsh_program(&length,&used,&revision) && revision!=original_revision);
+    assert(used==((1u<<3)|(1u<<7)) && vsh_decode_calls==before);
+    assert(nv2a_vsh_run(inputs,&output) && vsh_decode_calls==before+2);
+    assert(!memcmp(output.pos,value,sizeof value));
+    fprintf(stderr,"[VSH] GPU program queries leave full decoding to the interpreter; partial upload and checkpoint restore passed\n");
 }
 static void geometry_driver_bytes(const NV2ANativeGeometry *expected) {
     ID3D11Device *device=d3d8_GetD3D11Device();ID3D11DeviceContext *ctx=d3d8_GetD3D11Context();
@@ -1268,9 +1833,64 @@ static void verify_geometry_upload_updates(void) {
 static void protection_pages_for_test(HwMemory *memory,size_t offset,unsigned pages,DWORD protection) {
     for(unsigned view=0;view<memory->views.view_count;view++)for(unsigned page=0;page<pages;page++) {
         MEMORY_BASIC_INFORMATION region;
-        assert(VirtualQuery((uint8_t *)memory->views.cpu_views[view]+offset+page*4096,&region,sizeof region));
+        assert(VirtualQuery((uint8_t *)memory->views.cpu_views[view].base+offset+page*4096,&region,sizeof region));
         assert(region.Protect==protection);
     }
+}
+
+static DWORD view_protection(const void *address) {
+    MEMORY_BASIC_INFORMATION info;
+    assert(VirtualQuery(address,&info,sizeof info)==sizeof info);
+    return info.Protect;
+}
+static void verify_shared_view_ranges(void) {
+    const size_t page=4096, from=65536, bytes=from*2;
+    HANDLE section=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,(DWORD)bytes,NULL);
+    assert(section);
+    uint8_t *full=MapViewOfFile(section,FILE_MAP_ALL_ACCESS,0,0,bytes);
+    uint8_t *part=MapViewOfFile(section,FILE_MAP_ALL_ACCESS,0,(DWORD)from,page);
+    assert(full && part);
+    const XboxSharedMemoryViews views={
+        .section=section,.section_size=bytes,
+        .cpu_views={{full,0,bytes},{part,from,page}},.view_count=2,
+    };
+    HwMemory *memory=hw_memory(&views);
+    size_t offset;
+    unsigned view;
+    assert(hw_find_cpu_view((uintptr_t)part+17,4,&offset,&view)==memory && offset==from+17 && view==1);
+    assert(!hw_find_cpu_view((uintptr_t)part+page-1,2,&offset,&view));
+    assert(hw_find_cpu_view((uintptr_t)full+from+17,4,&offset,&view)==memory && offset==from+17 && view==0);
+
+    hw_protect_views(memory,from-17,page+34,PAGE_NOACCESS,HW_PROTECT_NORMAL);
+    assert(view_protection(full+from-page)==PAGE_NOACCESS);
+    assert(view_protection(full+from+page)==PAGE_NOACCESS);
+    assert(view_protection(part)==PAGE_NOACCESS);
+    assert(view_protection(full+from+2*page)==PAGE_READWRITE);
+    hw_protect_views(memory,from-page,3*page,PAGE_READWRITE,HW_PROTECT_NORMAL);
+    assert(view_protection(part)==PAGE_READWRITE);
+
+    hw_guard_cpu_write_range(memory,from-page,3*page);
+    assert(view_protection(part)==PAGE_READONLY);
+    assert(view_protection(full+from-page)==PAGE_READONLY && view_protection(full+from+page)==PAGE_READONLY);
+    assert(!memory->write_guard_protections[(from/page-1)*2+1]);
+    assert(memory->write_guard_protections[(from/page)*2+1]==PAGE_READWRITE);
+    assert(!memory->write_guard_protections[(from/page+1)*2+1]);
+    hw_release_cpu_write_range(memory,from-page,3*page,HW_WRITE_OWNER_FREE);
+    assert(view_protection(part)==PAGE_READWRITE && view_protection(full+from+page)==PAGE_READWRITE);
+    part[17]=0x75;
+    assert(full[from+17]==0x75);
+
+    HwDepth depth={0};
+    depth.memory=memory;depth.memory_offset=from;depth.pitch=64;depth.height=1;depth.dirty=1;
+    depth.next=s_hw_depths;s_hw_depths=&depth;
+    hw_protect_views(memory,from-page,3*page,PAGE_READWRITE,HW_PROTECT_NORMAL);
+    assert(view_protection(part)==PAGE_NOACCESS && view_protection(full+from)==PAGE_NOACCESS);
+    assert(view_protection(full+from-page)==PAGE_READWRITE && view_protection(full+from+page)==PAGE_READWRITE);
+    s_hw_depths=depth.next;
+    hw_protect_views(memory,from,page,PAGE_READWRITE,HW_PROTECT_NORMAL);
+    nv2a_pb_release_memory_views();
+    assert(UnmapViewOfFile(part) && UnmapViewOfFile(full) && CloseHandle(section));
+    fprintf(stderr,"[SHARED VIEW] physical offset, partial boundaries, write guard release and depth protection passed\n");
 }
 static void verify_colour_protection_work(void) {
     seed();hw_flush_batch();(void)hw_color(0);hw_publish_all();assert(s_hw_colors && !s_hw_colors->dirty);
@@ -1304,10 +1924,10 @@ static void verify_colour_protection_work(void) {
     hw_publish_all();assert(!color->dirty && s_gpu.hardware_color_readbacks==readbacks+1 && protection_test_calls>previous_calls);
     protection_pages_for_test(color->memory,color->memory_offset,(unsigned)((hw_color_bytes(color)+4095)/4096),PAGE_READONLY);
     HwMemory *memory=s_hw_colors->memory;size_t offset=0x50000;
-    assert(offset+3*4096<memory->views.view_size);
+    assert(offset+3*4096<memory->views.section_size);
     hw_protect_views(memory,offset,3*4096,PAGE_READWRITE,HW_PROTECT_NORMAL);
     DWORD previous;
-    assert(VirtualProtect((uint8_t *)memory->views.cpu_views[memory->views.view_count-1]+offset+4096,4096,PAGE_READONLY,&previous));
+    assert(VirtualProtect((uint8_t *)memory->views.cpu_views[memory->views.view_count-1].base+offset+4096,4096,PAGE_READONLY,&previous));
     hw_protect_views(memory,offset,3*4096,PAGE_READWRITE,HW_PROTECT_NORMAL);
     protection_pages_for_test(memory,offset,3,PAGE_READWRITE);
     hw_protect_views(memory,offset+17,4096,PAGE_READONLY,HW_PROTECT_NORMAL);
@@ -1317,7 +1937,7 @@ static void verify_colour_protection_work(void) {
     protection_pages_for_test(memory,offset,2,PAGE_NOACCESS);
     hw_protect_views(memory,offset,3*4096,PAGE_READWRITE,HW_PROTECT_NORMAL);
     protection_pages_for_test(memory,offset,3,PAGE_READWRITE);
-    size_t last=memory->views.view_size-4096;
+    size_t last=memory->views.section_size-4096;
     hw_protect_views(memory,last+1,4095,PAGE_READONLY,HW_PROTECT_NORMAL);
     protection_pages_for_test(memory,last,1,PAGE_READONLY);
     hw_protect_views(memory,last,4096,PAGE_READWRITE,HW_PROTECT_NORMAL);
@@ -1648,29 +2268,30 @@ static void verify_clear_address_work(void) {
 static void verify_completed_output_work(void) {
     seed();hw_flush_batch();hw_collect_queries(1);
     uint8_t *output=(uint8_t *)(xbox_GetMemoryOffset()+0x80068004u);
-    hw_initialize();XboxSharedMemoryViews views;
+    hw_initialize();XboxSharedMemoryRange views;
     assert(xbox_GetSharedMemoryViews(output,4,&views));
-    HwMemory *memory=hw_memory(&views);
+    HwMemory *memory=hw_memory(views.memory);
     unsigned calls=0;LARGE_INTEGER frequency,start,end;
     assert(QueryPerformanceFrequency(&frequency));
     hw_complete_commands();assert(d3d8_IsNativeVulkan()?nvk_completed(nvk_fence(),1)==1:s_hw_completion!=NULL);
     event_query_creates=0;
+    cache_invalidation_scans=0;
     query_context_getter_calls=0;
     query_status_calls=query_event_payload_calls=0;
     protection_test_inspect=0;protection_test_calls=0;QueryPerformanceCounter(&start);
     for(unsigned i=0;i<100;++i) {
         hw_defer_output(output,i+1);
         hw_collect_queries(1);
-        assert(!s_hw_query_count && ldl_le_p(output)==i+1);
-        for(unsigned v=0;v<views.view_count;++v) {
+        assert(!nv2a_pb_completion_count() && ldl_le_p(output)==i+1);
+        for(unsigned v=0;v<views.memory->view_count;++v) {
             MEMORY_BASIC_INFORMATION region;
-            uint8_t *alias=(uint8_t *)views.cpu_views[v]+views.offset;
+            uint8_t *alias=(uint8_t *)views.memory->cpu_views[v].base+views.offset;
             assert(VirtualQuery(alias,&region,sizeof region) && region.Protect==PAGE_READONLY);
             assert(ldl_le_p(alias)==i+1);
         }
     }
     QueryPerformanceCounter(&end);calls=protection_test_calls;
-    fprintf(stderr,"[OUTPUT WORK] completed100 protection_calls=%u views=%u seconds=%.7f\n",calls,views.view_count,
+    fprintf(stderr,"[OUTPUT WORK] completed100 protection_calls=%u views=%u seconds=%.7f\n",calls,views.memory->view_count,
         (double)(end.QuadPart-start.QuadPart)/frequency.QuadPart);
     fprintf(stderr,"[QUERY PAYLOAD] status_calls=%u event_payload_calls=%u\n",query_status_calls,query_event_payload_calls);
     fprintf(stderr,"[QUERY CONTEXT] getter_calls=%u poll_calls=%u\n",query_context_getter_calls,query_status_calls);
@@ -1678,11 +2299,14 @@ static void verify_completed_output_work(void) {
         assert(!query_context_getter_calls && !query_status_calls && !query_event_payload_calls);
         assert(nvk_completed(nvk_fence(),1)==1);
     } else {
-        assert(query_context_getter_calls==query_status_calls+200);
+        /* One context access to schedule each output and one to collect it. */
+        assert(query_context_getter_calls==200);
         assert(query_status_calls>=100 && query_event_payload_calls==0);
     }
     /* Sequential completions retain the original owned write guard. */
-    assert(calls==views.view_count);
+    assert(calls==views.memory->view_count);
+    assert(cache_invalidation_scans==1);
+    fprintf(stderr,"[OUTPUT CACHE] 100 same-page completions, scans=%u\n",cache_invalidation_scans);
     fprintf(stderr,"[EVENT RESOURCE] completed100 creates=%u\n",event_query_creates);
     assert(event_query_creates==0);
     /* Neither a second pending output nor a synchronous barrier may reuse
@@ -1691,7 +2315,7 @@ static void verify_completed_output_work(void) {
     hw_defer_output(output,101);hw_defer_output(output+4,102);
     assert(protection_test_calls==0);
     protection_pages_for_test(memory,views.offset&~(size_t)4095,1,PAGE_READONLY);
-    assert(s_hw_query_count==2 && s_hw_queries[0].pending && s_hw_queries[1].pending);
+    assert(nv2a_pb_completion_count()==2 && s_hw_queries[0].pending && s_hw_queries[1].pending);
     if(d3d8_IsNativeVulkan()) assert(s_hw_queries[0].native_serial==s_hw_queries[1].native_serial);
     else assert(s_hw_queries[0].query!=s_hw_queries[1].query);
     ID3D11Query *first=s_hw_queries[0].query,*second=s_hw_queries[1].query;
@@ -1699,8 +2323,14 @@ static void verify_completed_output_work(void) {
     if(d3d8_IsNativeVulkan()) assert(nvk_completed(s_hw_queries[1].native_serial,1)==1);
     else assert(s_hw_completion!=first && s_hw_completion!=second);
     protection_test_calls=0;
-    hw_collect_queries(1);assert(!s_hw_query_count && ldl_le_p(output)==101 && ldl_le_p(output+4)==102);
+    unsigned context_before_collection=query_context_getter_calls;
+    hw_collect_queries(1);assert(!nv2a_pb_completion_count() && ldl_le_p(output)==101 && ldl_le_p(output+4)==102);
+    assert(query_context_getter_calls-context_before_collection==(d3d8_IsNativeVulkan()?0u:1u));
+    context_before_collection=query_context_getter_calls;
+    hw_collect_queries(0);
+    assert(query_context_getter_calls==context_before_collection);
     assert(protection_test_calls==0);
+    assert(cache_invalidation_scans==1);
     /* Different and straddling output pages retain their own protection. */
     uint8_t *edge=output-4+4094;
     hw_defer_output(output,103);hw_defer_output(edge,104);
@@ -1708,7 +2338,7 @@ static void verify_completed_output_work(void) {
     protection_test_calls=0;
     protection_pages_for_test(memory,(views.offset&~(size_t)4095)+8192,1,PAGE_READWRITE);
     hw_protect(memory,(views.offset&~(size_t)4095)+8192,4096,PAGE_READWRITE,HW_PROTECT_NORMAL);
-    assert(protection_test_calls==views.view_count);
+    assert(protection_test_calls==views.memory->view_count);
     protection_pages_for_test(memory,views.offset&~(size_t)4095,2,PAGE_READONLY);
     hw_collect_queries(1);
     assert(ldl_le_p(output)==103 && ldl_le_p(edge)==104);
@@ -1725,9 +2355,9 @@ static void verify_sequential_output_guard_work(void) {
     seed();hw_flush_batch();hw_collect_queries(1);hw_complete_commands();
     NV2AState *gpu=nv2a_get_state();
     uint8_t *output=nv_dma_span(gpu,0x100,0x68004,8192);
-    assert(output);XboxSharedMemoryViews views;
+    assert(output);XboxSharedMemoryRange views;
     assert(xbox_GetSharedMemoryViews(output,8192,&views));
-    HwMemory *memory=hw_memory(&views);
+    HwMemory *memory=hw_memory(views.memory);
     const unsigned iterations[2]={100,1024};
     for(unsigned round=0;round<2;round++) {
         uint8_t *word=output+round*4096;
@@ -1736,11 +2366,11 @@ static void verify_sequential_output_guard_work(void) {
         protection_test_calls=0;
         for(unsigned i=0;i<iterations[round];i++) {
             hw_defer_output(word,0x12340000u+i);
-            assert(s_hw_query_count==1 && s_hw_queries[0].pending);
+            assert(nv2a_pb_completion_count()==1 && s_hw_queries[0].pending);
             hw_collect_queries(1);
-            assert(!s_hw_query_count);
-            for(unsigned v=0;v<views.view_count;v++) {
-                uint8_t *alias=(uint8_t *)views.cpu_views[v]+at;
+            assert(!nv2a_pb_completion_count());
+            for(unsigned v=0;v<views.memory->view_count;v++) {
+                uint8_t *alias=(uint8_t *)views.memory->cpu_views[v].base+at;
                 MEMORY_BASIC_INFORMATION region;
                 assert(VirtualQuery(alias,&region,sizeof region));
                 assert(region.Protect==PAGE_READONLY);
@@ -1749,31 +2379,31 @@ static void verify_sequential_output_guard_work(void) {
         }
         assert(s_gpu.hardware_gpu_completions==completions+iterations[round]);
         fprintf(stderr,"[OUTPUT GUARD SEQUENTIAL] n=%u protection_calls=%u views=%u\n",
-            iterations[round],protection_test_calls,views.view_count);
-        assert(protection_test_calls==views.view_count);
+            iterations[round],protection_test_calls,views.memory->view_count);
+        assert(protection_test_calls==views.memory->view_count);
     }
     /* Real guest writes use the already registered original VEH. Each write
      * releases this physical page's owned guard across every CPU alias. */
-    for(unsigned writer=0;writer<views.view_count;writer++) {
-        volatile uint32_t *alias=(volatile uint32_t *)((uint8_t *)views.cpu_views[writer]+views.offset);
+    for(unsigned writer=0;writer<views.memory->view_count;writer++) {
+        volatile uint32_t *alias=(volatile uint32_t *)((uint8_t *)views.memory->cpu_views[writer].base+views.offset);
         *alias=0x33445500u+writer;
-        for(unsigned v=0;v<views.view_count;v++) {
-            uint8_t *a=(uint8_t *)views.cpu_views[v]+views.offset;
+        for(unsigned v=0;v<views.memory->view_count;v++) {
+            uint8_t *a=(uint8_t *)views.memory->cpu_views[v].base+views.offset;
             MEMORY_BASIC_INFORMATION region;
             assert(VirtualQuery(a,&region,sizeof region) && region.Protect==PAGE_READWRITE);
             assert(ldl_le_p(a)==0x33445500u+writer);
         }
         protection_test_calls=0;
         hw_defer_output(output,0x55667700u+writer);hw_collect_queries(1);
-        assert(!s_hw_query_count && ldl_le_p(output)==0x55667700u+writer);
-        assert(protection_test_calls==views.view_count);
+        assert(!nv2a_pb_completion_count() && ldl_le_p(output)==0x55667700u+writer);
+        assert(protection_test_calls==views.memory->view_count);
     }
     /* A CPU write sharing pending output must collect both entries before
      * becoming writable; the later neighbouring result must not be lost. */
     hw_defer_output(output,0x11223344);hw_defer_output(output+4,0x55667788);
-    assert(s_hw_query_count==2 && s_hw_queries[0].pending && s_hw_queries[1].pending);
+    assert(nv2a_pb_completion_count()==2 && s_hw_queries[0].pending && s_hw_queries[1].pending);
     *(volatile uint32_t *)output=0xabcdef01;
-    assert(!s_hw_query_count && ldl_le_p(output)==0xabcdef01 && ldl_le_p(output+4)==0x55667788);
+    assert(!nv2a_pb_completion_count() && ldl_le_p(output)==0xabcdef01 && ldl_le_p(output+4)==0x55667788);
     /* Host-write lifecycle releases the same retained guard; no raw permission
      * injection and no synthetic success from a substitute handler. */
     hw_defer_output(output,0x22334455);hw_collect_queries(1);
@@ -1784,8 +2414,8 @@ static void verify_sequential_output_guard_work(void) {
     hw_defer_output(output,0x33445566);hw_collect_queries(1);
     /* Public original lifetime teardown must restore all retained pages. */
     nv2a_pb_release_memory_views();
-    for(unsigned v=0;v<views.view_count;v++) {
-        uint8_t *alias=(uint8_t *)views.cpu_views[v]+views.offset;
+    for(unsigned v=0;v<views.memory->view_count;v++) {
+        uint8_t *alias=(uint8_t *)views.memory->cpu_views[v].base+views.offset;
         MEMORY_BASIC_INFORMATION region;
         assert(VirtualQuery(alias,&region,sizeof region) && region.Protect==PAGE_READWRITE);
         assert(ldl_le_p(alias)==0x33445566);
@@ -2338,16 +2968,92 @@ static void verify_large_batch(const char *producer) {
     }
     fprintf(stderr,"[LARGE BATCH] %s: 6000 vertices, six topologies, complete native payload and pixels passed\n",producer);
 }
-extern uint64_t g_nvk_timings[8];
+static DWORD WINAPI write_crtc_with_busy_fifo(LPVOID opaque)
+{
+    NV2AState *gpu=opaque;
+    nv2a_mmio_write(gpu,0x6013d4,0x11,1);
+    nv2a_mmio_write(gpu,0x6013d5,0x80,1);
+    nv2a_mmio_write(gpu,0x6013d4,0x07,1);
+    nv2a_mmio_write(gpu,0x6013d5,0xff,1);
+    assert(nv2a_mmio_read(gpu,0x6013d4,1)==0x07);
+    assert(nv2a_mmio_read(gpu,0x6013d5,1)==0x10);
+    return 0;
+}
+static void verify_crtc_access_with_busy_fifo(NV2AState *gpu)
+{
+    qemu_mutex_lock(&gpu->pfifo.lock);
+    HANDLE writer=CreateThread(NULL,0,write_crtc_with_busy_fifo,gpu,0,NULL);
+    assert(writer && WaitForSingleObject(writer,5000)==WAIT_OBJECT_0);
+    qemu_mutex_unlock(&gpu->pfifo.lock);
+    CloseHandle(writer);
+    fprintf(stderr,"[CRTC] protected VGA registers progressed while PFIFO was locked\n");
+}
+
+typedef struct BusyFifoIrqTrace {
+    unsigned count;
+    int levels[4];
+} BusyFifoIrqTrace;
+
+static void busy_fifo_irq_transition(void *opaque, int level)
+{
+    BusyFifoIrqTrace *trace=opaque;
+    assert(trace->count < sizeof trace->levels / sizeof trace->levels[0]);
+    trace->levels[trace->count++]=level;
+}
+
+static DWORD WINAPI access_irqs_with_busy_fifo(LPVOID opaque)
+{
+    NV2AState *gpu=opaque;
+    assert(nv2a_mmio_read(gpu,0x400000+NV_PGRAPH_INTR,4)==NV_PGRAPH_INTR_NOTIFY);
+    nv2a_mmio_write(gpu,NV_PMC_INTR_EN_0,1,4);
+    assert(nv2a_irq_pending(gpu));
+    nv2a_mmio_write(gpu,NV_PMC_INTR_EN_0,0,4);
+    nv2a_mmio_write(gpu,0x600000+NV_PCRTC_INTR_EN_0,1,4);
+    kernel_nv2a_tick();
+    assert(nv2a_mmio_read(gpu,0x600000+NV_PCRTC_INTR_0,4)==NV_PCRTC_INTR_0_VBLANK);
+    assert(nv2a_mmio_read(gpu,NV_PMC_INTR_0,4)==(NV_PMC_INTR_0_PGRAPH|NV_PMC_INTR_0_PCRTC));
+    nv2a_mmio_write(gpu,0x600000+NV_PCRTC_INTR_0,NV_PCRTC_INTR_0_VBLANK,4);
+    assert(nv2a_mmio_read(gpu,NV_PMC_INTR_0,4)==NV_PMC_INTR_0_PGRAPH);
+    nv2a_mmio_write(gpu,NV_PMC_INTR_EN_0,1,4);
+    return 0;
+}
+
+static void verify_irq_access_with_busy_fifo(NV2AState *gpu)
+{
+    BusyFifoIrqTrace trace={0};
+    assert(!xbox_GetConnectedInterrupt(NV2A_VECTOR));
+    qemu_mutex_lock(&gpu->pfifo.lock);
+    gpu->vblank_frame=UINT64_MAX;
+    gpu->pgraph.pending_interrupts=NV_PGRAPH_INTR_NOTIFY;
+    gpu->pgraph.enabled_interrupts=NV_PGRAPH_INTR_NOTIFY;
+    nv2a_update_irq(gpu);
+    nv2a_set_irq_wake(gpu,busy_fifo_irq_transition,&trace);
+    HANDLE irq=CreateThread(NULL,0,access_irqs_with_busy_fifo,gpu,0,NULL);
+    assert(irq && WaitForSingleObject(irq,5000)==WAIT_OBJECT_0);
+    CloseHandle(irq);
+    assert(trace.count==3 && trace.levels[0]==1 && trace.levels[1]==0 && trace.levels[2]==1);
+    nv2a_mmio_write(gpu,0x400000+NV_PGRAPH_INTR,NV_PGRAPH_INTR_NOTIFY,4);
+    assert(!nv2a_irq_pending(gpu) && trace.count==4 && trace.levels[3]==0);
+    nv2a_set_irq_wake(gpu,NULL,NULL);
+    qemu_mutex_unlock(&gpu->pfifo.lock);
+    fprintf(stderr,"[IRQ LOCK] DPC register access and VBLANK progressed while PFIFO was locked\n");
+}
+
+static DWORD WINAPI wait_for_fifo_idle(LPVOID gpu)
+{
+    nv2a_fifo_wait_idle((NV2AState *)gpu);
+    return 0;
+}
 static void verify_fifo_worker_checkpoint(int partial,int indices) {
     NV2AState *gpu=nv2a_get_state();
     seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();
     /* The original checkpoint barrier holds the real worker before it can
      * consume a posted request. Use an actual deferred output, not a fake
      * query count, to exercise repeated main-thread progress requests. */
-    assert(!ReadAcquire(&gpu->pfifo.fifo_kick) && !ReadAcquire64(&s_hw_query_count));
+    assert(smt9_scan_checkpoint_requested());
+    assert(!ReadAcquire(&gpu->pfifo.fifo_kick) && !nv2a_pb_completion_count());
     hw_defer_output((uint8_t *)XBOX_TO_NATIVE(0x80070000u),0);
-    assert(ReadAcquire64(&s_hw_query_count)==1);
+    assert(smt9_scan_checkpoint_requested() && nv2a_pb_completion_count()==1);
     unsigned kicks=progress_kick_calls;
     nv2a_pb_request_progress();
     assert(progress_kick_calls==kicks+1 && ReadAcquire(&gpu->pfifo.fifo_kick)==NV2A_FIFO_PROGRESS_PENDING);
@@ -2355,9 +3061,9 @@ static void verify_fifo_worker_checkpoint(int partial,int indices) {
     assert(ReadAcquire(&gpu->pfifo.fifo_kick)==(NV2A_FIFO_PROGRESS_PENDING|NV2A_FIFO_WORK_PENDING));
     for(unsigned repeat=0;repeat<4096;repeat++)nv2a_pb_request_progress();
     fprintf(stderr,"[PROGRESS REQUEST] repeated4096 extra_kicks=%u\n",progress_kick_calls-kicks-1);
-    assert(progress_kick_calls==kicks+1 && ReadAcquire64(&s_hw_query_count)==1);
+    assert(progress_kick_calls==kicks+1 && nv2a_pb_completion_count()==1);
     hw_collect_queries(1);
-    assert(!ReadAcquire64(&s_hw_query_count) && BRIDGE_MEM32(0x80070000u)==0);
+    assert(smt9_scan_checkpoint_requested() && !nv2a_pb_completion_count() && BRIDGE_MEM32(0x80070000u)==0);
     nv2a_pb_request_progress();assert(progress_kick_calls==kicks+1);
     gpu->vram_ptr=(uint8_t *)(xbox_GetMemoryOffset()+0x80000000u);
     uint32_t *object=(uint32_t *)(gpu->ramin_ptr+0x400);
@@ -2405,12 +3111,30 @@ static void verify_fifo_worker_checkpoint(int partial,int indices) {
     /* Frozen submission remains pending in the canonical saved FIFO. */
     nv2a_mmio_write(gpu,0x800040,partial?partial_put:end,4);
     assert(r[NV_PFIFO_CACHE1_DMA_GET]==0 && BRIDGE_MEM32(0x80070000u)==0);
+    HANDLE waiters[2];
+    for(unsigned i=0;i<2;++i) {
+        waiters[i]=CreateThread(NULL,0,wait_for_fifo_idle,gpu,0,NULL);assert(waiters[i]);
+    }
+    ULONGLONG wait_deadline=GetTickCount64()+5000;
+    for(;;) {
+        qemu_mutex_lock(&gpu->pfifo.lock);
+        size_t registered=gpu->pfifo.idle_waiters;
+        qemu_mutex_unlock(&gpu->pfifo.lock);
+        if(registered==2)break;
+        assert(GetTickCount64()<wait_deadline);
+        Sleep(1);
+    }
     FILE *snapshot=tmpfile(),*devices=tmpfile();assert(snapshot && devices);
     assert(nv2a_gpu_save_checkpoint(snapshot) && xbox_CheckpointWriteDevices(devices));
     rewind(devices);assert(xbox_CheckpointLoadDevices(devices));fclose(devices);
     for(unsigned pass=0;pass<2;pass++) {
         uint64_t prior_submits=g_nvk_timings[4];
         xbox_CheckpointEnd();nv2a_fifo_wait_idle(gpu);
+        if(pass==0) {
+            assert(WaitForMultipleObjects(2,waiters,TRUE,5000)==WAIT_OBJECT_0);
+            for(unsigned i=0;i<2;++i)CloseHandle(waiters[i]);
+            assert(!gpu->pfifo.idle_waiters);
+        }
         if(partial) {
             assert(r[NV_PFIFO_CACHE1_DMA_GET]==pending_get && BRIDGE_MEM32(0x80070000u)==0);
             if(indices) {
@@ -2427,7 +3151,7 @@ static void verify_fifo_worker_checkpoint(int partial,int indices) {
         }
         if(d3d8_IsNativeVulkan()) {
             if(partial || pass) {
-                assert(g_nvk_timings[4]==prior_submits && s_hw_query_count==1);
+                assert(g_nvk_timings[4]==prior_submits && nv2a_pb_completion_count()==1);
                 assert(BRIDGE_MEM32(0x80070000u)==0);
             } else {
                 /* The explicit request posted before freezing is now consumed
@@ -2504,9 +3228,9 @@ static void verify_clear_page_ownership(void) {
     protection_pages_for_test(unrelated->memory,unrelated->memory_offset,1,PAGE_NOACCESS);
     /* An output outside the target bytes can still share its protection page. */
     uint8_t *output=(uint8_t *)(xbox_GetMemoryOffset()+a->address+0x800);
-    hw_defer_output(output,0x1234abcd);assert(s_hw_query_count==1);
+    hw_defer_output(output,0x1234abcd);assert(nv2a_pb_completion_count()==1);
     method(NV097_SET_COLOR_CLEAR_VALUE,0xff765432);method(NV097_CLEAR_SURFACE,0xf0);
-    assert(a->dirty && !s_hw_query_count);
+    assert(a->dirty && !nv2a_pb_completion_count());
     protection_pages_for_test(a->memory,a->memory_offset,1,PAGE_NOACCESS);
     assert(BRIDGE_MEM32(a->address)==0xff765432 && *(uint32_t *)output==0x1234abcd);
 
@@ -2515,7 +3239,7 @@ static void verify_clear_page_ownership(void) {
         hw_publish_all();
         test_dirty_colour(unrelated,blue);
         readbacks=s_gpu.hardware_color_readbacks;
-        volatile uint32_t *writer=(volatile uint32_t *)((uint8_t *)a->memory->views.cpu_views[view]+a->memory_offset);
+        volatile uint32_t *writer=(volatile uint32_t *)((uint8_t *)a->memory->views.cpu_views[view].base+a->memory_offset);
         writer[0]=0xff112200u+view;
         assert(s_gpu.hardware_color_readbacks==readbacks && unrelated->dirty);
         assert(a->upload_needed && am[0]==0xff112200u+view);
@@ -2538,7 +3262,7 @@ static void verify_clear_page_ownership(void) {
     assert(near_depth->dirty);
     test_dirty_colour(a,red);test_dirty_colour(neighbor,green);test_dirty_colour(unrelated,blue);
     readbacks=s_gpu.hardware_color_readbacks;
-    volatile uint32_t *padding=(volatile uint32_t *)((uint8_t *)a->memory->views.cpu_views[1]+a->memory_offset+0x200);
+    volatile uint32_t *padding=(volatile uint32_t *)((uint8_t *)a->memory->views.cpu_views[1].base+a->memory_offset+0x200);
     *padding=0x12345678;
     assert(s_gpu.hardware_color_readbacks==readbacks+2 && unrelated->dirty);
     assert(!near_depth->dirty && near_depth->upload_needed);
@@ -2550,9 +3274,9 @@ static void verify_clear_page_ownership(void) {
     uint32_t *earlier=(uint32_t *)(xbox_GetMemoryOffset()+0x80180000u);
     uint32_t *same_page=(uint32_t *)(xbox_GetMemoryOffset()+a->address+0xc00);
     hw_defer_output((uint8_t *)earlier,0x11223344);hw_defer_output((uint8_t *)same_page,0xaabbccdd);
-    assert(s_hw_query_count==2);readbacks=s_gpu.hardware_color_readbacks;
-    *(volatile uint32_t *)((uint8_t *)a->memory->views.cpu_views[1]+a->memory_offset)=0x76543210;
-    assert(!s_hw_query_count && *earlier==0x11223344 && *same_page==0xaabbccdd);
+    assert(nv2a_pb_completion_count()==2);readbacks=s_gpu.hardware_color_readbacks;
+    *(volatile uint32_t *)((uint8_t *)a->memory->views.cpu_views[1].base+a->memory_offset)=0x76543210;
+    assert(!nv2a_pb_completion_count() && *earlier==0x11223344 && *same_page==0xaabbccdd);
     assert(am[0]==0x76543210 && unrelated->dirty && s_gpu.hardware_color_readbacks==readbacks);
     protection_pages_for_test(unrelated->memory,unrelated->memory_offset,1,PAGE_NOACCESS);
     method(NV097_SET_SURFACE_COLOR_OFFSET,0x300000);
@@ -2575,23 +3299,40 @@ static void verify_native_finished_frame(void) {
     _putenv_s("RECOMP_FB_WINDOW","1");
     const FramebufferNativeRenderer *renderer=nv2a_pb_native_renderer();assert(renderer);
     s_gpu.drawn_offset=0;
-    uint64_t before=s_gpu.hardware_color_readbacks;
+    uint64_t before=s_gpu.hardware_color_readbacks,complete_serial=0;
+    const int native_vulkan=d3d8_IsNativeVulkan();
+    if(native_vulkan) {
+        xbox_CheckpointEnd();
+        assert(!smt9_scan_request_snapshot());
+        complete_serial=nvk_fence();
+    }
+    const uint64_t submits=g_nvk_timings[4];
+    const unsigned flip_waits=ring_vk_waits;
+    ring_wait_watch=1;
     method(NV097_FLIP_STALL,0);
+    ring_wait_watch=0;
+    if(native_vulkan) {
+        assert(ring_vk_waits==flip_waits && g_nvk_timings[4]==submits+1);
+    }
     assert(s_gpu.hardware_color_readbacks==before);
     unsigned scale=d3d8_RenderScale(),width=640*scale,height=480*scale;
-    if(d3d8_IsNativeVulkan())assert(s_hw_vk_front && s_hw_vk_front_width==width && s_hw_vk_front_height==height);
-    else assert(s_hw_front && ((D3D8Surface *)s_hw_front)->width==width);
+    if(d3d8_IsNativeVulkan()) {
+        assert(s_hw_vk_front_width==width && s_hw_vk_front_height==height);
+        assert(s_hw_colors && s_hw_vk_front_source==hw_vk_render(s_hw_colors));
+        assert(s_hw_vk_front_source && nvk_fence()==complete_serial);
+    } else assert(s_hw_front && ((D3D8Surface *)s_hw_front)->width==width);
     assert(renderer->capture() && readback_present_bytes==width*height*4);
     for(unsigned i=0;i<width*height;i++)assert(((uint32_t *)readback_present_pixels)[i]==0xff6a8cad);
     /* A later render cannot change the already finished display image. */
     method(NV097_SET_COLOR_CLEAR_VALUE,0xffaabbcc);method(NV097_CLEAR_SURFACE,0xf0);
     assert(s_gpu.hardware_color_readbacks==before);
+    assert(!s_hw_vk_front_source);
     assert(renderer->capture());
     for(unsigned i=0;i<width*height;i++)assert(((uint32_t *)readback_present_pixels)[i]==0xff6a8cad);
     /* Resolve another real CPU alias to the same physical colour owner. */
     HwColor *color=hw_color(0);
     XboxSharedMemoryViews *views=&color->memory->views;assert(views->view_count>1);
-    uint32_t alias=(uint32_t)((uintptr_t)views->cpu_views[1]+color->memory_offset-xbox_GetMemoryOffset());
+    uint32_t alias=(uint32_t)((uintptr_t)views->cpu_views[1].base+color->memory_offset-xbox_GetMemoryOffset());
     hw_finish_native_frame(alias,color->pitch);assert(renderer->capture());
     for(unsigned i=0;i<width*height;i++)assert(((uint32_t *)readback_present_pixels)[i]==0xffaabbcc);
     /* A larger swizzled menu target must not displace the scene at a flip. */
@@ -2603,9 +3344,38 @@ static void verify_native_finished_frame(void) {
     s_gpu.color_offset=scene_color;s_gpu.format=scene_format;s_gpu.pitch=scene_pitch;s_gpu.clip_w=scene_w;s_gpu.clip_h=scene_h;
     method(NV097_FLIP_STALL,0);assert(renderer->capture());
     for(unsigned i=0;i<width*height;i++)assert(((uint32_t *)readback_present_pixels)[i]==0xffaabbcc);
+    if(native_vulkan) {
+        /* A queued CPU-visible output still uses the real completion. */
+        const uint32_t output=xbox_ContiguousAlloc(4096,4096);
+        assert(output);
+        uint8_t *value=(uint8_t *)((uintptr_t)xbox_GetMemoryOffset()+output);
+        method(NV097_SET_COLOR_CLEAR_VALUE,0xffaabbcc);
+        method(NV097_CLEAR_SURFACE,0xf0);
+        hw_defer_output(value,0x12345678);
+        assert(nv2a_pb_completion_count()==1);
+        const unsigned before_pending=ring_vk_waits;
+        ring_wait_watch=1;
+        method(NV097_FLIP_STALL,0);
+        ring_wait_watch=0;
+        assert(ring_vk_waits==before_pending+1 && !nv2a_pb_completion_count());
+        assert(ldl_le_p(value)==0x12345678);
+        /* Readback and cold restore both consume real pixels. */
+        method(NV097_CLEAR_SURFACE,0xf0);
+        method(NV097_FLIP_STALL,0);
+        assert(BRIDGE_MEM32(alias)==0xffaabbcc);
+        assert(xbox_CheckpointBootstrapBegin());
+        assert(smt9_scan_checkpoint_requested());
+        const unsigned before_checkpoint=ring_vk_waits;
+        ring_wait_watch=1;
+        method(NV097_FLIP_STALL,0);
+        ring_wait_watch=0;
+        assert(ring_vk_waits==before_checkpoint+1);
+    }
     /* A cold restore must present a saved surface before any new draw recreates it. */
     FILE *snapshot=tmpfile();assert(snapshot && nv2a_gpu_save_checkpoint(snapshot));
     hw_free_colors(s_hw_colors);s_hw_colors=NULL;
+    assert(!s_hw_vk_front_source && renderer->capture());
+    for(unsigned i=0;i<width*height;i++)assert(((uint32_t *)readback_present_pixels)[i]==0xffaabbcc);
     rewind(snapshot);assert(nv2a_gpu_load_checkpoint(snapshot));fclose(snapshot);
     assert(s_hw_colors);
     hw_finish_native_frame(alias,2560);assert(renderer->capture());
@@ -2614,7 +3384,18 @@ static void verify_native_finished_frame(void) {
     for(unsigned i=0;i<width*height;i++)restored[i]=0xff000000|(i&0xffffff);
     assert(renderer->restore(restored,width,height) && renderer->capture());
     assert(!memcmp(restored,readback_present_pixels,(size_t)width*height*4));
-    free(restored);renderer->close();assert(!s_hw_front && !s_hw_vk_front);
+    assert(!s_hw_vk_front_source);
+    if(d3d8_IsNativeVulkan()) {
+        method(NV097_SET_SURFACE_CLIP_VERTICAL,481<<16);
+        nv2a_get_state()->pgraph.regs[NV_PGRAPH_CLEARRECTY]=480u<<16;
+        method(NV097_SET_COLOR_CLEAR_VALUE,0xff223355);method(NV097_CLEAR_SURFACE,0xf0);
+        assert(s_hw_colors && s_hw_colors->height==481);
+        hw_finish_native_frame(alias,2560);
+        assert(!s_hw_vk_front_source && renderer->capture());
+        assert(readback_present_bytes==width*height*4);
+        for(unsigned i=0;i<width*height;i++)assert(((uint32_t *)readback_present_pixels)[i]==0xff223355);
+    }
+    free(restored);renderer->close();assert(!s_hw_front && !s_hw_vk_front && !s_hw_vk_front_source);
     fprintf(stderr,"[NATIVE DISPLAY] no flip readback, finished image isolation, physical alias, capture and restoration bytes passed\n");
 }
 
@@ -3906,7 +4687,7 @@ static void verify_constant_w_slope_consumers(unsigned reject,unsigned screen) {
         }
         assert(!memcmp(before,after,sizeof before));
     }
-    assert(!reject);fprintf(stderr,"[CONSTANT W] finite original W plane has exactzero slope for FILL/POINT/LINE at factors±65536; nonconstant W remains explicit\n");
+    assert(!reject);fprintf(stderr,"[CONSTANT W] finite original W plane has exactzero slope for FILL/POINT/LINE at factors卤65536; nonconstant W remains explicit\n");
 }
 static void verify_smoothing_control_consumers(unsigned rejected) {
     seed();method(NV097_SET_BEGIN_END,0);method(NV097_SET_DEPTH_TEST_ENABLE,0);
@@ -4198,7 +4979,110 @@ static void verify_bulk_texture_upload(int optimized) {
         free(expected);free(actual);
     }
 }
+static void verify_linear_yuy2_write_span(const char *snapshot) {
+    seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();hw_free_textures();
+    Texture source=s_gpu.texs[0];source.offset=0x80400000u;source.color=D3DFMT_YUY2;
+    source.width=640;source.height=480;source.pitch=1280;source.levels=1;source.cube=0;source.valid=1;source.dma_format=0x12429;
+    memset((void *)(xbox_GetMemoryOffset()+source.offset),0x5a,614400);s_gpu.texs[0]=source;s_gpu.rc.stage_program=1;
+    hw_texture_bind(0,hw_color(0));HwTexture *t=s_hw_valid_textures;
+    assert(t && t->content_valid && t->raw_size==614400 && t->memory->views.view_count>=2);
+    HwMemory *memory=t->memory;size_t offset=t->memory_offset,bytes=t->raw_size;
+    volatile uint8_t *a=(uint8_t *)memory->views.cpu_views[0].base+offset,*b=(uint8_t *)memory->views.cpu_views[1].base+offset;
+    uint64_t faults=s_gpu.hardware_cpu_write_faults;
+    for(size_t at=0;at<bytes;at+=4096)a[at]^=1;
+    b[bytes-1]^=2;
+    assert(s_gpu.hardware_cpu_write_faults==faults+1 && !t->content_valid);
+    assert(a[0]==b[0] && a[bytes-1]==b[bytes-1]);
+    uint64_t uploads=s_gpu.hardware_texture_uploads;hw_texture_bind(0,hw_color(0));
+    assert(t->content_valid && s_gpu.hardware_texture_uploads==uploads+1 && !memcmp(t->raw,(const void *)a,bytes));
+    HwColor owner={0};owner.memory=memory;owner.memory_offset=offset+bytes-4096;
+    owner.pitch=4096;owner.width=1024;owner.height=1;owner.bpp=4;owner.next=s_hw_colors;s_hw_colors=&owner;
+    faults=s_gpu.hardware_cpu_write_faults;a[0]^=4;
+    assert(s_gpu.hardware_cpu_write_faults==faults+1);
+    for(unsigned view=0;view<2;view++) {
+        MEMORY_BASIC_INFORMATION page;assert(VirtualQuery((uint8_t *)memory->views.cpu_views[view].base+offset+bytes-1,&page,sizeof page));
+        assert(page.Protect==PAGE_READONLY);
+    }
+    s_hw_colors=owner.next;hw_texture_bind(0,hw_color(0));assert(t->content_valid);
+    FILE *file=fopen(snapshot,"wb");assert(file && nv2a_gpu_save_checkpoint(file));fclose(file);
+    file=fopen(snapshot,"rb");assert(file && nv2a_gpu_load_checkpoint(file));fclose(file);
+    hw_texture_bind(0,hw_color(0));t=s_hw_valid_textures;assert(t && t->content_valid);
+    faults=s_gpu.hardware_cpu_write_faults;a[0]^=8;b[bytes-1]^=8;
+    assert(s_gpu.hardware_cpu_write_faults==faults+1 && !t->content_valid);
+    hw_texture_bind(0,hw_color(0));assert(t->content_valid && !memcmp(t->raw,(const void *)a,bytes));
+    fprintf(stderr,"[YUY2 WRITE SPAN] one fault, both aliases, rebind, owner protection and checkpoint passed\n");
+}
+
+/* One captured street packet and two recorded battle packets. Both routes
+ * execute the original FIFO and authoritative per-attribute stores. */
+static int format_scalar_consumer_for_test(uint32_t s, uint32_t m, uint32_t p, uint8_t *o)
+{
+    return nv2a_pb_exec_method(s, m, p, o);
+}
+static void verify_vertex_format_packets(void)
+{
+    NV2AState *gpu = nv2a_get_state();
+    uint32_t *queue = index_fifo_for_test();
+    uint32_t *regs = gpu->pfifo.regs;
+    const uint32_t packets[][17] = {
+        {0x00401760u, 0x00002032u, 0x00002002u, 0x00002032u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002022u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u},
+        {0x00401760u, 0x00002032u, 0x00002002u, 0x00002002u, 0x00002032u, 0x00002002u, 0x00002002u, 0x00002022u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u},
+        {0x00401760u, 0x00002032u, 0x00002002u, 0x00002002u, 0x00002032u, 0x00002002u, 0x00002002u, 0x00002022u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u, 0x00002002u},
+    };
+    for (unsigned record = 0; record < sizeof packets / sizeof packets[0]; ++record) {
+        const uint32_t *packet = packets[record];
+        assert(packet[0] == 0x401760u);
+        for (unsigned subchannel = 0; subchannel < 8; ++subchannel)
+        for (unsigned cut = 0; cut <= 16; ++cut) {
+            uint32_t fifo_after[2][sizeof gpu->pfifo.regs / sizeof(uint32_t)];
+            uint32_t graph_after[2][sizeof gpu->pgraph.regs / sizeof(uint32_t)];
+            VertexAttr attrs_after[2][NV_VERTEX_ATTRS];
+            for (unsigned side = 0; side < 2; ++side) {
+                uint32_t object[4] = {NV_KELVIN_PRIMITIVE, 0x12340001, 0x56780001, 0x43210001};
+                memcpy(gpu->ramin_ptr + 0x600, object, sizeof object);
+                pgraph_method(gpu, subchannel, 0, 0x600);
+                memset(s_gpu.attr, 0, sizeof s_gpu.attr);
+                memcpy(queue, packet, 17 * sizeof(uint32_t));
+                queue[0] |= subchannel << 13;
+                regs[NV_PFIFO_CACHE1_DMA_STATE] = 0;
+                regs[NV_PFIFO_CACHE1_DMA_DCOUNT] = 0;
+                regs[NV_PFIFO_CACHE1_DMA_DATA_SHADOW] = 0;
+                regs[NV_PFIFO_CACHE1_DMA_RSVD_SHADOW] = 0;
+                regs[NV_PFIFO_CACHE1_STATUS] |= NV_PFIFO_CACHE1_STATUS_LOW_MARK;
+                regs[NV_PFIFO_CACHE1_DMA_GET] = 0;
+                regs[NV_PFIFO_CACHE1_DMA_PUT] = (cut + 1) * 4;
+                gpu->pfifo.method_consumer = side ? nv2a_pb_exec_method : format_scalar_consumer_for_test;
+                for (unsigned phase = 0; phase < 2; ++phase) {
+                    if (phase) regs[NV_PFIFO_CACHE1_DMA_PUT] = 17 * sizeof(uint32_t);
+                    nv2a_fifo_run(gpu);
+                    if (!side) {
+                        memcpy(fifo_after[phase], regs, sizeof fifo_after[phase]);
+                        memcpy(graph_after[phase], gpu->pgraph.regs, sizeof graph_after[phase]);
+                        memcpy(attrs_after[phase], s_gpu.attr, sizeof attrs_after[phase]);
+                    } else {
+                        assert(!memcmp(fifo_after[phase], regs, sizeof fifo_after[phase]));
+                        assert(!memcmp(graph_after[phase], gpu->pgraph.regs, sizeof graph_after[phase]));
+                        assert(!memcmp(attrs_after[phase], s_gpu.attr, sizeof attrs_after[phase]));
+                    }
+                }
+            }
+        }
+    }
+    gpu->pfifo.method_consumer = nv2a_pb_exec_method;
+}
+
 int main(int argc,char **argv) {
+    if(argc==6 && !strcmp(argv[1],"empty-flush")) {
+        s_hw_count=0;s_hw_fixed_active=7;
+        for(unsigned i=0;i<1000000;i++) {
+            s_hw_fill_column_x16=123;s_hw_program_active=s_hw_output_active=1;
+            hw_flush_batch();
+            assert(!s_hw_fill_column_x16 && !s_hw_program_active && !s_hw_output_active);
+            assert(!s_hw_count && s_hw_fixed_active==7 && !polygon_native_draw_calls);
+        }
+        fprintf(stderr,"[EMPTY FLUSH] original state cleanup without device or draw passed\n");
+        return 0;
+    }
     assert(argc==6 || (argc==7 && !strncmp(argv[1],"fifo-worker",11) &&
         (!strcmp(argv[6],"partial") || !strcmp(argv[6],"complete"))));_putenv_s("RECOMP_GUEST_LOCK","1");_putenv_s("RECOMP_GPU_D3D11",argv[5]);
     const char *render_scale=getenv("RECOMP_RENDER_SCALE");
@@ -4212,10 +5096,15 @@ int main(int argc,char **argv) {
     assert(AddVectoredExceptionHandler(0,vertex_memory_fault_for_test));
     if(!strncmp(argv[1],"fifo-worker",11))assert(nv2a_fifo_start(gpu, 1));
     assert(xbox_CheckpointBootstrapBegin());
+    if(!strcmp(argv[1],"irq-busy-fifo")){verify_irq_access_with_busy_fifo(gpu);fflush(NULL);ExitProcess(0);}
+    if(!strcmp(argv[1],"crtc-busy-fifo")){verify_crtc_access_with_busy_fifo(gpu);fflush(NULL);ExitProcess(0);}
+    if(!strcmp(argv[1],"linear-yuy2-write-span")){verify_linear_yuy2_write_span(argv[3]);fflush(NULL);ExitProcess(0);}
     if(!strcmp(argv[1],"bulk-texture-upload")) {verify_bulk_texture_upload(1);fflush(NULL);ExitProcess(0);}
     if(!strncmp(argv[1],"fifo-worker",11)) {
         verify_fifo_worker_checkpoint(argc>6 && !strcmp(argv[6],"partial"),
             !strcmp(argv[1],"fifo-worker-program")?2:!strcmp(argv[1],"fifo-worker-index"));
+    } else if(!strcmp(argv[1],"vertex-format-packets")) {
+        verify_vertex_format_packets();
     } else if(!strcmp(argv[1],"native-program") || !strncmp(argv[1],"reject-native-program-",22)) {
         verify_native_program(argv[1]);
     } else if(!strcmp(argv[1],"native-indices") || !strncmp(argv[1],"reject-native-index-",20)) {
@@ -4246,6 +5135,10 @@ int main(int argc,char **argv) {
         verify_m2mf_copy(argv[1]);
     } else if(!strcmp(argv[1],"fixed-texgen")) {
         verify_fixed_texgen_route();
+    } else if(!strcmp(argv[1],"cache-large-gpu")) {
+        verify_large_vertex_gpu_reuse(NV_PRIM_TRIANGLES);
+    } else if(!strcmp(argv[1],"cache-large-strip")) {
+        verify_large_vertex_gpu_reuse(NV_PRIM_TRIANGLE_STRIP);
     } else if(!strcmp(argv[1],"vertex-reuse")) {
         verify_vertex_conversion_reuse(argv[3],argv[4]);
     } else if(!strcmp(argv[1],"clear-ownership")) {
@@ -4322,7 +5215,7 @@ int main(int argc,char **argv) {
     } else if(!strcmp(argv[1],"native-display")) {
         verify_native_finished_frame();
     } else if(!strcmp(argv[1],"vertex-payload")) {
-        verify_vertex_payloads();
+        verify_vertex_payloads();verify_mixed_vertex_ingress();verify_packed28_vertex_ingress();
     } else if(!strcmp(argv[1],"clear-transfer")) {
         verify_clear_transfer();
     } else if(!strcmp(argv[1],"combiner-work")) {
@@ -4341,6 +5234,8 @@ int main(int argc,char **argv) {
         verify_sequential_output_guard_work();
     } else if(!strcmp(argv[1],"attribute-work")) {
         verify_attribute_offset_work();
+    } else if(!strcmp(argv[1],"shared-view-ranges")) {
+        verify_shared_view_ranges();
     } else if(!strcmp(argv[1],"protection-work")) {
         verify_colour_protection_work();
     } else if(!strcmp(argv[1],"geometry-updates")) {
@@ -4355,6 +5250,8 @@ int main(int argc,char **argv) {
         verify_host_write_scope(argv[4]);
     } else if(!strcmp(argv[1],"texture-reuse")) {
         verify_texture_content_reuse(argv[3],argv[4]);
+    } else if(!strcmp(argv[1],"ring-submission")) {
+        verify_command_ring_publication();
     } else if(!strcmp(argv[1],"semaphore")) {
         verify_semaphore_outputs();
     } else if(!strcmp(argv[1],"save")) {
@@ -4399,6 +5296,9 @@ int main(int argc,char **argv) {
     pb_path.write_text(pb,encoding='utf-8')
     bridge_path=work/'prep_src/kernel/nv2a_d3d11_bridge.inc'
     bridge=bridge_path.read_text(encoding='utf-8')
+    invalidate='static void hw_invalidate_texture_range(HwMemory *memory,size_t offset,size_t bytes)\n{'
+    assert bridge.count(invalidate)==1
+    bridge=bridge.replace(invalidate,invalidate+'\n    ++cache_invalidation_scans;',1)
     actual='hw_ranges_overlap(other->memory_offset,hw_color_bytes(other),color->memory_offset,hw_color_bytes(color))) other->upload_needed=1;'
     assert bridge.count(actual)==1
     bridge=bridge.replace(actual,'(++owner_mark_checks,hw_ranges_overlap(other->memory_offset,hw_color_bytes(other),color->memory_offset,hw_color_bytes(color)))) other->upload_needed=1;',1)
@@ -4411,8 +5311,8 @@ int main(int argc,char **argv) {
     assert bridge.count('nv2a_rc_unpack(combiner.c')==2
     bridge=bridge.replace('nv2a_rc_unpack(combiner.c','prep_unpack_for_test(combiner.c')
     bridge='static void prep_border_unpack_for_test(uint32_t color,float out[4]) {if(prep_watch)++prep_border_unpack_calls;nv2a_rc_unpack(color,out); }\n'+bridge
-    assert bridge.count('nv2a_rc_unpack(s_gpu.texs[i].border_color,draw->textures[i].border);')==1
-    bridge=bridge.replace('nv2a_rc_unpack(s_gpu.texs[i].border_color,draw->textures[i].border);','prep_border_unpack_for_test(s_gpu.texs[i].border_color,draw->textures[i].border);')
+    assert bridge.count('nv2a_rc_unpack(border,texture->border);')==1
+    bridge=bridge.replace('nv2a_rc_unpack(border,texture->border);','prep_border_unpack_for_test(border,texture->border);')
     entry='static void hw_bind_pixel_state(ID3D11DeviceContext *ctx,const HwPixelState *native)\n{'
     assert bridge.count(entry)==1
     bridge=bridge.replace(entry,entry+'\n    if(prep_watch)++prep_pixel_calls;')
@@ -4462,9 +5362,10 @@ unsigned combiner_test_shader_count(void) { unsigned count=0;for(unsigned i=0;i<
     counted=counted.replace('#include "d3d8_combiners.c"','unsigned combiner_test_input_groups,combiner_test_output_groups;\n'+combiner_source)
     (work/'combiner_counted.c').write_text(counted,encoding='utf-8')
     depth_checks=(root/'tools/recomp/test_depth_coherence.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_software_depth.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_integer_shadow.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_luma16.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_tile_blit.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_bump.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_pair_texture.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_bump_luma_order.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_dot_stage.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_dot_cube.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_dot_reflection.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_dot_diffuse.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_dot_remap.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_dot_hilo.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_constant_eye.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_dot_str.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_volume_texture.c.inc').read_text(encoding='utf-8')+'\n'+(root/'tools/recomp/test_project3d_volume.c.inc').read_text(encoding='utf-8')
+    depth_checks+='\n'+(root/'tools/recomp/test_depth_rebuild.c.inc').read_text(encoding='utf-8')
     depth_checks+='\n'+(root/'tools/recomp/test_combiner_effective.c.inc').read_text(encoding='utf-8')
-    source=source.replace('int main(int argc,char **argv) {',depth_checks+'\nstatic void verify_depth_sample_storage(void) {\n    seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();\n    unsigned scale=d3d8_RenderScale();assert(scale==3);\n    for(unsigned swizzled=0;swizzled<2;swizzled++)for(unsigned format=1;format<=2;format++) {\n        method(NV097_SET_SURFACE_ZETA_OFFSET,0xc0000+(swizzled*2+format)*0x10000);\n        method(NV097_SET_SURFACE_PITCH,32u|(48u<<16));method(NV097_SET_SURFACE_CLIP_VERTICAL,8u<<16);\n        method(NV097_SET_SURFACE_FORMAT,8|(format<<4)|(swizzled?0x03030200:0));\n        HwDepth *d=hw_depth();assert(d->width==8 && d->height==8);\n        unsigned width=d->width*scale,height=d->height*scale;size_t count=(size_t)width*height,compact=(size_t)d->width*d->height;\n        uint32_t *input=malloc(count*8),*full=malloc(count*8+32),*sample=malloc(compact*8+32);assert(input&&full&&sample);\n        float maximum=format==1?65536.0f:16777216.0f;\n        for(size_t i=0;i<count;i++){float z=(float)(1024+i)/maximum;memcpy(input+i*2,&z,4);input[i*2+1]=(uint32_t)i&255;}\n        assert(hw_depth_transfer(d,input,1,1));d->upload_needed=0;\n        memset(full,0xcc,count*8+32);memset(sample,0xcc,compact*8+32);\n        assert(hw_depth_transfer(d,full,0,1));assert(hw_depth_transfer(d,sample,0,scale));\n        for(unsigned y=0;y<d->height;y++)for(unsigned xx=0;xx<d->width;xx++) {\n            size_t src=((size_t)y*scale*width+xx*scale)*2,dst=((size_t)y*d->width+xx)*2;\n            assert(!memcmp(full+src,sample+dst,8));assert(!memcmp(input+src,full+src,8));\n        }\n        for(unsigned i=0;i<32;i++){assert(((uint8_t *)full)[count*8+i]==0xcc);assert(((uint8_t *)sample)[compact*8+i]==0xcc);}\n        d->dirty=1;depth_expected_output_bytes=compact*8;\n        hw_copy_depth_to_memory(d);depth_expected_output_bytes=0;\n        for(unsigned y=0;y<d->height;y++)for(unsigned xx=0;xx<d->width;xx++) {\n            size_t i=(size_t)y*scale*width+xx*scale;uint32_t raw=(uint32_t)(1024+i);\n            assert(depth_raw_for_test(d,xx,y)==(format==1?raw:(raw<<8)|(i&255)));\n        }\n        free(input);free(full);free(sample);\n    }\n    fprintf(stderr,"[DEPTH SAMPLE] full/3x compact tuples, every pixel/stencil, guards and pitched/Morton Z16/Z24 RAM passed\\n");\n}\n'+'\nint main(int argc,char **argv) {')
-    source=source.replace('    if(!strncmp(argv[1],"fifo-worker",11)) {','    if(!strcmp(argv[1],"standing-volume-w")) { verify_standing_volume_w(); }\n    else if(!strncmp(argv[1],"volume-missing-palette-",23)) { verify_volume_missing_palette((unsigned)atoi(argv[1]+23)); }\n    else if(!strcmp(argv[1],"project3d-volume")) { verify_project3d_volume(); }\n    else if(!strcmp(argv[1],"volume-texture")) { verify_volume_texture(); }\n    else if(!strcmp(argv[1],"dot-str-texture")) { verify_dot_str_texture(); }\n    else if(!strcmp(argv[1],"constant-eye-texture")) { verify_constant_eye_texture(); }\n    else if(!strcmp(argv[1],"dot-hilo-texture")) { verify_dot_hilo_texture(); }\n    else if(!strcmp(argv[1],"dot-remap-texture")) { verify_dot_remap_texture(); }\n    else if(!strcmp(argv[1],"dot-diffuse-texture")) { verify_dot_diffuse_texture(); }\n    else if(!strcmp(argv[1],"dot-reflection-texture")) { verify_dot_reflection_texture(); }\n    else if(!strcmp(argv[1],"dot-cube-texture")) { verify_dot_cube_texture(); }\n    else if(!strcmp(argv[1],"dot-texture-stage")) { verify_dot_texture_stage(); }\n    else if(!strcmp(argv[1],"bump-luma-order")) { verify_bump_luma_order(); }\n    else if(!strcmp(argv[1],"pair-texture")) { verify_pair_texture(); }\n    else if(!strcmp(argv[1],"bump-texture")) { verify_bump_texture(); }\n    else if(!strcmp(argv[1],"tile-blit-guard")) { verify_tile_blit_guard(); }\n    else if(!strcmp(argv[1],"luma16-texture")) { verify_luma16_texture(); }\n    else if(!strcmp(argv[1],"integer-shadow-textures")) { verify_integer_shadow_textures(); }\n    else if(!strcmp(argv[1],"software-depth-ram")) { verify_software_depth_ram(); }\n    else if(!strcmp(argv[1],"depth-write-guards")) { verify_depth_write_guards(); }\n    else if(!strcmp(argv[1],"depth-ram-coherence")) { verify_depth_ram_coherence(); }\n    else if(!strncmp(argv[1],"fifo-worker",11)) {')
+    source=source.replace('int main(int argc,char **argv) {',depth_checks+'\nstatic void verify_depth_sample_storage(void) {\n    seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();\n    unsigned scale=d3d8_RenderScale();assert(scale==3);\n    for(unsigned swizzled=0;swizzled<2;swizzled++)for(unsigned format=1;format<=2;format++) {\n        method(NV097_SET_SURFACE_ZETA_OFFSET,0xc0000+(swizzled*2+format)*0x10000);\n        method(NV097_SET_SURFACE_PITCH,32u|(48u<<16));method(NV097_SET_SURFACE_CLIP_VERTICAL,8u<<16);\n        method(NV097_SET_SURFACE_FORMAT,8|(format<<4)|(swizzled?0x03030200:0));\n        HwDepth *d=hw_depth();assert(d->width==8 && d->height==8);\n        unsigned width=d->width*scale,height=d->height*scale;size_t count=(size_t)width*height,compact=(size_t)d->width*d->height;\n        uint32_t *input=malloc(count*8),*full=malloc(count*8+32),*sample=malloc(compact*8+32);assert(input&&full&&sample);\n        float maximum=format==1?65536.0f:16777216.0f;\n        for(size_t i=0;i<count;i++){float z=(float)(1024+i)/maximum;memcpy(input+i*2,&z,4);input[i*2+1]=(uint32_t)i&255;}\n        assert(hw_depth_transfer(d,input,1,1));d->upload_needed=0;\n        memset(full,0xcc,count*8+32);memset(sample,0xcc,compact*8+32);\n        assert(hw_depth_transfer(d,full,0,1));assert(hw_depth_transfer(d,sample,0,scale));\n        for(unsigned y=0;y<d->height;y++)for(unsigned xx=0;xx<d->width;xx++) {\n            size_t src=((size_t)y*scale*width+xx*scale)*2,dst=((size_t)y*d->width+xx)*2;\n            assert(!memcmp(full+src,sample+dst,8));assert(!memcmp(input+src,full+src,8));\n        }\n        for(unsigned i=0;i<32;i++){assert(((uint8_t *)full)[count*8+i]==0xcc);assert(((uint8_t *)sample)[compact*8+i]==0xcc);}\n        d->dirty=1;depth_expected_output_bytes=compact*8;\n        hw_copy_depth_to_memory(d);depth_expected_output_bytes=0;\n        for(unsigned y=0;y<d->height;y++)for(unsigned xx=0;xx<d->width;xx++) {\n            size_t i=(size_t)y*scale*width+xx*scale;uint32_t raw=(uint32_t)(1024+i);\n            assert(depth_raw_for_test(d,xx,y)==(format==1?raw:(raw<<8)|(i&255)));\n        }\n        free(input);free(full);free(sample);\n    }\n    fprintf(stderr,"[DEPTH SAMPLE] full/3x compact tuples, every pixel/stencil, guards and pitched/Morton Z16/Z24 RAM passed\\n");\n}\n'+'\nint main(int argc,char **argv) {\n    if(argc>1 && !strcmp(argv[1],"stencil-first-upload")){verify_stencil_first_upload();return 0;}')
+    source=source.replace('    if(!strncmp(argv[1],"fifo-worker",11)) {','    if(!strcmp(argv[1],"standing-volume-w")) { verify_standing_volume_w(); }\n    else if(!strncmp(argv[1],"volume-missing-palette-",23)) { verify_volume_missing_palette((unsigned)atoi(argv[1]+23)); }\n    else if(!strcmp(argv[1],"project3d-volume")) { verify_project3d_volume(); }\n    else if(!strcmp(argv[1],"volume-texture")) { verify_volume_texture(); }\n    else if(!strcmp(argv[1],"dot-str-texture")) { verify_dot_str_texture(); }\n    else if(!strcmp(argv[1],"constant-eye-texture")) { verify_constant_eye_texture(); }\n    else if(!strcmp(argv[1],"dot-hilo-texture")) { verify_dot_hilo_texture(); }\n    else if(!strcmp(argv[1],"dot-remap-texture")) { verify_dot_remap_texture(); }\n    else if(!strcmp(argv[1],"dot-diffuse-texture")) { verify_dot_diffuse_texture(); }\n    else if(!strcmp(argv[1],"dot-reflection-texture")) { verify_dot_reflection_texture(); }\n    else if(!strcmp(argv[1],"dot-cube-texture")) { verify_dot_cube_texture(); }\n    else if(!strcmp(argv[1],"dot-texture-stage")) { verify_dot_texture_stage(); }\n    else if(!strcmp(argv[1],"bump-luma-order")) { verify_bump_luma_order(); }\n    else if(!strcmp(argv[1],"pair-texture")) { verify_pair_texture(); }\n    else if(!strcmp(argv[1],"bump-texture")) { verify_bump_texture(); }\n    else if(!strcmp(argv[1],"tile-blit-guard")) { verify_tile_blit_guard(); }\n    else if(!strcmp(argv[1],"luma16-texture")) { verify_luma16_texture(); }\n    else if(!strcmp(argv[1],"integer-shadow-textures")) { verify_integer_shadow_textures(); }\n    else if(!strcmp(argv[1],"software-depth-ram")) { verify_software_depth_ram(); }\n    else if(!strcmp(argv[1],"depth-write-guards")) { verify_depth_write_guards(); }\n    else if(!strcmp(argv[1],"depth-ram-coherence")) { verify_depth_ram_coherence(); }\n    else if(!strcmp(argv[1],"depth-rebuild-publication")) { verify_depth_rebuild_publication(); }\n    else if(!strcmp(argv[1],"color-creation-publication")) { verify_color_creation_publication(); }\n    else if(!strcmp(argv[1],"depth-full-clear-upload")) { verify_depth_full_clear_upload(); }\n    else if(!strncmp(argv[1],"fifo-worker",11)) {')
     source=source.replace('    if(!strcmp(argv[1],"standing-volume-w")) {','    if(!strcmp(argv[1],"combiner-effective")) { verify_combiner_effective_key(); }\n    else if(!strcmp(argv[1],"standing-volume-w")) {')
     source=source.replace('    if(!strcmp(argv[1],"combiner-effective")) {','    if(!strcmp(argv[1],"depth-sample-storage")) { verify_depth_sample_storage(); }\n    else if(!strcmp(argv[1],"combiner-effective")) {')
     source=source.replace('    if(!strcmp(argv[1],"depth-sample-storage")) {','    if(!strcmp(argv[1],"preparation-cost")) { verify_preparation_cost(); }\n    else if(!strcmp(argv[1],"depth-sample-storage")) {')
@@ -4502,6 +5403,7 @@ static HRESULT readback_map_for_test(ID3D11DeviceContext *context,ID3D11Resource
     result=subprocess.run([compiler,'/nologo','/O2','/Gy','/MD','/utf-8',
         '/DWIN32_LEAN_AND_MEAN','/DNOMINMAX','/D_CRT_SECURE_NO_WARNINGS','/D_USE_MATH_DEFINES',
         '/I'+str(root/'src'),'/I'+str(root/'src/kernel'),'/I'+str(root/'src/d3d'),str(work/'gpu.c'),str(work/'resources_counted.c'),str(work/'combiner_counted.c'),
+        str(work/'prep_src/nv2a/nv2a_core.c'),str(work/'prep_src/nv2a/nv2a_fifo.c'),
         str(root/'src/kernel/xbox_memory_layout.c'),str(root/'src/kernel/recomp_continuation.c'),
         str(root/'src/kernel/kernel_hal.c'),str(root/'src/kernel/kernel_sync.c'),str(root/'src/kernel/nv2a_pb_scan.c'),
         '/Fe:'+str(work/'gpu.exe'),'/link','/OPT:REF',*[str(p) for p in libraries],
@@ -4559,6 +5461,15 @@ def test_texture_content_reuse_observes_all_existing_writers(native_gpu,tmp_path
     assert '[TEXTURE REUSE]' in result.stderr
 
 
+def test_partial_shared_view_protection_uses_section_coordinates(native_gpu,tmp_path):
+    executable,xbe=native_gpu
+    result=subprocess.run([str(executable),'shared-view-ranges',str(xbe),str(tmp_path/'gpu.state'),str(tmp_path/'memory.state'),'1'],
+        env={**os.environ,'RECOMP_GPU_BACKEND':'Vulkan','RECOMP_RENDER_SCALE':'1','DXVK_LOG_PATH':str(tmp_path)},
+        capture_output=True,text=True,errors='replace',timeout=30)
+    assert result.returncode==0,result.stdout+result.stderr
+    assert '[SHARED VIEW]' in result.stderr
+
+
 @pytest.mark.parametrize('backend,scale',[('D3D11',1),('D3D11',2),('Vulkan',1),('Vulkan',2),('OpenGL',1),('OpenGL',2)])
 def test_original_colour_protection_avoids_identical_os_updates(native_gpu,tmp_path,backend,scale):
     executable,xbe=native_gpu
@@ -4598,7 +5509,7 @@ def test_completed_output_establishes_final_protection_once(native_gpu,tmp_path,
         env={**os.environ,'RECOMP_GPU_BACKEND':backend,'RECOMP_RENDER_SCALE':str(scale),'DXVK_LOG_PATH':str(tmp_path)},
         capture_output=True,text=True,errors='replace',timeout=30)
     for line in result.stderr.splitlines():
-        if line.startswith(('[OUTPUT WORK]','[QUERY PAYLOAD]','[EVENT RESOURCE]','[QUERY CONTEXT]')):print(line)
+        if line.startswith(('[OUTPUT WORK]','[OUTPUT CACHE]','[QUERY PAYLOAD]','[EVENT RESOURCE]','[QUERY CONTEXT]')):print(line)
     assert result.returncode==0,result.stdout+result.stderr
 
 
@@ -4653,6 +5564,15 @@ def test_automatic_backend_reaches_direct3d_after_two_failures(native_gpu,tmp_pa
         assert '[GPU] D3D12 initialization failed:' in result.stderr
         assert '[GPU] active backend D3D11' in result.stderr
 
+def test_vulkan_wait_idle_can_publish_submitted_game_ring(native_gpu,tmp_path):
+    executable,xbe=native_gpu
+    result=subprocess.run([str(executable),'ring-submission',str(xbe),str(tmp_path/'gpu.state'),str(tmp_path/'memory.state'),'1'],
+        env={**os.environ,'RECOMP_GPU_BACKEND':'Vulkan','DXVK_LOG_PATH':str(tmp_path)},
+        capture_output=True,text=True,errors='replace',timeout=30)
+    assert result.returncode==0,result.stdout+result.stderr
+    assert '[COMMAND RING]' in result.stderr
+
+
 @pytest.mark.parametrize('hardware,backend',[('0','D3D11'),('1','D3D11'),('1','Vulkan'),('1','OpenGL')])
 def test_original_dma_completion_aliases_and_checkpoint(native_gpu,tmp_path,hardware,backend):
     executable,xbe=native_gpu
@@ -4676,7 +5596,7 @@ def test_original_vsh_upload_updates_coalesce_at_real_consumers(native_gpu,tmp_p
     result=subprocess.run([str(executable),'vsh-updates',str(xbe),str(tmp_path/'gpu.state'),str(tmp_path/'memory.state'),'0'],
         env={**os.environ,'RECOMP_GPU_BACKEND':'D3D11'},capture_output=True,text=True,errors='replace',timeout=30)
     assert result.returncode==0,result.stdout+result.stderr
-    assert 'four changed upload words use one original decode' in result.stderr
+    assert 'GPU program queries leave full decoding to the interpreter' in result.stderr
 
 
 @pytest.mark.parametrize('backend',['D3D11','D3D12','OpenGL'])
@@ -4797,6 +5717,22 @@ def test_native_index_range_rejects_invalid_submission(native_gpu,tmp_path,inval
     assert result.returncode==5,result.stdout+result.stderr
     expected='native index range outside DMA data' if invalid in ('extent','put') else 'native indices require the active game renderer'
     assert '[STOP] PFIFO '+expected in result.stderr
+
+
+def test_irq_access_progresses_while_fifo_is_locked(native_gpu,tmp_path):
+    executable,xbe=native_gpu
+    result=subprocess.run([str(executable),'irq-busy-fifo',str(xbe),str(tmp_path/'gpu.state'),
+        str(tmp_path/'memory.state'),'0'],capture_output=True,text=True,errors='replace')
+    assert result.returncode==0,result.stdout+result.stderr
+    assert '[IRQ LOCK] DPC register access and VBLANK progressed while PFIFO was locked' in result.stderr
+
+
+def test_crtc_access_progresses_while_fifo_is_locked(native_gpu,tmp_path):
+    executable,xbe=native_gpu
+    result=subprocess.run([str(executable),'crtc-busy-fifo',str(xbe),str(tmp_path/'gpu.state'),
+        str(tmp_path/'memory.state'),'0'],capture_output=True,text=True,errors='replace')
+    assert result.returncode==0,result.stdout+result.stderr
+    assert '[CRTC] protected VGA registers progressed while PFIFO was locked' in result.stderr
 
 
 @pytest.mark.parametrize('backend',['D3D11','D3D12','Vulkan','OpenGL'])
@@ -5397,3 +6333,40 @@ def test_bulk_texture_upload_matches_original_scalar_texels(native_gpu, tmp_path
         capture_output=True, text=True, errors='replace', timeout=90)
     assert result.returncode == 0, result.stdout+result.stderr
     assert result.stderr.count('[BULK UPLOAD]') == 8
+
+
+def test_empty_flush_keeps_original_state_cleanup_without_device(native_gpu,tmp_path):
+    executable,xbe=native_gpu
+    result=subprocess.run([str(executable),'empty-flush',str(xbe),str(tmp_path/'gpu.state'),str(tmp_path/'memory.state'),'1'],capture_output=True,text=True,errors='replace',timeout=30)
+    assert result.returncode==0,result.stdout+result.stderr
+    assert '[EMPTY FLUSH]' in result.stderr
+
+
+@pytest.mark.parametrize('backend', ['D3D11', 'Vulkan'])
+def test_linear_yuy2_write_span_preserves_aliases_and_owners(native_gpu, tmp_path, backend):
+    executable, xbe = native_gpu
+    result = subprocess.run([str(executable), 'linear-yuy2-write-span', str(xbe),
+                             str(tmp_path/'gpu.state'), str(tmp_path/'memory.state'), '1'],
+        env={**os.environ, 'RECOMP_GPU_BACKEND': backend, 'RECOMP_RENDER_SCALE': '1'},
+        capture_output=True, text=True, errors='replace', timeout=90)
+    assert result.returncode == 0, result.stdout+result.stderr
+    assert '[YUY2 WRITE SPAN]' in result.stderr
+
+
+def test_original_vertex_format_packets_preserve_partial_fifo_state(native_gpu,tmp_path):
+    executable,xbe=native_gpu
+    result=subprocess.run(
+        [str(executable),'vertex-format-packets',str(xbe),
+         str(tmp_path/'gpu.state'),str(tmp_path/'memory.state'),'0'],
+        capture_output=True,text=True,errors='replace',timeout=30)
+    assert result.returncode==0,result.stdout+result.stderr
+
+
+@pytest.mark.parametrize('mode', ['cache-large-gpu', 'cache-large-strip'])
+def test_large_vulkan_vertex_batch_reuses_upload_after_alias_invalidation(native_gpu,tmp_path,mode):
+    executable,xbe=native_gpu
+    result=subprocess.run([str(executable),mode,str(xbe),str(tmp_path/'gpu.state'),str(tmp_path/'memory.state'),'1'],
+        env={**os.environ,'RECOMP_GPU_BACKEND':'Vulkan','RECOMP_RENDER_SCALE':'1','DXVK_LOG_PATH':str(tmp_path)},
+        capture_output=True,text=True,errors='replace',timeout=30)
+    assert result.returncode==0,result.stdout+result.stderr
+    assert '[LARGE GPU REUSE]' in result.stderr

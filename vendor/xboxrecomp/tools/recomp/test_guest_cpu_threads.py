@@ -33,7 +33,7 @@ void fixture_prepare_dpc_stack(void) {
 }
 void fixture_deferred_fp_capture(void) {
     XboxGuestRegisters saved,observed;xbox_CaptureGuestRegisters(&saved);
-    g_fp_stack[3]=1.25;g_fp_alias_dirty=8;g_fp_tag_word=0xffff;
+    g_fp_stack[3]=1.25;g_fp_alias_dirty=8;recomp_fp_tags_set_word(0xffff);
     xbox_CaptureGuestRegisters(&observed);
     assert(!g_fp_alias_dirty && observed.fp_tag_word==0xffff);
     assert(observed.mm[3]==0xa000000000000000ULL);
@@ -69,6 +69,7 @@ static ULONGLONG WINAPI fixture_tick_count(void) {
 }
 #define GetTickCount fixture_summary_tick_count
 #define GetTickCount64 fixture_tick_count
+#define SMT9_CHECKPOINT_TEST_HOOK 1
 #include "kernel/kernel_bridge.c"
 #undef GetTickCount64
 #undef GetTickCount
@@ -86,13 +87,73 @@ static volatile LONG apu_retired;
 static HANDLE retire_started,retire_thread;
 static int mode;
 static void backedge_checkpoint(void) {
-    assert(t_guest_held && t_dispatch_depth==0);
+    assert(t_guest_cpu.held && t_guest_cpu.dispatch_depth==0);
     assert(recomp_cont_current()->site==0x200010000ULL);
     FILE *file=tmpfile();assert(file && recomp_cont_save(file));fclose(file);
     InterlockedIncrement(&changed);
 }
 static VOID CALLBACK wait_apc(ULONG_PTR value) { (void)value;InterlockedIncrement(&changed); }
+static void publish_wait_fp(void *context) {
+    ++*(unsigned *)context;
+}
+static void queue_wait_ownership_probe(void) {
+    const uint32_t previous_fs = g_fs_base;
+    const uint32_t tib = xbox_AllocThreadTib();
+    assert(tib);
+    g_fs_base = tib;
+    assert(ke_current_thread() && !BRIDGE_MEM32(ke_current_thread() + 0x78));
+    const uint32_t queue = 0x28000, entry = 0x28100;
+    assert(ke_initialize_queue(queue, 1));
+    guest_cpu_part();
+    t_guest_cpu.guest_thread = 1;
+    const uint64_t joins = t_guest_cpu_timing->join_count;
+    unsigned published = 0;
+    xbox_DeferGuestFp(publish_wait_fp, &published);
+    assert(!xbox_QueueThreadWaitBegin());
+    assert(t_guest_cpu.guest_thread && !t_guest_cpu.held && published == 1);
+    printf("unaffiliated wait CPU acquisitions: %llu\n",
+           (unsigned long long)(t_guest_cpu_timing->join_count - joins));
+    assert(t_guest_cpu_timing->join_count == joins);
+    guest_cpu_join();
+    ke_insert_queue(queue, entry, 0);
+    LARGE_INTEGER zero = {0};
+    assert(ke_remove_queue(queue, KernelMode, &zero) == entry);
+    guest_cpu_part();
+    t_guest_cpu.guest_thread = 1;
+    const uint32_t released = xbox_QueueThreadWaitBegin();
+    assert(released == queue && BRIDGE_MEM32(queue + 0x18) == 0);
+    xbox_QueueThreadWaitEnd(released);
+    guest_cpu_join();
+    assert(BRIDGE_MEM32(queue + 0x18) == 1);
+    assert(!ke_rundown_queue(queue) && !BRIDGE_MEM32(ke_current_thread() + 0x78));
+    ke_shadow_remove(queue);
+    g_fs_base = previous_fs;
+    xbox_HeapFree(tib);
+}
+static void wait_apc_clock_probe(void) {
+    const uint32_t limits[] = {INFINITE, 1000};
+    for (unsigned i = 0; i < ARRAYSIZE(limits); ++i) {
+        GuestKernelWait outer, inner;
+        const uint32_t limit = limits[i];
+        kernel_wait_enter(&outer, UINT32_MAX);
+        InterlockedExchange(&fixture_tick_reads, 0);
+        xbox_kernel_wait_apc_begin(limit);
+        if (limit != INFINITE) outer.apc_started = GetTickCount64() - 20;
+        kernel_wait_enter(&inner, UINT32_MAX);
+        xbox_kernel_wait_boundary(INFINITE);
+        const LONG reads = ReadAcquire(&fixture_tick_reads);
+        printf("APC parent %s clock reads: %ld\n", limit == INFINITE ? "infinite" : "finite", reads);
+        assert(reads == (limit == INFINITE ? 0 : 3));
+        assert(limit == INFINITE ? outer.remaining_ms == INFINITE : outer.remaining_ms <= limit - 20);
+        assert(recomp_cont_current() == &inner.frame && (outer.frame.site >> 32) == 8);
+        recomp_cont_leave(&inner.frame);
+        xbox_kernel_wait_apc_end();
+        recomp_cont_leave(&outer.frame);
+    }
+}
 static void wait_objects_probe(void) {
+    queue_wait_ownership_probe();
+    wait_apc_clock_probe();
     LARGE_INTEGER zero;zero.QuadPart=0;
     HANDLE automatic=CreateEventA(0,FALSE,TRUE,0),notification=CreateEventA(0,TRUE,TRUE,0);
     assert(automatic && notification);
@@ -177,7 +238,7 @@ static DWORD WINAPI retire_worker(void *p) {
 }
 static const char *fixture_identity_action;
 static void fixture_apc_identity(void) {
-    assert(t_guest_thread && t_guest_held);
+    assert(t_guest_cpu.guest_thread && t_guest_cpu.held);
     uint32_t fs=g_fs_base,thread=ke_current_thread();
     assert(fs && thread && BRIDGE_MEM8(thread+0x4b));
     assert(!BRIDGE_MEM8(thread+0x49));
@@ -185,7 +246,7 @@ static void fixture_apc_identity(void) {
     assert(BRIDGE_MEM32(thread+0x3c)==thread+0x3c);
     assert(xbox_CurrentIrql()==PASSIVE_LEVEL && xbox_CpuInterruptFlag());
     uint8_t enabled=BRIDGE_MEM8(thread+0x4b);
-    int was_thread=t_guest_thread;
+    int was_thread=t_guest_cpu.guest_thread;
     if(!strcmp(fixture_identity_action,"apc_identity")) {
         uint8_t *memory=malloc(0x02000000);assert(memory);
         unsigned cases=0;
@@ -199,7 +260,7 @@ static void fixture_apc_identity(void) {
                     if(test==6)assert(xbox_KfRaiseIrql(APC_LEVEL)==PASSIVE_LEVEL);
                     if(test==7)xbox_CpuCli();
                     if(!owned)assert(xbox_kernel_wait_release_cpu());
-                    if(test==8)t_guest_thread=0;
+                    if(test==8)t_guest_cpu.guest_thread=0;
                     int expected_enabled=test!=1 && test!=4 && test!=5 && test!=8;
                     assert(xbox_ThreadApcsEnabled()==expected_enabled);
                     XboxGuestRegisters before,after;
@@ -209,9 +270,9 @@ static void fixture_apc_identity(void) {
                     xbox_CaptureGuestRegisters(&after);
                     assert(!memcmp(&before,&after,sizeof before));
                     assert(!memcmp(memory,(void *)(uintptr_t)xbox_GetMemoryOffset(),0x02000000));
-                    assert(t_guest_held==(int)owned);
+                    assert(t_guest_cpu.held==(int)owned);
                     cases++;
-                    t_guest_thread=was_thread;
+                    t_guest_cpu.guest_thread=was_thread;
                     if(!owned)guest_cpu_join();
                     g_fs_base=fs;BRIDGE_MEM32(fs+0x28)=thread;
                     BRIDGE_MEM8(thread+0x4b)=enabled;
@@ -243,10 +304,30 @@ static void fixture_apc_identity(void) {
         }
     }
     assert(g_fs_base==fs && ke_current_thread()==thread);
-    assert(t_guest_thread && t_guest_held);
+    assert(t_guest_cpu.guest_thread && t_guest_cpu.held);
 }
 
+static FILE *refresh_packet;
+static XboxGuestRegisters refresh_resume_registers;
+static unsigned refresh_callbacks;
 static void probe_guest(void) {
+    if(mode==7 || mode==8) {
+        RecompContFrame loop;
+        uint64_t resume=recomp_cont_enter(&loop,0x20000,NULL,0);
+        if(mode==7) {
+            assert(!resume);
+            recomp_cont_site(&loop,(2ULL<<32)|0x20000);
+            xbox_CaptureGuestRegisters(&refresh_resume_registers);
+            assert(recomp_cont_save(refresh_packet));
+        } else {
+            assert(resume==((2ULL<<32)|0x20000));
+            refresh_callbacks++;
+        }
+        recomp_cont_leave(&loop);
+        g_esp+=16;
+        return;
+    }
+
     if(mode==6) {
         fixture_apc_identity();
     } else if(mode==1) {
@@ -257,7 +338,7 @@ static void probe_guest(void) {
         InterlockedIncrement(&changed); SetEvent(entered);
         g_esp+=20;
     } else if(mode==5) {
-        assert(t_guest_held && xbox_CurrentIrql()==22);
+        assert(t_guest_cpu.held && xbox_CurrentIrql()==22);
         assert(!apu_retired && changed==0);
         retire_thread=CreateThread(0,0,retire_worker,0,0,0); assert(retire_thread);
         assert(WaitForSingleObject(retire_started,5000)==WAIT_OBJECT_0);
@@ -268,7 +349,7 @@ static void probe_guest(void) {
         InterlockedIncrement(&changed); SetEvent(entered);
         g_eax=1; g_esp+=12;
     } else {
-        assert(t_dispatch_depth==0 && t_guest_held);
+        assert(t_guest_cpu.dispatch_depth==0 && t_guest_cpu.held);
     }
 }
 recomp_func_t recomp_lookup(uint32_t va) { return va==0x20000 ? probe_guest : 0; }
@@ -304,14 +385,14 @@ static void wait_at_guest_backedge(void) {
         guest_cpu_yield();
         assert(GetTickCount64()<deadline);
     }
-    assert(t_guest_held);
+    assert(t_guest_cpu.held);
 }
 static volatile LONG stress_ready,stress_done,stress_inside,stress_peak;
 static DWORD WINAPI handoff_stress_worker(void *param) {
     InterlockedIncrement(&stress_ready);
     guest_cpu_join();
     for(unsigned i=0;i<500;i++) {
-        assert(t_guest_held && InterlockedIncrement(&stress_inside)==1);
+        assert(t_guest_cpu.held && InterlockedIncrement(&stress_inside)==1);
         InterlockedDecrement(&stress_inside);
         LONG demand=ReadAcquire(&g_guest_cpu_handoff_waiters),peak=ReadAcquire(&stress_peak);
         while(demand>peak) {
@@ -319,7 +400,7 @@ static DWORD WINAPI handoff_stress_worker(void *param) {
             if(seen==peak)break;peak=seen;
         }
         InterlockedIncrement(&stress_done);
-        t_guest_yield_tick=0;guest_cpu_yield();
+        t_guest_cpu.yield_tick=0;guest_cpu_yield();
     }
     guest_cpu_part();return 0;
 }
@@ -348,16 +429,16 @@ static DWORD WINAPI critical_worker(void *param) {
     uint64_t joins=t_guest_cpu_timing->join_count;
     InterlockedExchange(&changed,1);critical_call(277);
     assert(t_guest_cpu_timing->join_count==joins+1);
-    assert(t_guest_held);InterlockedExchange(&changed,2);
+    assert(t_guest_cpu.held);InterlockedExchange(&changed,2);
     critical_call(294);guest_cpu_part();return 0;
 }
 static LONG native_wait_report;
 static HANDLE native_cs_entered;
 static DWORD WINAPI native_critical_holder(void *param) {
-    assert(!t_guest_held);xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(0x4000));
+    assert(!t_guest_cpu.held);xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(0x4000));
     SetEvent(native_cs_entered);ULONGLONG deadline=GetTickCount64()+5000;
     while(ReadAcquire(&g_cs_contention_reports)==native_wait_report){assert(GetTickCount64()<deadline);Sleep(0);}
-    xbox_RtlLeaveCriticalSection(XBOX_TO_NATIVE(0x4000));assert(!t_guest_held);return 0;
+    xbox_RtlLeaveCriticalSection(XBOX_TO_NATIVE(0x4000));assert(!t_guest_cpu.held);return 0;
 }
 
 /* Count only calls emitted by the included production bridge. The existing
@@ -368,11 +449,12 @@ static void diagnostic_call(ULONG ordinal,bridge_func_t bridge,unsigned count,co
     g_kernel_dispatch_slot=0;g_esp-=4+count*4;BRIDGE_MEM32(g_esp)=0x13579;
     for(unsigned i=0;i<count;i++)BRIDGE_MEM32(g_esp+4+i*4)=args[i];
     kernel_thunk_dispatch();
-    assert(g_esp==top && g_xbox_kernel_caller==0x13579 && t_dispatch_depth==0);
+    assert(g_esp==top && g_xbox_kernel_caller==0x13579 && t_guest_cpu.dispatch_depth==0);
 }
 static void diagnostic_summary_probe(int enabled) {
     _putenv_s("RECOMP_GUEST_LOCK","");_putenv_s("RECOMP_GPU_TIMING","");
     _putenv_s("RECOMP_KERNEL_LOG_BUDGET",enabled?"1":"0");
+    kernel_diagnostics_init();
     uint32_t args[]={0x7000,0};fixture_summary_tick_reads=0;fixture_tick_reads=0;
     for(unsigned i=0;i<205;i++) {
         BRIDGE_MEM32(0x7000)=0xffffffff;
@@ -381,15 +463,15 @@ static void diagnostic_summary_probe(int enabled) {
     }
     fprintf(stderr,"[DIAGNOSTIC_SUMMARY] enabled=%d imports=%lld ordinal=%llu summary_clock=%ld clock64=%ld\n",
             enabled,g_kernel_call_count,g_ordinal_calls[289],fixture_summary_tick_reads,fixture_tick_reads);
-    assert(g_kernel_call_count==205);
+    assert(g_kernel_call_count==(enabled?205:0));
     assert(enabled?(fixture_summary_tick_reads==205 && g_ordinal_calls[289]==205):
                    (!fixture_summary_tick_reads && !g_ordinal_calls[289]));
     assert(!fixture_tick_reads);
     /* The same original watched write remains live with summary disabled. */
     g_kernel_watch_va=0x7000;BRIDGE_MEM32(0x7000)=0xdeadbeef;
     diagnostic_call(289,bridge_RtlInitAnsiString,2,args);
-    assert(g_eax==0 && !BRIDGE_MEM32(0x7000) && g_kernel_call_count==206);
-    fprintf(stderr,"[DIAGNOSTIC_WATCH] original bridge/status/stack/total/watch retained\n");
+    assert(g_eax==0 && !BRIDGE_MEM32(0x7000) && g_kernel_call_count==(enabled?206:1));
+    fprintf(stderr,"[DIAGNOSTIC_WATCH] original bridge/status/stack and active diagnostics retained\n");
 }
 static int fixture_file_logging;
 static void diagnostic_load_probe(int enabled,const char *xbe_path,const char *directory) {
@@ -397,6 +479,7 @@ static void diagnostic_load_probe(int enabled,const char *xbe_path,const char *d
     _putenv_s("RECOMP_KERNEL_LOG_BUDGET",fixture_file_logging==1?"16":"0");
     _putenv_s("RECOMP_LOAD_TIMING",enabled?"1":"");
     if(fixture_file_logging) _putenv_s("XBOX_LOG_LEVEL",fixture_file_logging==1?"4":"2");
+    kernel_diagnostics_init();
     int initial_logging=KERNEL_LOG_ON();
     FILE *file=fopen(xbe_path,"rb");assert(file);fseek(file,0,SEEK_END);
     long size=ftell(file);rewind(file);void *xbe=malloc(size);assert(xbe);
@@ -435,6 +518,78 @@ static void diagnostic_load_probe(int enabled,const char *xbe_path,const char *d
     }
 }
 
+static RecompContFrame refresh_root;
+static uint32_t refresh_ebp;
+static const RecompContLocal refresh_locals[] = {
+    {"ebp", &refresh_ebp, sizeof refresh_ebp}
+};
+static unsigned refresh_hooks;
+
+static void refresh_install_saved_apc(void) {
+    refresh_hooks++;
+    assert(!recomp_cont_recovering(KERNEL_CONT_APC));
+    xbox_kernel_set_checkpoint_hook(NULL);
+    recomp_cont_discard_root();
+    assert(xbox_RestoreGuestRegisters(&refresh_resume_registers));
+    rewind(refresh_packet);
+    assert(recomp_cont_load(refresh_packet));
+    assert(recomp_cont_enter(&refresh_root, 0x11000, refresh_locals, 1) ==
+           ((10ULL << 32) | 0x11000));
+    assert(recomp_cont_recovering(KERNEL_CONT_APC));
+}
+
+static void fixture_apc_refresh(void) {
+    assert(!recomp_cont_current());
+    uint32_t prior_pcr = g_fs_base;
+    uint32_t tib = xbox_AllocThreadTib();
+    assert(tib);
+    xbox_IrqlBindThreadPcr(tib);
+    uint32_t thread = ke_current_thread();
+    assert(thread);
+    refresh_ebp = g_esp;
+    assert(!recomp_cont_enter(&refresh_root, 0x11000, refresh_locals, 1));
+    recomp_cont_site(&refresh_root, (2ULL << 32) | 0x11000);
+
+    /* Produce the saved chain through the real pending APC and guest callback. */
+    BRIDGE_MEM8(thread + 0x4b) = 1;
+    uint32_t apc = xbox_HeapAlloc(0x28, 16);
+    assert(apc);
+    ke_initialize_apc(apc, thread, KERNEL_POOL_FREE_APC, KERNEL_POOL_FREE_APC,
+                      0x20000, 0, 0);
+    assert(ke_insert_apc(apc, 0, 0));
+    refresh_packet = tmpfile();
+    assert(refresh_packet);
+    mode = 7;
+    xbox_DeliverThreadApcs(FALSE);
+    assert(!recomp_cont_recovering(KERNEL_CONT_APC));
+    assert(recomp_cont_current() == &refresh_root);
+
+    /* A stale false result would take the disabled-thread early return. */
+    BRIDGE_MEM8(thread + 0x4b) = 0;
+    refresh_callbacks = refresh_hooks = 0;
+    mode = 8;
+    xbox_kernel_set_checkpoint_hook(refresh_install_saved_apc);
+    assert(!recomp_cont_recovering(KERNEL_CONT_APC));
+    guest_cpu_yield();
+    assert(refresh_hooks == 1 && refresh_callbacks == 1);
+    assert(!recomp_cont_recovering(KERNEL_CONT_APC));
+    assert(recomp_cont_current() == &refresh_root);
+    assert((refresh_root.site >> 32) == 2);
+    assert(!BRIDGE_MEM8(thread + 0x48));
+    XboxGuestRegisters restored;
+    xbox_CaptureGuestRegisters(&restored);
+    assert(restored.interrupt_state == refresh_resume_registers.interrupt_state);
+    assert(restored.irql == refresh_resume_registers.irql);
+    assert(restored.eflags == refresh_resume_registers.eflags);
+
+    assert(fclose(refresh_packet) == 0);
+    refresh_packet = NULL;
+    recomp_cont_leave(&refresh_root);
+    xbox_IrqlBindThreadPcr(prior_pcr);
+    xbox_HeapFree(tib);
+    puts("APC_REFRESH pending/hook/recovery/callback/parent/interrupt state PASS");
+}
+
 int main(int argc,char **argv) {
     if(argc>=2 && !strncmp(argv[1],"diagnostic_",11)) {
         if(!strncmp(argv[1],"diagnostic_summary_",19)) {
@@ -449,18 +604,19 @@ int main(int argc,char **argv) {
     fixture_memory_init(); _putenv_s("RECOMP_GUEST_LOCK","1"); _putenv_s("RECOMP_GPU_TIMING","1");
     entered=CreateEventA(0,1,0,0); started=CreateEventA(0,1,0,0);
     guest_cpu_join();
-    if(!strcmp(argv[1],"apc_identity") || !strcmp(argv[1],"apc_cost")) {
+    if(!strcmp(argv[1],"apc_refresh")) {fixture_apc_refresh();guest_cpu_part();}
+    else if(!strcmp(argv[1],"apc_identity") || !strcmp(argv[1],"apc_cost")) {
         mode=6;fixture_identity_action=argv[1];
         HANDLE worker=bridge_spawn_thread(probe_guest,0,0,xbox_AllocThreadStack());assert(worker);
         guest_cpu_part();
         assert(WaitForSingleObject(worker,INFINITE)==WAIT_OBJECT_0);CloseHandle(worker);
     } else if(strcmp(argv[1],"yield_idle")==0) {
-        assert(!ReadAcquire(&g_guest_cpu_waiters) && !ReadAcquire(&g_dpc_cpu_waiters));
+        assert(!ReadAcquire(&g_smt9_scan_waiters.counts.guest) && !ReadAcquire(&g_smt9_scan_waiters.counts.dpc));
         uint64_t joins=t_guest_cpu_timing->join_count,yields=t_guest_cpu_timing->yield_count;
-        t_guest_yield_tick=0;InterlockedExchange(&fixture_tick_reads,0);
+        t_guest_cpu.yield_tick=0;InterlockedExchange(&fixture_tick_reads,0);
         for(unsigned i=0;i<128;i++)guest_cpu_yield();
-        assert(!ReadAcquire(&fixture_tick_reads) && t_guest_yield_tick==0);
-        assert(t_guest_held && t_guest_cpu_timing->join_count==joins && t_guest_cpu_timing->yield_count==yields);
+        assert(!ReadAcquire(&fixture_tick_reads) && t_guest_cpu.yield_tick==0);
+        assert(t_guest_cpu.held && t_guest_cpu_timing->join_count==joins && t_guest_cpu_timing->yield_count==yields);
         guest_cpu_part();
     } else if(strcmp(argv[1],"pcr_layout")==0) {fixture_pcr_tls_layout();}
     else if(strcmp(argv[1],"critical_leave")==0) {
@@ -470,25 +626,42 @@ int main(int argc,char **argv) {
         critical_call(277);critical_call(277);uint64_t fast_joins=t_guest_cpu_timing->join_count-fast_before;
         HANDLE worker=CreateThread(0,0,critical_worker,0,0,0);assert(worker);
         assert(WaitForSingleObject(started,5000)==WAIT_OBJECT_0);wait_at_guest_backedge();
-        assert(changed==1 && t_guest_held);
+        assert(changed==1 && t_guest_cpu.held);
         uint64_t before=t_guest_cpu_timing->join_count;
-        critical_call(294);assert(t_guest_held && changed==1);critical_call(294);
-        assert(t_guest_held);uint64_t leave_joins=t_guest_cpu_timing->join_count-before;
+        critical_call(294);assert(t_guest_cpu.held && changed==1);critical_call(294);
+        assert(t_guest_cpu.held);uint64_t leave_joins=t_guest_cpu_timing->join_count-before;
         guest_cpu_part();assert(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0 && changed==2);CloseHandle(worker);
         native_wait_report=ReadAcquire(&g_cs_contention_reports);native_cs_entered=CreateEventA(0,TRUE,FALSE,0);assert(native_cs_entered);
         worker=CreateThread(0,0,native_critical_holder,0,0,0);assert(worker);
         assert(WaitForSingleObject(native_cs_entered,5000)==WAIT_OBJECT_0);
-        xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(0x4000));assert(!t_guest_held && !t_guest_thread);
+        xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(0x4000));assert(!t_guest_cpu.held && !t_guest_cpu.guest_thread);
         assert(ReadAcquire(&g_cs_contention_reports)>native_wait_report);
         xbox_RtlLeaveCriticalSection(XBOX_TO_NATIVE(0x4000));
         assert(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0);CloseHandle(worker);CloseHandle(native_cs_entered);guest_cpu_join();
+        native_wait_report=ReadAcquire(&g_cs_contention_reports);
+        native_cs_entered=CreateEventA(0,TRUE,FALSE,0);assert(native_cs_entered);
+        worker=CreateThread(0,0,native_critical_holder,0,0,0);assert(worker);
+        assert(WaitForSingleObject(native_cs_entered,5000)==WAIT_OBJECT_0);
+        RecompContFrame critical_caller;
+        assert(!recomp_cont_enter(&critical_caller,0x11000,NULL,0));
+        recomp_cont_site(&critical_caller,(1ULL<<32)|0x11000);
+        const uint64_t contended_joins=t_guest_cpu_timing->join_count;
+        const uint32_t critical_stack=g_esp;
+        critical_call(277);
+        assert(t_guest_cpu.held && t_guest_cpu.guest_thread && !t_guest_cpu.dispatch_depth);
+        assert(t_guest_cpu_timing->join_count==contended_joins+1);
+        assert(ReadAcquire(&g_cs_contention_reports)==native_wait_report+1);
+        assert(recomp_cont_current()==&critical_caller && !t_kernel_wait && g_esp==critical_stack);
+        critical_call(294);
+        recomp_cont_leave(&critical_caller);
+        assert(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0);CloseHandle(worker);CloseHandle(native_cs_entered);
         LARGE_INTEGER frequency,begin,end;assert(QueryPerformanceFrequency(&frequency));
         before=t_guest_cpu_timing->join_count;QueryPerformanceCounter(&begin);
         for(unsigned i=0;i<10000;i++){critical_call(277);critical_call(294);}
         QueryPerformanceCounter(&end);uint64_t pair_joins=t_guest_cpu_timing->join_count-before;
         fprintf(stderr,"actual recursive enters:2 joins=%llu; releases:2 joins=%llu; critical pairs:10000 joins=%llu ns/pair=%g\n",(unsigned long long)fast_joins,(unsigned long long)leave_joins,(unsigned long long)pair_joins,(double)(end.QuadPart-begin.QuadPart)*1e9/frequency.QuadPart/10000);
         xbox_KfRaiseIrql(DISPATCH_LEVEL);before=t_guest_cpu_timing->join_count;critical_call(277);critical_call(294);
-        assert(t_guest_held && xbox_CurrentIrql()==DISPATCH_LEVEL && t_guest_cpu_timing->join_count==before);xbox_KfLowerIrql(PASSIVE_LEVEL);
+        assert(t_guest_cpu.held && xbox_CurrentIrql()==DISPATCH_LEVEL && t_guest_cpu_timing->join_count==before);xbox_KfLowerIrql(PASSIVE_LEVEL);
         assert(fast_joins==0 && leave_joins==0 && pair_joins==0);guest_cpu_part();
     } else if(strcmp(argv[1],"event_idle")==0) {
         assert(ResetEvent(g_guest_cpu_acquired));
@@ -502,8 +675,8 @@ int main(int argc,char **argv) {
     } else if(strcmp(argv[1],"handoff_stress")==0) {
         HANDLE workers[8];for(unsigned i=0;i<8;i++){workers[i]=CreateThread(0,0,handoff_stress_worker,0,0,0);assert(workers[i]);}
         ULONGLONG deadline=GetTickCount64()+5000;
-        while(InterlockedCompareExchange(&g_guest_cpu_waiters,0,0)<8){assert(GetTickCount64()<deadline);Sleep(0);}
-        assert(stress_ready==8);t_guest_yield_tick=0;guest_cpu_yield();guest_cpu_part();
+        while(InterlockedCompareExchange(&g_smt9_scan_waiters.counts.guest,0,0)<8){assert(GetTickCount64()<deadline);Sleep(0);}
+        assert(stress_ready==8);t_guest_cpu.yield_tick=0;guest_cpu_yield();guest_cpu_part();
         assert(WaitForMultipleObjects(8,workers,TRUE,10000)==WAIT_OBJECT_0);
         assert(stress_done==4000 && !stress_inside && !ReadAcquire(&g_guest_cpu_handoff_waiters));
         fprintf(stderr,"actual CPU handoffs:4000 peak outstanding waiters=%ld\n",stress_peak);
@@ -520,6 +693,7 @@ int main(int argc,char **argv) {
         assert(WaitForSingleObject(t,5000)==WAIT_OBJECT_0);
         CloseHandle(t);
     } else if(strcmp(argv[1],"dpc")==0) {
+        fixture_prepare_dpc_stack();
         mode=3;
         BRIDGE_MEM32(0x2000+12)=0x20000;
         call_slot(160,bridge_KfRaiseIrql,DISPATCH_LEVEL);
@@ -545,10 +719,10 @@ int main(int argc,char **argv) {
         xbox_CpuCompleteStiShadow();
         /* Keep an ordinary quantum out of this window: an already waiting
          * DISPATCH_LEVEL routine must be admitted at an eligible backedge. */
-        t_guest_yield_tick=GetTickCount64();
+        t_guest_cpu.yield_tick=GetTickCount64();
         guest_cpu_yield();
         assert(WaitForSingleObject(entered,100)==WAIT_OBJECT_0 && changed==1);
-        assert(t_guest_held && g_dpc_cpu_waiters==0);
+        assert(t_guest_cpu.held && g_smt9_scan_waiters.counts.dpc==0);
         guest_cpu_part();
         assert(WaitForSingleObject(t,5000)==WAIT_OBJECT_0);
         CloseHandle(t);
@@ -557,11 +731,15 @@ int main(int argc,char **argv) {
         qemu_mutex_init(&apu->lock);qemu_cond_init(&apu->cond);g_state=apu;
         mcpx_ac97_init();
         assert(!mcpx_ac97_irq_pending());
+        qemu_mutex_lock(&apu->lock);
         HANDLE t=CreateThread(0,0,apu_worker,0,0,0);assert(t);
         assert(WaitForSingleObject(started,5000)==WAIT_OBJECT_0);
-        /* No original device level needs guest execution. */
-        assert(WaitForSingleObject(t,5000)==WAIT_OBJECT_0);
-        assert(t_guest_held && !ReadAcquire(&g_dpc_cpu_waiters));
+        /* An idle IRQ probe must return even while the audio producer owns
+         * its device lock. The same worker still has other devices to serve. */
+        DWORD finished=WaitForSingleObject(t,2000);
+        qemu_mutex_unlock(&apu->lock);
+        assert(finished==WAIT_OBJECT_0);
+        assert(t_guest_cpu.held && !ReadAcquire(&g_smt9_scan_waiters.counts.dpc));
         CloseHandle(t);g_state=0;free(apu);
     } else if(strcmp(argv[1],"apu_irq")==0) {
         mode=5;
@@ -578,7 +756,7 @@ int main(int argc,char **argv) {
         assert(WaitForSingleObject(started,5000)==WAIT_OBJECT_0);
         assert(WaitForSingleObject(entered,30)==WAIT_TIMEOUT && changed==0);
         wait_at_guest_backedge();
-        assert(changed==1 && g_dpc_cpu_waiters==0);
+        assert(changed==1 && g_smt9_scan_waiters.counts.dpc==0);
         guest_cpu_part();
         assert(WaitForSingleObject(t,5000)==WAIT_OBJECT_0);
         assert(WaitForSingleObject(retire_thread,5000)==WAIT_OBJECT_0 && apu_retired);
@@ -621,7 +799,7 @@ int main(int argc,char **argv) {
         HANDLE t=CreateThread(0,0,cpu_worker,0,0,0); assert(t);
         assert(WaitForSingleObject(started,5000)==WAIT_OBJECT_0);
         call_slot(160,raise_ownership_probe,DISPATCH_LEVEL);
-        assert(t_guest_held);
+        assert(t_guest_cpu.held);
         call_slot(161,bridge_KfLowerIrql,PASSIVE_LEVEL);
         guest_cpu_part();
         assert(WaitForSingleObject(t,5000)==WAIT_OBJECT_0 && changed==1);
@@ -631,18 +809,42 @@ int main(int argc,char **argv) {
         HANDLE t=CreateThread(0,0,cpu_worker,0,0,0); assert(t);
         assert(WaitForSingleObject(started,5000)==WAIT_OBJECT_0);
         call_slot(103,ownership_probe,0);
-        assert(t_guest_held);
+        assert(t_guest_cpu.held);
         call_slot(161,bridge_KfLowerIrql,PASSIVE_LEVEL);
+        /* A synchronous nested service must not overwrite its caller's wait frame. */
+        const uint32_t stack_top = g_esp;
+        GuestKernelWait outer;
+        kernel_wait_enter(&outer, 0);
+        outer.watch_before = 0x87654321;
+        ++t_guest_cpu.dispatch_depth;
+        call_slot(160, bridge_KfRaiseIrql, DISPATCH_LEVEL);
+        call_slot(161, bridge_KfLowerIrql, PASSIVE_LEVEL);
+        --t_guest_cpu.dispatch_depth;
+        assert(t_kernel_wait == &outer && outer.watch_before == 0x87654321);
+        assert(g_esp == stack_top && recomp_cont_current() == &outer.frame);
+        recomp_cont_leave(&outer.frame);
         guest_cpu_part();
         assert(WaitForSingleObject(t,5000)==WAIT_OBJECT_0 && changed==1);
         CloseHandle(t);
     } else if(strcmp(argv[1],"checkpoint_backedge")==0) {
         RecompContFrame frame;recomp_cont_enter(&frame,0x10000,NULL,0);
         recomp_cont_site(&frame,0x200010000ULL);
+        const uint64_t *origin = NULL;
+        assert(smt9_scan_thread_window(&origin) == &g_fs_base);
+        assert(origin == &t_guest_cpu.yield_tick);
         xbox_kernel_set_checkpoint_hook(backedge_checkpoint);
-        t_guest_yield_tick=GetTickCount64();guest_cpu_yield();
-        assert(changed==1 && t_guest_held && recomp_cont_current()==&frame);
-        xbox_kernel_set_checkpoint_hook(NULL);recomp_cont_leave(&frame);guest_cpu_part();
+        t_guest_cpu.yield_tick=GetTickCount64();guest_cpu_yield();
+        assert(changed==1 && t_guest_cpu.held && recomp_cont_current()==&frame);
+        xbox_kernel_set_checkpoint_hook(NULL);
+        assert(smt9_scan_rebind_thread_window() == &g_fs_base);
+        guest_cpu_part();
+        assert(!smt9_scan_rebind_thread_window());
+        t_guest_cpu.yield_tick = 0;
+        guest_cpu_join();
+        assert(smt9_scan_rebind_thread_window() == &g_fs_base && *origin != 0);
+        recomp_cont_leave(&frame);
+        assert(!smt9_scan_rebind_thread_window());
+        guest_cpu_part();
     } else if(strcmp(argv[1],"wait_objects")==0) {
         wait_objects_probe();guest_cpu_part();
     } else if(strcmp(argv[1],"register_context")==0 || strcmp(argv[1],"context_save")==0 ||
@@ -682,7 +884,7 @@ int main(int argc,char **argv) {
         yield work/"threads.exe"
 
 
-@pytest.mark.parametrize("mode",["yield_idle","pcr_layout","critical_leave","event_idle","handoff_stress","pcr","raise","dpc","dpc_priority","apu_idle","apu_irq","quantum","resume","kernel_resume","irql","inline","register_context","wait_objects","checkpoint_backedge"])
+@pytest.mark.parametrize("mode",["apc_refresh","yield_idle","pcr_layout","critical_leave","event_idle","handoff_stress","pcr","raise","dpc","dpc_priority","apu_idle","apu_irq","quantum","resume","kernel_resume","irql","inline","register_context","wait_objects","checkpoint_backedge"])
 def test_original_thread_and_thunk_ownership(native_thread_probe,mode):
     subprocess.run([str(native_thread_probe),mode],check=True,timeout=12)
 

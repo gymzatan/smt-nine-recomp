@@ -248,7 +248,7 @@ class Disassembler:
         return [decoded[a] for a in sorted(decoded)]
 
     def disassemble_cfg(self, raw_bytes, start_va, end_va, entry_points,
-                        stop_addresses=None, stop_mnemonics=()):
+                        stop_addresses=None, stop_mnemonics=(), *, stop_after=None):
         """Decode reachable instruction streams from an explicit worklist."""
         size = end_va - start_va
         if size <= 0 or size > len(raw_bytes):
@@ -269,6 +269,8 @@ class Disassembler:
                     break
                 insn = self._decode_instruction(cs_insn)
                 decoded[insn.address] = insn
+                if stop_after is not None and stop_after(insn):
+                    break
 
                 if (insn.is_cond_jump and insn.jump_target is not None
                         and start_va <= insn.jump_target < end_va):

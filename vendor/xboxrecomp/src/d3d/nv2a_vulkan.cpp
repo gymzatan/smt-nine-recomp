@@ -8,9 +8,11 @@
 #include "dxc/dxcapi.h"
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <emmintrin.h>
 #include <cwchar>
 #include <list>
 #include <map>
@@ -40,7 +42,7 @@
  X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
  X(CreateDescriptorPool) X(DestroyDescriptorPool) X(ResetDescriptorPool) \
  X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreatePipelineLayout) X(DestroyPipelineLayout) \
- X(CreateGraphicsPipelines) X(DestroyPipeline) X(CreatePipelineCache) X(DestroyPipelineCache) \
+ X(CreateGraphicsPipelines) X(DestroyPipeline) X(CreatePipelineCache) X(DestroyPipelineCache) X(GetPipelineCacheData) \
  X(CreateSampler) X(DestroySampler) X(CmdBindPipeline) X(CmdBindDescriptorSets) \
  X(CmdSetViewport) X(CmdSetScissor) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) \
  X(CmdSetDepthTestEnable) X(CmdSetDepthWriteEnable) X(CmdSetDepthCompareOp) \
@@ -58,6 +60,18 @@ NVK_DEVICE_FUNCTIONS(DECLARE)
 extern "C" { uint64_t g_nvk_timings[8]{}; }
 namespace {
 bool timing_enabled;
+bool load_timing_enabled;
+ULONGLONG load_timing_clock() {
+    return load_timing_enabled ? GetTickCount64() : 0;
+}
+void report_graphics_load(ULONGLONG start, ULONGLONG end, const char *operation,
+                          unsigned stage, const char *entry, const wchar_t *record, long status,
+                          const char *details="") {
+    if(!start || end-start<50)return;
+    std::fprintf(stderr,"  [GPU LOAD TIME] t_ms=%llu elapsed_ms=%llu tid=%lu op=%s stage=%u entry=%s shader_record=%ls status=%ld%s\n",
+                 static_cast<unsigned long long>(end),static_cast<unsigned long long>(end-start),
+                 GetCurrentThreadId(),operation,stage,entry,record,status,details);
+}
 uint64_t timing_clock() {
     if(!timing_enabled)return 0;
     LARGE_INTEGER value;QueryPerformanceCounter(&value);return value.QuadPart;
@@ -98,6 +112,26 @@ using PipelineKey=StateKey<512>;
 using SamplerKey=StateKey<64>;
 using PipelineCache=std::map<PipelineKey,VkPipeline>;
 using DescriptorSets = std::map<std::array<uint64_t,16>,VkDescriptorSet>;
+template<typename T,size_t Count>
+inline bool same_draw_binding(const std::array<T,Count> &left,const std::array<T,Count> &right) {
+    constexpr size_t bytes=Count*sizeof(T);
+    static_assert(bytes%16==0);
+    const auto *a=reinterpret_cast<const unsigned char *>(left.data());
+    const auto *b=reinterpret_cast<const unsigned char *>(right.data());
+    constexpr size_t first_block=bytes>32?16:0;
+    if constexpr(first_block) {
+        const auto first_a=_mm_loadu_si128(reinterpret_cast<const __m128i *>(a));
+        const auto first_b=_mm_loadu_si128(reinterpret_cast<const __m128i *>(b));
+        if(_mm_movemask_epi8(_mm_cmpeq_epi8(first_a,first_b))!=0xffff)return false;
+    }
+    __m128i difference=_mm_setzero_si128();
+    for(size_t offset=first_block;offset<bytes;offset+=16) {
+        const __m128i av=_mm_loadu_si128(reinterpret_cast<const __m128i *>(a+offset));
+        const __m128i bv=_mm_loadu_si128(reinterpret_cast<const __m128i *>(b+offset));
+        difference=_mm_or_si128(difference,_mm_xor_si128(av,bv));
+    }
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(difference,_mm_setzero_si128()))==0xffff;
+}
 struct Chunk {
     VkCommandBuffer commands{};
     VkDescriptorPool descriptors{};
@@ -116,11 +150,12 @@ constexpr auto uniform_slots=[] {
     for(size_t i=0;i<count;i++)slots[uniform_bindings[i]]=static_cast<uint8_t>(i+1);
     return slots;
 }();
+unsigned uniform_binding_slot(unsigned binding) {
+    return binding<uniform_slots.size()?uniform_slots[binding]:0;
+}
 unsigned uniform_slot(unsigned binding) {
-    if(binding<uniform_slots.size()) {
-        const unsigned slot=uniform_slots[binding];
-        if(slot)return slot-1;
-    }
+    const unsigned slot=uniform_binding_slot(binding);
+    if(slot)return slot-1;
     throw Failure("Unknown original shader uniform binding");
 }
 constexpr unsigned chunk_count=4;
@@ -132,6 +167,7 @@ struct Context {
     VkInstance instance{};
     VkPhysicalDevice physical{};
     VkPhysicalDeviceProperties properties{};
+    bool packed28_vertex_input{};
     VkPhysicalDeviceMemoryProperties memory{};
     VkBool32 logic_op;
     VkBool32 fill_mode_non_solid{};
@@ -145,6 +181,7 @@ struct Context {
     VkPipelineLayout pipeline_layout{};
     VkPipelineCache pipeline_cache{};
     std::array<Chunk,chunk_count> chunks{};
+    const NvkVertexSnapshot *vertex_snapshot{};
     Buffer sync_transfer;
     unsigned active{};
     bool recording{};
@@ -155,11 +192,14 @@ struct Context {
     std::array<uint32_t,8> bound_uniform_offsets{};
     VkBuffer bound_vertex{},bound_index{};
     VkDeviceSize bound_vertex_offset{},bound_index_offset{};
+    VkBuffer bound_current_vertex{};
+    VkDeviceSize bound_current_offset{};
     unsigned viewport_width{},viewport_height{};
     uint64_t submitted{},completed{},generation{};
     IDxcCompiler3 *compiler{};
     std::wstring shader_cache_directory;
     ShaderDigest shader_compiler_digest{};
+    bool shader_compiler_identified{};
     VkSurfaceKHR surface{};
     VkSwapchainKHR swapchain{};
     HWND window{};
@@ -174,6 +214,7 @@ struct Context {
 /* The process-local shader owners still own VkShaderModule objects. These
  * files hold only the bytecode produced by the same DXC call. */
 constexpr DWORD shader_cache_max_bytes=4*1024*1024;
+std::map<ShaderDigest,std::vector<uint32_t>> bundled_shaders;
 struct CacheFile {
     HANDLE handle;
     ~CacheFile() {if(handle!=INVALID_HANDLE_VALUE)CloseHandle(handle);}
@@ -201,6 +242,8 @@ bool cache_directory(const std::wstring &path) {
     return attributes!=INVALID_FILE_ATTRIBUTES && (attributes&FILE_ATTRIBUTE_DIRECTORY);
 }
 void initialize_shader_cache(HANDLE compiler_file) {
+    context.shader_compiler_identified=compiler_digest(compiler_file,context.shader_compiler_digest);
+    if(!context.shader_compiler_identified)return;
     wchar_t app_data[MAX_PATH];
     const DWORD length=GetEnvironmentVariableW(L"LOCALAPPDATA",app_data,MAX_PATH);
     std::wstring directory;
@@ -209,57 +252,95 @@ void initialize_shader_cache(HANDLE compiler_file) {
     directory+=L"\\SMT NINE";
     // File names contain a 64-character digest and an extension.
     if(directory.size()+sizeof("\\VulkanShaders\\")+68>=MAX_PATH ||
-       !compiler_digest(compiler_file,context.shader_compiler_digest) || !cache_directory(directory))return;
+       !cache_directory(directory))return;
     directory+=L"\\VulkanShaders";
     if(cache_directory(directory))context.shader_cache_directory=std::move(directory);
 }
-std::wstring shader_cache_entry(const DxcBuffer &source,const std::vector<LPCWSTR> &args,ShaderDigest &key) {
-    if(context.shader_cache_directory.empty())return {};
-    const auto &compiler=context.shader_compiler_digest;
-    std::string identity(reinterpret_cast<const char *>(compiler.data()),compiler.size());
-    // The literal namespaces the file layout and DXC invocation inputs that
-    // are not command line options (UTF-8, no include handler).
-    identity.append("NINE SPIR-V UTF-8",sizeof("NINE SPIR-V UTF-8"));
-    for(const wchar_t *arg:args)
-        identity.append(reinterpret_cast<const char *>(arg),(std::wcslen(arg)+1)*sizeof(wchar_t));
-    identity.append(2,'\0');
-    identity.append(static_cast<const char *>(source.Ptr),source.Size);
-    if(identity.size()>MAXDWORD || !shader_digest(identity.data(),static_cast<DWORD>(identity.size()),key))return {};
-    static constexpr wchar_t hex[]=L"0123456789abcdef";
-    std::wstring path=context.shader_cache_directory+L'\\';
-    for(uint8_t byte:key) {
-        path+=hex[byte>>4];
-        path+=hex[byte&15];
+template<typename String>
+void append_hex(String &text,const uint8_t *bytes,size_t count) {
+    static constexpr char hex[]="0123456789abcdef";
+    for(size_t i=0;i<count;++i) {
+        text+=static_cast<typename String::value_type>(hex[bytes[i]>>4]);
+        text+=static_cast<typename String::value_type>(hex[bytes[i]&15]);
     }
-    return path+L".bin";
 }
-bool shader_record_digest(const ShaderDigest &key,const std::vector<uint32_t> &code,ShaderDigest &digest) {
-    std::string content(reinterpret_cast<const char *>(key.data()),key.size());
-    content.append(reinterpret_cast<const char *>(code.data()),code.size()*sizeof(uint32_t));
-    return shader_digest(content.data(),static_cast<DWORD>(content.size()),digest);
+void append_shader_digest(std::wstring &path,const ShaderDigest &digest) {
+    append_hex(path,digest.data(),digest.size());
+}
+std::wstring shader_cache_path(const ShaderDigest &key) {
+    if(context.shader_cache_directory.empty())return {};
+    std::wstring path;
+    path.reserve(context.shader_cache_directory.size()+69);
+    path=context.shader_cache_directory;
+    path+=L'\\';
+    append_shader_digest(path,key);
+    path+=L".bin";
+    return path;
+}
+template<size_t Capacity>
+bool shader_cache_key(const DxcBuffer &source,const LPCWSTR (&args)[Capacity],UINT32 argument_count,ShaderDigest &key) {
+    if(!context.shader_compiler_identified)return false;
+    static constexpr char domain[]="NINE SPIR-V UTF-8";
+    const auto &compiler=context.shader_compiler_digest;
+    std::array<size_t,Capacity> lengths;
+    // Include the terminators of each wide argument and the final wide NUL.
+    constexpr size_t end_bytes=2;
+    size_t prefix_bytes=compiler.size()+sizeof domain+end_bytes;
+    for(UINT32 i=0;i<argument_count;++i) {
+        lengths[i]=(std::wcslen(args[i])+1)*sizeof(wchar_t);
+        prefix_bytes+=lengths[i];
+    }
+    if(prefix_bytes>MAXDWORD || source.Size>MAXDWORD-prefix_bytes)return false;
+    std::string identity;
+    identity.reserve(prefix_bytes+source.Size);
+    identity.append(reinterpret_cast<const char *>(compiler.data()),compiler.size());
+    identity.append(domain,sizeof domain);
+    for(UINT32 i=0;i<argument_count;++i)
+        identity.append(reinterpret_cast<const char *>(args[i]),lengths[i]);
+    identity.append(end_bytes,'\0');
+    identity.append(static_cast<const char *>(source.Ptr),source.Size);
+    return shader_digest(identity.data(),static_cast<DWORD>(identity.size()),key);
+}
+bool shader_record_digest(const ShaderDigest &key,void *record,DWORD bytes,ShaderDigest &digest) {
+    // The saved digest prefix becomes the original key for the same record hash.
+    std::memcpy(record,key.data(),key.size());
+    return shader_digest(record,bytes,digest);
+}
+bool shader_record_size(DWORD size) {
+    return size>=sizeof(ShaderDigest)+5*sizeof(uint32_t) &&
+           size<=shader_cache_max_bytes && (size-sizeof(ShaderDigest))%sizeof(uint32_t)==0;
+}
+bool unpack_shader_record(const ShaderDigest &key,std::vector<uint32_t> &words,std::vector<uint32_t> &code) {
+    constexpr size_t digest_words=sizeof(ShaderDigest)/sizeof(uint32_t);
+    if(words[digest_words]!=0x07230203)return false;
+    ShaderDigest saved,calculated;
+    std::memcpy(saved.data(),words.data(),saved.size());
+    const DWORD bytes=static_cast<DWORD>(words.size()*sizeof(uint32_t));
+    if(!shader_record_digest(key,words.data(),bytes,calculated) || saved!=calculated)return false;
+    std::memmove(words.data(),words.data()+digest_words,bytes-sizeof(ShaderDigest));
+    words.resize(words.size()-digest_words);
+    code.swap(words);
+    return true;
 }
 bool read_shader_cache(const std::wstring &path,const ShaderDigest &key,std::vector<uint32_t> &code) {
     if(path.empty())return false;
     CacheFile file{CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
                                OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
     LARGE_INTEGER size;
-    ShaderDigest saved,calculated;
     if(file.handle==INVALID_HANDLE_VALUE || !GetFileSizeEx(file.handle,&size) ||
-       size.QuadPart<static_cast<LONGLONG>(saved.size()+5*sizeof(uint32_t)) ||
-       size.QuadPart>shader_cache_max_bytes || (size.QuadPart-saved.size())%sizeof(uint32_t))return false;
-    const DWORD bytes=static_cast<DWORD>(size.QuadPart-saved.size());
-    std::vector<uint32_t> words(bytes/sizeof(uint32_t));
+       size.QuadPart<0 || size.QuadPart>shader_cache_max_bytes || !shader_record_size(static_cast<DWORD>(size.QuadPart)))return false;
+    std::vector<uint32_t> words(static_cast<size_t>(size.QuadPart)/sizeof(uint32_t));
     DWORD received;
-    if(!ReadFile(file.handle,saved.data(),static_cast<DWORD>(saved.size()),&received,nullptr) || received!=saved.size() ||
-       !ReadFile(file.handle,words.data(),bytes,&received,nullptr) || received!=bytes ||
-       words[0]!=0x07230203 || !shader_record_digest(key,words,calculated) || saved!=calculated)return false;
-    code.swap(words);
-    return true;
+    return ReadFile(file.handle,words.data(),static_cast<DWORD>(size.QuadPart),&received,nullptr) &&
+           received==size.QuadPart && unpack_shader_record(key,words,code);
 }
 void write_shader_cache(const std::wstring &path,const ShaderDigest &key,const std::vector<uint32_t> &code) {
     ShaderDigest digest;
     const size_t bytes=code.size()*sizeof(uint32_t);
-    if(path.empty() || bytes>shader_cache_max_bytes-digest.size() || !shader_record_digest(key,code,digest))return;
+    if(path.empty() || bytes>shader_cache_max_bytes-digest.size())return;
+    std::vector<uint32_t> record(digest.size()/sizeof(uint32_t)+code.size());
+    std::memcpy(record.data()+digest.size()/sizeof(uint32_t),code.data(),bytes);
+    if(!shader_record_digest(key,record.data(),static_cast<DWORD>(digest.size()+bytes),digest))return;
     wchar_t temporary[MAX_PATH];
     if(!GetTempFileNameW(context.shader_cache_directory.c_str(),L"spv",0,temporary))return;
     bool written;
@@ -274,6 +355,41 @@ void write_shader_cache(const std::wstring &path,const ShaderDigest &key,const s
     // may finish using their open handle.
     if(!written || !MoveFileExW(temporary,path.c_str(),MOVEFILE_REPLACE_EXISTING))DeleteFileW(temporary);
 }
+void load_bundled_shader_records(const uint8_t *data,size_t size) {
+    const auto &compiler=context.shader_compiler_digest;
+    if(!context.shader_compiler_identified || size<compiler.size() ||
+       std::memcmp(data,compiler.data(),compiler.size()))return;
+    data+=compiler.size();
+    size-=compiler.size();
+    while(size>=sizeof(ShaderDigest)+sizeof(uint32_t)) {
+        ShaderDigest key;
+        uint32_t length;
+        std::memcpy(key.data(),data,key.size());
+        data+=key.size();
+        std::memcpy(&length,data,sizeof(length));
+        data+=sizeof(length);
+        size-=key.size()+sizeof(length);
+        if(length>size)return;
+        if(shader_record_size(length)) {
+            std::vector<uint32_t> record(length/sizeof(uint32_t)),code;
+            std::memcpy(record.data(),data,length);
+            if(unpack_shader_record(key,record,code))
+                bundled_shaders.try_emplace(key,std::move(code));
+        }
+        data+=length;
+        size-=length;
+    }
+}
+void load_bundled_shaders() {
+    const HRSRC resource=FindResourceW(nullptr,L"SMT9_VULKAN_SHADERS",MAKEINTRESOURCEW(10));
+    if(!resource)return;
+    const HGLOBAL payload=LoadResource(nullptr,resource);
+    if(!payload)return;
+    const auto *data=static_cast<const uint8_t *>(LockResource(payload));
+    if(data)load_bundled_shader_records(data,SizeofResource(nullptr,resource));
+}
+#include "nv2a_vulkan_pipeline_cache.inc"
+void prepare_pipeline_seed(const ShaderDigest *cache_digest);
 unsigned memory_type(unsigned bits,VkMemoryPropertyFlags required,VkMemoryPropertyFlags preferred=0) {
     unsigned selected=VK_MAX_MEMORY_TYPES;
     for(unsigned i=0;i<context.memory.memoryTypeCount;i++) {
@@ -348,6 +464,7 @@ Chunk &begin() {
         context.bound_pipeline={};context.bound_depth_state=UINT32_MAX;
         context.viewport_width=context.viewport_height=0;
         context.bound_vertex=context.bound_index={};
+        context.bound_current_vertex={};
         VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         info.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         CHECK(vkBeginCommandBuffer(chunk.commands,&info));
@@ -385,6 +502,10 @@ uint64_t submit(VkSemaphore acquired={},VkSemaphore ready={}) {
     context.active=(context.active+1)%chunk_count;
     return serial;
 }
+void wait_recorded_serial(uint64_t serial) {
+    if(serial>context.submitted)submit();
+    wait_serial(serial);
+}
 template<class Write>
 VkDeviceSize upload_range(Chunk &chunk,size_t bytes,VkDeviceSize alignment,Write write) {
     VkDeviceSize offset=(chunk.used+alignment-1)&~(alignment-1);
@@ -398,14 +519,40 @@ VkDeviceSize upload(Chunk &chunk,const void *data,size_t bytes,VkDeviceSize alig
         std::memcpy(destination,data,bytes);
     });
 }
+bool uniform_matches(const UniformRange &range,uint64_t generation,const void *data,size_t bytes) {
+    return range.generation==generation && range.value.size()==bytes &&
+        !std::memcmp(range.value.data(),data,bytes);
+}
 uint32_t upload_uniform(Chunk &chunk,unsigned slot,const void *data,size_t bytes,VkDeviceSize alignment) {
     auto &range=chunk.uniforms[slot];
-    if(range.generation==chunk.generation && range.value.size()==bytes &&
-       !std::memcmp(range.value.data(),data,bytes))return range.offset;
+    if(uniform_matches(range,chunk.generation,data,bytes))return range.offset;
     range.offset=(uint32_t)upload(chunk,data,bytes,alignment);
     range.value.assign(static_cast<const unsigned char *>(data),static_cast<const unsigned char *>(data)+bytes);
     range.generation=chunk.generation;
     return range.offset;
+}
+size_t current_draw_reservation(const NvkDraw &draw,const Chunk &active,
+                                const unsigned shared_uniform[8],unsigned stream_chunk,size_t bytes) {
+    if(active.used>active.upload.size || bytes<=active.upload.size-active.used ||
+       active.sets>=2048 || stream_chunk==chunk_count || active.upload.size-active.used<32)
+        return bytes;
+    /* Preserve the original post-reserve error checks. Do not inspect any
+     * values unless every input can use the existing upload contract. */
+    for(unsigned i=0;i<draw.uniform_count;i++) {
+        const auto &uniform=draw.uniforms[i];
+        if(!uniform.data || !uniform.bytes ||
+           uniform.bytes>context.properties.limits.maxUniformBufferRange ||
+           !uniform_binding_slot(uniform.binding))return bytes;
+    }
+    for(unsigned i=0;i<draw.uniform_count;i++) {
+        const auto &uniform=draw.uniforms[i];
+        if(shared_uniform[i]==i && !uniform_matches(
+            active.uniforms[uniform_slot(uniform.binding)],active.generation,uniform.data,uniform.bytes))
+            return bytes;
+    }
+    /* Every unique value is already resident, so no slot is overwritten,
+     * including draws that repeat a binding with identical cached contents. */
+    return 32;
 }
 Chunk &reserve(size_t bytes) {
     Chunk &current=context.chunks[context.active];
@@ -417,6 +564,12 @@ Chunk &reserve(size_t bytes) {
      * advance without opening and submitting an empty command buffer. */
     if(context.recording)submit();
     else context.active=(context.active+1)%chunk_count;
+    /* A texture upload or pipeline retirement can rotate the FIFO's strip
+     * out before its draw. Appending is safe, recycling its bytes is not. */
+    const Chunk &candidate=context.chunks[context.active];
+    if(context.vertex_snapshot && candidate.generation==context.vertex_snapshot->generation &&
+       candidate.used+bytes>candidate.upload.size)
+        context.active=(context.active+1)%chunk_count;
     Chunk &next=begin();
     if(next.used+bytes>next.upload.size) {
         /* Only overwriting data waits for later submissions that reused its
@@ -462,7 +615,9 @@ void barrier(VkImage image,VkImageLayout before,VkImageLayout after,VkImageAspec
     vkCmdPipelineBarrier(begin().commands,source.stages,destination.stages,0,0,nullptr,0,nullptr,1,&b);
 }
 PipelineCache pipelines;
-std::map<SamplerKey,VkSampler> samplers;
+using SamplerCache=std::map<SamplerKey,VkSampler>;
+SamplerCache samplers;
+const SamplerCache::value_type *recent_sampler{};
 void retire_pipelines(VkShaderModule module={}) {
     bool waited=false;
     for(auto it=pipelines.begin();it!=pipelines.end();) {
@@ -482,9 +637,14 @@ template<size_t Capacity,class T> void append(StateKey<Capacity> &key,const T &v
 
 struct NvkImage {
     VkImage image{};VkDeviceMemory memory{};VkImageView view{};
-    VkFormat format{};unsigned width{},height{},layers{},depth{};bool volume{};
+    VkFormat format{};unsigned width{},height{},layers{},depth{};bool volume{},cached_descriptor{};
+    VkDeviceSize allocation_bytes{};
+    uint64_t last_use{};
     VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
 };
+// The cached allocation retains its layout and can still be in flight.
+static NvkImage *idle_depth{};
+constexpr VkDeviceSize idle_depth_budget=16*1024*1024;
 struct NvkShader {
     VkShaderModule module{};VkShaderStageFlagBits stage{};std::string entry;
     std::vector<uint32_t> code;
@@ -493,7 +653,24 @@ struct NvkShader {
     uint32_t packed_input_mask{};
     unsigned texture_slots{};
     bool packed_attributes_valid{};
+    bool prepared{};
+    ShaderDigest cache_key{};
 };
+namespace {
+std::vector<NvkShader> prepared_shaders;
+NvkShader *lookup_prepared_shader(const ShaderDigest &key,const char *entry,VkShaderStageFlagBits stage) {
+    const auto shader=std::find_if(prepared_shaders.begin(),prepared_shaders.end(),[&](const auto &existing) {
+        return existing.cache_key==key && existing.stage==stage && existing.entry==entry;
+    });
+    return shader==prepared_shaders.end()?nullptr:&*shader;
+}
+NvkShader *lookup_prepared_shader(const std::vector<uint32_t> &code,const char *entry,VkShaderStageFlagBits stage) {
+    const auto shader=std::find_if(prepared_shaders.begin(),prepared_shaders.end(),[&](const auto &existing) {
+        return existing.stage==stage && existing.entry==entry && existing.code==code;
+    });
+    return shader==prepared_shaders.end()?nullptr:&*shader;
+}
+}
 namespace { struct OcclusionPool; }
 struct NvkQuery {
     OcclusionPool *pool{};
@@ -548,13 +725,22 @@ void prepare_occlusion_query(Chunk &chunk,NvkQuery &query) {
 }
 void transition(NvkImage *image,VkImageLayout layout) {
     require(image!=nullptr,"Missing Vulkan image");
-    if(image->layout==layout && (layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || layout==VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))return;
-    barrier(image->image,image->layout,layout,aspects(image->format),image->layers);image->layout=layout;
+    if(image->layout==layout && (layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || layout==VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) {
+        if(!context.recording)begin();
+    } else {
+        barrier(image->image,image->layout,layout,aspects(image->format),image->layers);
+        image->layout=layout;
+    }
+    // Layout reuse can still reference the image in a new command buffer.
+    image->last_use=context.submitted+1;
+}
+void invalidate_image_descriptors() {
+    context.bound_descriptors=nullptr;
+    for(auto &chunk:context.chunks)chunk.descriptor_sets.clear();
 }
 void image_destroy(NvkImage *image) {
     if(!image)return;
-    context.bound_descriptors=nullptr;
-    for(auto &chunk:context.chunks)chunk.descriptor_sets.clear();
+    if(image->cached_descriptor)invalidate_image_descriptors();
     if(image->view)vkDestroyImageView(context.device,image->view,nullptr);
     if(image->image)vkDestroyImage(context.device,image->image,nullptr);
     if(image->memory)vkFreeMemory(context.device,image->memory,nullptr);
@@ -576,7 +762,7 @@ NvkImage *image_create(unsigned width,unsigned height,unsigned layers,unsigned d
         if(aspects(format)==VK_IMAGE_ASPECT_COLOR_BIT)info.usage|=VK_IMAGE_USAGE_SAMPLED_BIT|(volume?0:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         else info.usage|=VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         CHECK(vkCreateImage(context.device,&info,nullptr,&image->image));
-        VkMemoryRequirements req;vkGetImageMemoryRequirements(context.device,image->image,&req);
+        VkMemoryRequirements req;vkGetImageMemoryRequirements(context.device,image->image,&req);image->allocation_bytes=req.size;
         VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};alloc.allocationSize=req.size;
         alloc.memoryTypeIndex=memory_type(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         CHECK(vkAllocateMemory(context.device,&alloc,nullptr,&image->memory));
@@ -606,6 +792,7 @@ const char *nvk_error(void) { return error.c_str(); }
 int nvk_initialize(const wchar_t *compiler_path) {
     NVK_BEGIN
     timing_enabled=std::getenv("RECOMP_GPU_TIMING")!=nullptr;
+    load_timing_enabled=std::getenv("RECOMP_LOAD_TIMING")!=nullptr;
     require(!context.instance,"Vulkan device already initialized");
     context.loader=LoadLibraryExW(L"vulkan-1.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     require(context.loader!=nullptr,"Cannot load the system Vulkan loader");
@@ -643,6 +830,13 @@ int nvk_initialize(const wchar_t *compiler_path) {
         }
     }
     require(context.physical!=VkPhysicalDevice{},"No Vulkan 1.3 graphics device with geometry shaders, timelines and dynamic rendering");
+    context.packed28_vertex_input=true;
+    const VkFormat packed28_formats[]={VK_FORMAT_R32G32B32A32_SFLOAT,
+        VK_FORMAT_B8G8R8A8_UNORM,VK_FORMAT_R32G32_SFLOAT};
+    for(VkFormat format:packed28_formats) {
+        VkFormatProperties properties;vkGetPhysicalDeviceFormatProperties(context.physical,format,&properties);
+        context.packed28_vertex_input&=(properties.bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)!=0;
+    }
     vkGetPhysicalDeviceMemoryProperties(context.physical,&context.memory);
     float priority=1;
     VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -690,8 +884,18 @@ int nvk_initialize(const wchar_t *compiler_path) {
     CHECK(vkCreateDescriptorSetLayout(context.device,&layout,nullptr,&context.descriptor_layout));
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.setLayoutCount=1;pl.pSetLayouts=&context.descriptor_layout;
     CHECK(vkCreatePipelineLayout(context.device,&pl,nullptr,&context.pipeline_layout));
-    VkPipelineCacheCreateInfo cache{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    CHECK(vkCreatePipelineCache(context.device,&cache,nullptr,&context.pipeline_cache));
+    ShaderDigest cache_digest;
+    bool restored_cache;
+    {
+        PipelineCacheGuard guard;
+        auto bytes=pipeline_cache_input(&cache_digest);
+        restored_cache=!bytes.empty();
+        VkPipelineCacheCreateInfo cache{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        cache.initialDataSize=bytes.size();cache.pInitialData=bytes.data();
+        CHECK(vkCreatePipelineCache(context.device,&cache,nullptr,&context.pipeline_cache));
+        pipeline_cache_dirty=false;
+        pipeline_seed_ready=false;
+    }
     VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2048*8},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2048*4},{VK_DESCRIPTOR_TYPE_SAMPLER,2048*4}};
     for(auto &chunk:context.chunks) {
         VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -710,6 +914,8 @@ int nvk_initialize(const wchar_t *compiler_path) {
     require(factory!=nullptr,"Missing DxcCreateInstance");
     require(SUCCEEDED(factory(CLSID_DxcCompiler,IID_PPV_ARGS(&context.compiler))),"Cannot create SPIR-V compiler");
     initialize_shader_cache(compiler_file.handle);
+    load_bundled_shaders();
+    prepare_pipeline_seed(restored_cache?&cache_digest:nullptr);
     std::fprintf(stderr,"[GPU Vulkan native] %s; Vulkan %u.%u; direct Vulkan queue/resources, no D3D device\n",
         context.properties.deviceName,VK_API_VERSION_MAJOR(context.properties.apiVersion),VK_API_VERSION_MINOR(context.properties.apiVersion));
     return 1;
@@ -718,17 +924,30 @@ int nvk_initialize(const wchar_t *compiler_path) {
 
 uint64_t nvk_submit(void) {NVK_BEGIN return submit();NVK_END(0)}
 uint64_t nvk_fence(void) {return context.submitted+(context.recording?1:0);}
-int nvk_wait(uint64_t serial) {NVK_BEGIN if(serial>context.submitted)submit();wait_serial(serial);return 1;NVK_END(0)}
-int nvk_completed(uint64_t serial,int submit_pending) {
+int nvk_wait(uint64_t serial) {NVK_BEGIN wait_recorded_serial(serial);return 1;NVK_END(0)}
+// A timeline poll can run repeatedly while the game waits for one fence.
+static __declspec(noinline) bool submit_for_completion() {
     NVK_BEGIN
+    submit();
+    return true;
+    NVK_END(false)
+}
+static __declspec(noinline) int completion_poll_failure(VkResult result) {
+    NVK_BEGIN
+    check(result,"vkGetSemaphoreCounterValue(context.device,context.timeline,&done)");
+    NVK_END(-1)
+    return -1;
+}
+int nvk_completed(uint64_t serial,int submit_pending) {
     if(serial<=context.completed)return 1;
     if(serial>context.submitted) {
         if(!submit_pending)return 0;
-        submit();
+        if(!submit_for_completion())return -1;
     }
-    uint64_t done;CHECK(vkGetSemaphoreCounterValue(context.device,context.timeline,&done));
+    uint64_t done;
+    const VkResult result=vkGetSemaphoreCounterValue(context.device,context.timeline,&done);
+    if(result!=VK_SUCCESS)return completion_poll_failure(result);
     context.completed=done;return done>=serial?1:0;
-    NVK_END(-1)
 }
 NvkImage *nvk_image_create(unsigned w,unsigned h,unsigned layers,VkFormat format,int cube) {
     NVK_BEGIN return image_create(w,h,layers,1,format,cube!=0,false);NVK_END(nullptr)
@@ -740,11 +959,35 @@ VkFormat nvk_image_format(const NvkImage *image) {
     return image->format;
 }
 void nvk_image_destroy(NvkImage *image) {
-    try {if(image){wait_serial(submit());image_destroy(image);}}catch(const std::exception &e){error=e.what();}
+    try {
+        if(image) {
+            wait_recorded_serial(image->last_use);
+            image_destroy(image);
+        }
+    } catch(const std::exception &e) {error=e.what();}
 }
+NvkImage *nvk_depth_image_replace(NvkImage *previous,unsigned width,unsigned height) {
+    NVK_BEGIN
+    require(width && height,"Invalid Vulkan image dimensions");
+    const bool reuse_idle=idle_depth && idle_depth->width==width && idle_depth->height==height;
+    const bool keep_previous=previous && previous->format==VK_FORMAT_D32_SFLOAT_S8_UINT &&
+        previous->layers==1 && !previous->volume && previous->allocation_bytes<=idle_depth_budget;
+    const uint64_t release_idle=idle_depth && !reuse_idle?idle_depth->last_use:0;
+    const uint64_t release_previous=previous && !keep_previous?previous->last_use:0;
+    wait_recorded_serial(std::max(release_idle,release_previous));
+    NvkImage *replacement=reuse_idle?idle_depth:nullptr;
+    if(!reuse_idle)image_destroy(idle_depth);
+    if(!keep_previous)image_destroy(previous);
+    // Reused images are initialized by the caller, in order on the same
+    // queue. Keep their real layout for the next transition.
+    idle_depth=keep_previous?previous:nullptr;
+    return replacement?replacement:image_create(width,height,1,1,VK_FORMAT_D32_SFLOAT_S8_UINT,false,false);
+    NVK_END(nullptr)
+}
+
 template<class Write>
-static void upload_image(NvkImage *image,Write write) {
-    const size_t row=image->width*4;
+static void upload_image(NvkImage *image,Write write,unsigned bytes_per_texel=4,VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT) {
+    const size_t row=(size_t)image->width*bytes_per_texel;
     const size_t rows=(size_t)image->height*image->layers*image->depth;
     const size_t bytes=row*rows;
     auto &chunk=reserve(bytes+3);
@@ -753,7 +996,7 @@ static void upload_image(NvkImage *image,Write write) {
     });
     transition(image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy copy{};copy.bufferOffset=offset;
-    copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,image->layers};copy.imageExtent={image->width,image->height,image->depth};
+    copy.imageSubresource={aspect,0,0,image->layers};copy.imageExtent={image->width,image->height,image->depth};
     vkCmdCopyBufferToImage(chunk.commands,chunk.upload.buffer,image->image,image->layout,1,&copy);
 }
 int nvk_image_upload(NvkImage *image,const void *pixels,size_t pitch) {
@@ -773,6 +1016,16 @@ int nvk_image_upload_written(NvkImage *image,NvkTextureWriter write,const void *
     upload_image(image,[&](char *destination,size_t row,size_t,size_t) {
         write(destination,row,source);
     });
+    return 1;
+    NVK_END(0)
+}
+int nvk_depth_stencil_upload_written(NvkImage *image,NvkTextureWriter write,const void *source) {
+    NVK_BEGIN
+    require(image && write && source && image->format==VK_FORMAT_D32_SFLOAT_S8_UINT &&
+        image->layers==1 && image->depth==1 && !image->volume,"Invalid Vulkan stencil upload writer");
+    upload_image(image,[&](char *destination,size_t row,size_t,size_t) {
+        write(destination,row,source);
+    },1,VK_IMAGE_ASPECT_STENCIL_BIT);
     return 1;
     NVK_END(0)
 }
@@ -846,41 +1099,102 @@ int nvk_image_clear(NvkImage *image,const float rgba[4]) {
     vkCmdClearColorImage(begin().commands,image->image,image->layout,&value,1,&range);return 1;
     NVK_END(0)
 }
-int nvk_depth_transfer(NvkImage *image,void *pixels,int writing,unsigned read_step) {
+static int depth_transfer(NvkImage *image,void *upload,const NvkDepthRead *reads,unsigned count,unsigned read_step) {
     NVK_BEGIN
-    require(image && pixels && !image->volume && image->format==VK_FORMAT_D32_SFLOAT_S8_UINT && image->layers==1,"Invalid Vulkan depth transfer");
-    require(read_step && image->width%read_step==0 && image->height%read_step==0 && (!writing || read_step==1),"Invalid Vulkan depth sampling step");
-    size_t count=(size_t)image->width*image->height;
-    Buffer &staging=sync_transfer_storage(count*5);
+    require(image && !image->volume && image->format==VK_FORMAT_D32_SFLOAT_S8_UINT && image->layers==1,"Invalid Vulkan depth transfer");
+    require(read_step && image->width%read_step==0 && image->height%read_step==0,"Invalid Vulkan depth sampling step");
+    const bool writing=upload!=nullptr;
+    constexpr VkImageAspectFlags planes[]={VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_ASPECT_STENCIL_BIT};
+    constexpr VkImageAspectFlags both=planes[0]|planes[1];
+    if(writing)require(read_step==1,"Invalid Vulkan depth upload step");
+    else require(reads && count && count<=NVK_DEPTH_READ_COUNT,"Invalid Vulkan depth region count");
+
+    struct DepthReadOffsets {
+        VkDeviceSize plane[2];
+        unsigned physical_width;
+    } offsets[NVK_DEPTH_READ_COUNT];
+    VkBufferImageCopy copies[NVK_DEPTH_READ_COUNT*2];
+    VkDeviceSize bytes=0;
+    unsigned copy_count=0;
+    const unsigned width=image->width/read_step,height=image->height/read_step;
+    const NvkDepthRead whole{0,0,width,height,both,nullptr,nullptr};
+    for(unsigned i=0;i<(writing?1:count);++i) {
+        const auto &read=writing?whole:reads[i];
+        require(read.width && read.height && read.x<width && read.y<height &&
+                read.width<=width-read.x && read.height<=height-read.y,
+                "Invalid Vulkan depth region bounds");
+        require(writing || (read.destination && read.publish && read.aspects && !(read.aspects&~both)),
+                "Invalid Vulkan depth region publisher");
+        const unsigned physical_width=read.width*read_step,physical_height=read.height*read_step;
+        offsets[i]={{VK_WHOLE_SIZE,VK_WHOLE_SIZE},physical_width};
+        for(unsigned plane=0;plane<2;++plane)if(read.aspects&planes[plane]) {
+            auto &copy=copies[copy_count++];
+            copy={};
+            bytes=(bytes+3)&~VkDeviceSize(3);
+            copy.bufferOffset=offsets[i].plane[plane]=bytes;
+            copy.imageSubresource={planes[plane],0,0,1};
+            copy.imageOffset={int32_t(read.x*read_step),int32_t(read.y*read_step),0};
+            copy.imageExtent={physical_width,physical_height,1};
+            bytes+=VkDeviceSize(physical_width)*physical_height*(plane?1:4);
+        }
+    }
+    Buffer &staging=sync_transfer_storage(bytes);
     try {
+        auto *mapped=static_cast<char *>(staging.mapped);
         if(writing) {
-            for(size_t i=0;i<count;i++) {
-                std::memcpy(static_cast<char *>(staging.mapped)+i*4,static_cast<char *>(pixels)+i*8,4);
-                static_cast<char *>(staging.mapped)[count*4+i]=static_cast<char *>(pixels)[i*8+4];
+            size_t pixels=(size_t)image->width*image->height;
+            auto *input=static_cast<const char *>(upload);
+            for(size_t i=0;i<pixels;i++) {
+                std::memcpy(mapped+i*4,input+i*8,4);
+                mapped[offsets[0].plane[1]+i]=input[i*8+4];
             }
             host_memory(staging,false);
         }
         transition(image,writing?VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        VkBufferImageCopy regions[2]{};
-        regions[0].imageSubresource={VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1};
-        regions[1].imageSubresource={VK_IMAGE_ASPECT_STENCIL_BIT,0,0,1};regions[1].bufferOffset=count*4;
-        regions[0].imageExtent=regions[1].imageExtent={image->width,image->height,1};
-        if(writing)vkCmdCopyBufferToImage(begin().commands,staging.buffer,image->image,image->layout,2,regions);
-        else vkCmdCopyImageToBuffer(begin().commands,image->image,image->layout,staging.buffer,2,regions);
+        if(writing)vkCmdCopyBufferToImage(begin().commands,staging.buffer,image->image,image->layout,copy_count,copies);
+        else vkCmdCopyImageToBuffer(begin().commands,image->image,image->layout,staging.buffer,copy_count,copies);
         wait_serial(submit());
         if(!writing) {
             host_memory(staging,true);
-            size_t k=0;
-            for(unsigned y=0;y<image->height;y+=read_step)for(unsigned x=0;x<image->width;x+=read_step,++k) {
-                size_t i=(size_t)y*image->width+x;
-                std::memcpy(static_cast<char *>(pixels)+k*8,static_cast<char *>(staging.mapped)+i*4,4);
-                std::memset(static_cast<char *>(pixels)+k*8+4,0,4);
-                static_cast<char *>(pixels)[k*8+4]=static_cast<char *>(staging.mapped)[count*4+i];
+            for(unsigned i=0;i<count;++i) {
+                const auto &view=offsets[i];
+                const void *depth=view.plane[0]==VK_WHOLE_SIZE?nullptr:mapped+view.plane[0];
+                const void *stencil=view.plane[1]==VK_WHOLE_SIZE?nullptr:mapped+view.plane[1];
+                reads[i].publish(reads[i].destination,depth,stencil,view.physical_width,read_step);
             }
         }
         return 1;
     }catch(...){destroy(staging);throw;}
     NVK_END(0)
+}
+struct DepthTuples {
+    char *pixels;
+    unsigned height;
+};
+static void publish_depth_tuples(void *destination,const void *depth,const void *stencil,size_t width,unsigned step) {
+    auto &view=*static_cast<DepthTuples *>(destination);
+    auto *pixels=view.pixels;
+    for(unsigned y=0;y<view.height;y+=step)for(size_t x=0;x<width;x+=step,pixels+=8) {
+        const size_t i=(size_t)y*width+x;
+        std::memcpy(pixels,static_cast<const char *>(depth)+i*4,4);
+        std::memset(pixels+4,0,4);
+        pixels[4]=static_cast<const char *>(stencil)[i];
+    }
+}
+int nvk_depth_transfer(NvkImage *image,void *pixels,int writing,unsigned read_step) {
+    if(!image || !pixels){error="Invalid Vulkan depth transfer";return 0;}
+    if(writing)return depth_transfer(image,pixels,nullptr,0,read_step);
+    DepthTuples view{static_cast<char *>(pixels),image->height};
+    return nvk_depth_read_published(image,&view,read_step,publish_depth_tuples);
+}
+int nvk_depth_read_regions(NvkImage *image,const NvkDepthRead *reads,unsigned count,unsigned read_step) {
+    return depth_transfer(image,nullptr,reads,count,read_step);
+}
+int nvk_depth_read_published(NvkImage *image,void *destination,unsigned read_step,NvkDepthPublisher publish) {
+    if(!image || !read_step){error="Invalid Vulkan depth readback";return 0;}
+    const NvkDepthRead read{0,0,image->width/read_step,image->height/read_step,
+        VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,destination,publish};
+    return nvk_depth_read_regions(image,&read,1,read_step);
 }
 int nvk_depth_clear(NvkImage *image,VkImageAspectFlags mask,float depth,unsigned stencil,const int32_t bounds[4]) {
     NVK_BEGIN
@@ -940,19 +1254,34 @@ NvkShader *nvk_shader_create(const char *source,const char *entry,VkShaderStageF
     const wchar_t *target=stage==VK_SHADER_STAGE_VERTEX_BIT?L"vs_6_0":stage==VK_SHADER_STAGE_GEOMETRY_BIT?L"gs_6_0":L"ps_6_0";
     const wchar_t *shift=stage==VK_SHADER_STAGE_VERTEX_BIT?L"0":stage==VK_SHADER_STAGE_GEOMETRY_BIT?L"8":L"16";
     std::wstring wide_entry(entry,entry+std::strlen(entry));
-    std::vector<LPCWSTR> args={L"-spirv",L"-T",target,L"-E",wide_entry.c_str(),L"-O3",L"-Gis",
+    LPCWSTR args[]={L"-spirv",L"-T",target,L"-E",wide_entry.c_str(),L"-O3",L"-Gis",
         L"-fspv-target-env=vulkan1.3",L"-fvk-use-dx-layout",L"-fvk-stage-io-order=alpha",
-        L"-fvk-b-shift",shift,L"0",L"-fvk-t-shift",L"24",L"0",L"-fvk-s-shift",L"28",L"0"};
-    if(stage==VK_SHADER_STAGE_FRAGMENT_BIT)args.push_back(L"-fvk-use-dx-position-w");
+        L"-fvk-b-shift",shift,L"0",L"-fvk-t-shift",L"24",L"0",L"-fvk-s-shift",L"28",L"0",L"-fvk-use-dx-position-w"};
+    const UINT32 argument_count=static_cast<UINT32>(std::size(args))-(stage!=VK_SHADER_STAGE_FRAGMENT_BIT);
     DxcBuffer input{source,std::strlen(source),DXC_CP_UTF8};
-    ShaderDigest key;
-    const std::wstring path=shader_cache_entry(input,args,key);
+    ShaderDigest key{};
+    const bool keyed=shader_cache_key(input,args,argument_count,key);
+    if(keyed) {
+        // Startup already validated the bytecode for this compiler and input.
+        if(auto *shader=lookup_prepared_shader(key,entry,stage))return shader;
+    }
+    const auto bundled=keyed?bundled_shaders.find(key):bundled_shaders.end();
+    const bool packaged=bundled!=bundled_shaders.end();
+    const std::wstring path=keyed && !packaged?shader_cache_path(key):std::wstring{};
     std::vector<uint32_t> words;
-    const bool cached=read_shader_cache(path,key,words);
+    if(packaged)words=bundled->second;
+    const bool cached=packaged || read_shader_cache(path,key,words);
     if(!cached) {
         require(context.compiler!=nullptr,"Missing Vulkan shader compiler");
         IDxcResult *result=nullptr;
-        require(SUCCEEDED(context.compiler->Compile(&input,args.data(),(UINT32)args.size(),nullptr,IID_PPV_ARGS(&result))),"SPIR-V compiler invocation failed");
+        const ULONGLONG started=load_timing_clock();
+        const HRESULT compiled=context.compiler->Compile(&input,args,argument_count,nullptr,IID_PPV_ARGS(&result));
+        if(started) {
+            const auto ended=GetTickCount64();
+            const wchar_t *record=path.empty()?L"-":path.c_str()+path.find_last_of(L'\\')+1;
+            report_graphics_load(started,ended,"dxc_compile",stage,entry,record,compiled);
+        }
+        require(SUCCEEDED(compiled),"SPIR-V compiler invocation failed");
         HRESULT status=E_FAIL;result->GetStatus(&status);
         if(FAILED(status)) {
             IDxcBlobUtf8 *diagnostic=nullptr;result->GetOutput(DXC_OUT_ERRORS,IID_PPV_ARGS(&diagnostic),nullptr);
@@ -965,6 +1294,10 @@ NvkShader *nvk_shader_create(const char *source,const char *entry,VkShaderStageF
         std::memcpy(words.data(),code->GetBufferPointer(),words.size()*sizeof(uint32_t));
         code->Release();
     }
+    if(auto *shader=lookup_prepared_shader(words,entry,stage)) {
+        if(!cached)write_shader_cache(path,key,words);
+        return shader;
+    }
     auto *shader=new NvkShader{};shader->stage=stage;shader->entry=entry;
     shader->code=std::move(words);
     VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};info.codeSize=shader->code.size()*4;info.pCode=shader->code.data();
@@ -975,7 +1308,8 @@ NvkShader *nvk_shader_create(const char *source,const char *entry,VkShaderStageF
     return shader;NVK_END(nullptr)
 }
 void nvk_shader_destroy(NvkShader *shader) {
-    if(!shader)return;
+    // The device owns these modules so their prebuilt pipelines survive title cache eviction.
+    if(!shader || shader->prepared)return;
     try {retire_pipelines(shader->module);
         vkDestroyShaderModule(context.device,shader->module,nullptr);delete shader;
     }catch(const std::exception &e){error=e.what();}
@@ -1004,6 +1338,10 @@ static void reflect_shader(NvkShader *shader) {
         shader->inputs.emplace_back(loc[id],(unsigned)std::stoul(it->second.substr(start+4)));
     }
 }
+int nvk_packed28_vertex_input_supported(void) {
+    return context.device && context.packed28_vertex_input;
+}
+
 unsigned nvk_shader_vertex_attributes(NvkShader *shader,uint32_t input_mask,VkVertexInputAttributeDescription attributes[16]) {
     if(!shader)return 0;
     const auto count=shader->inputs.size();
@@ -1024,22 +1362,34 @@ unsigned nvk_shader_vertex_attributes(NvkShader *shader,uint32_t input_mask,VkVe
 }
 
 namespace {
-VkSampler sampler(const NvkTexture &texture) {
-    VkBorderColor border=VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    const float black[4]={0,0,0,0},opaque[4]={0,0,0,1},white[4]={1,1,1,1};
-    if(!std::memcmp(texture.border,black,16))border=VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    else if(!std::memcmp(texture.border,opaque,16))border=VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
-    else if(!std::memcmp(texture.border,white,16))border=VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-    else if(texture.u==VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || texture.v==VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
-            texture.w==VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
-        require(context.custom_border_colors,"Vulkan device lacks custom texture border colors");
-        border=VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
-    }
+constexpr size_t sampler_mode_bytes=4*sizeof(uint32_t);
+static_assert(sizeof(VkSamplerAddressMode)==4 && sizeof(VkFilter)==4 &&
+              offsetof(NvkTexture,v)==offsetof(NvkTexture,u)+4 &&
+              offsetof(NvkTexture,w)==offsetof(NvkTexture,u)+8 &&
+              offsetof(NvkTexture,filter)==offsetof(NvkTexture,u)+12);
 
-    SamplerKey key;append(key,texture.filter);append(key,texture.u);
-    append(key,texture.v);append(key,texture.w);append(key,border);
-    if(border==VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {append(key,texture.border);append(key,texture.image->format);}
-    auto found=samplers.find(key);if(found!=samplers.end())return found->second;
+VkSampler lookup_sampler(const NvkTexture &texture) {
+    SamplerKey key;
+    append(key,texture.u);append(key,texture.v);append(key,texture.w);append(key,texture.filter);
+
+    VkBorderColor border=VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    if(texture.u==VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || texture.v==VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+       texture.w==VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
+        const float black[4]={0,0,0,0},opaque[4]={0,0,0,1},white[4]={1,1,1,1};
+        if(!std::memcmp(texture.border,opaque,16))border=VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        else if(!std::memcmp(texture.border,white,16))border=VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+        else if(std::memcmp(texture.border,black,16)) {
+            require(context.custom_border_colors,"Vulkan device lacks custom texture border colors");
+            border=VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+        }
+        append(key,border);
+        if(border==VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {append(key,texture.border);append(key,texture.image->format);}
+    }
+    auto found=samplers.find(key);
+    if(found!=samplers.end()) {
+        recent_sampler=&*found;
+        return found->second;
+    }
 
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     info.magFilter=info.minFilter=texture.filter;info.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -1050,21 +1400,72 @@ VkSampler sampler(const NvkTexture &texture) {
         std::memcpy(custom.customBorderColor.float32,texture.border,16);custom.format=texture.image->format;
         info.pNext=&custom;
     }
-    VkSampler result;CHECK(vkCreateSampler(context.device,&info,nullptr,&result));samplers.emplace(key,result);return result;
+    VkSampler result;
+    CHECK(vkCreateSampler(context.device,&info,nullptr,&result));
+    recent_sampler=&*samplers.emplace(key,result).first;
+    return result;
 }
-const PipelineCache::value_type *pipeline(const NvkDraw &draw) {
+
+VkSampler sampler(const NvkTexture &texture) {
+    const auto *entry=recent_sampler;
+    // With no border addressing, the four mode fields are the entire key.
+    const auto *modes=reinterpret_cast<const unsigned char *>(&texture)+offsetof(NvkTexture,u);
+    if(entry && entry->first.size==sampler_mode_bytes &&
+       !std::memcmp(entry->first.data.data(),modes,sampler_mode_bytes))return entry->second;
+    return lookup_sampler(texture);
+}
+std::string pipeline_load_details(const PipelineKey &key,const NvkDraw &draw) {
+    // Record the actual cache key without process-local Vulkan handles.
+    constexpr size_t modules=3*sizeof(VkShaderModule);
+    std::string details=" state=";
+    append_hex(details,key.data.data()+modules,key.size-modules);
+    details+=draw.current_bytes?" current=1":" current=0";
+    const char *fields[]={" vs="," gs="," ps="};
+    size_t slot=0;
+    for(const NvkShader *shader:{draw.vertex,draw.geometry,draw.pixel}) {
+        details+=fields[slot++];
+        ShaderDigest code;
+        if(shader && shader_digest(shader->code.data(),static_cast<DWORD>(shader->code.size()*sizeof(uint32_t)),code))
+            append_hex(details,code.data(),code.size());
+        else
+            details+='-';
+    }
+    return details;
+}
+PipelineKey pipeline_key(const NvkDraw &draw,VkFormat depth_format) {
+    const VkShaderModule modules[]={draw.vertex->module,
+        draw.geometry?draw.geometry->module:VkShaderModule{},draw.pixel->module};
+    const uint32_t layout[]={draw.stride,static_cast<uint32_t>(draw.topology),
+        static_cast<uint32_t>(draw.color->format),static_cast<uint32_t>(depth_format),draw.attribute_count};
     PipelineKey key;
-    append(key,draw.vertex->module);VkShaderModule gs=draw.geometry?draw.geometry->module:VkShaderModule{};
-    append(key,gs);append(key,draw.pixel->module);append(key,draw.stride);append(key,draw.topology);
-    append(key,draw.color->format);VkFormat depth_format=draw.depth?draw.depth->format:VK_FORMAT_UNDEFINED;append(key,depth_format);
-    append(key,draw.attribute_count);
-    for(unsigned i=0;i<draw.attribute_count;i++)append(key,draw.attributes[i]);
-    append(key,draw.stencil);if(draw.stencil)append(key,draw.stencil_state);
-    append(key,draw.blend);
-    append(key,draw.logic);if(draw.logic)append(key,draw.logic_op);
-    append(key,draw.wireframe);
-    if(draw.blend){append(key,draw.source_blend);append(key,draw.destination_blend);append(key,draw.blend_op);}
-    append(key,draw.color_mask);
+    static_assert(sizeof modules+sizeof layout+sizeof draw.attributes+sizeof(VkStencilOpState)+
+                  10*sizeof(uint32_t)<=std::tuple_size<decltype(key.data)>::value);
+    require(draw.attribute_count<=std::size(draw.attributes),"Native Vulkan state key capacity exceeded");
+    auto *cursor=key.data.data();
+    const auto write=[&cursor](const auto &value) {
+        std::memcpy(cursor,&value,sizeof value);
+        cursor+=sizeof value;
+    };
+    write(modules);
+    write(layout);
+    const size_t attribute_bytes=draw.attribute_count*sizeof draw.attributes[0];
+    std::memcpy(cursor,draw.attributes,attribute_bytes);
+    cursor+=attribute_bytes;
+    /* The extra binding is present only when current attributes are uploaded. */
+    if(draw.current_bytes)write(uint32_t{1});
+    write(draw.stencil);if(draw.stencil)write(draw.stencil_state);
+    write(draw.blend);
+    write(draw.logic);if(draw.logic)write(draw.logic_op);
+    write(draw.wireframe);
+    if(draw.blend){write(draw.source_blend);write(draw.destination_blend);write(draw.blend_op);}
+    write(draw.color_mask);
+    key.size=static_cast<size_t>(cursor-key.data.data());
+    return key;
+}
+
+const PipelineCache::value_type *pipeline(const NvkDraw &draw) {
+    const VkFormat depth_format=draw.depth?draw.depth->format:VK_FORMAT_UNDEFINED;
+    const auto key=pipeline_key(draw,depth_format);
     const auto *bound=context.bound_pipeline;
     if(bound && bound->first.size==key.size &&
         !std::memcmp(bound->first.data.data(),key.data.data(),key.size))return bound;
@@ -1075,9 +1476,13 @@ const PipelineCache::value_type *pipeline(const NvkDraw &draw) {
         auto &stage=stages[count++];stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stage.stage=shader->stage;stage.module=shader->module;stage.pName=shader->entry.c_str();
     }
-    VkVertexInputBindingDescription binding{0,draw.stride,VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputBindingDescription bindings[]={
+        {0,draw.stride,VK_VERTEX_INPUT_RATE_VERTEX},
+        {1,0,VK_VERTEX_INPUT_RATE_VERTEX},
+    };
     VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    input.vertexBindingDescriptionCount=1;input.pVertexBindingDescriptions=&binding;
+    input.vertexBindingDescriptionCount=draw.current_bytes?2:1;
+    input.pVertexBindingDescriptions=bindings;
     input.vertexAttributeDescriptionCount=draw.attribute_count;input.pVertexAttributeDescriptions=draw.attributes;
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};assembly.topology=draw.topology;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};viewport.viewportCount=viewport.scissorCount=1;
@@ -1106,9 +1511,25 @@ const PipelineCache::value_type *pipeline(const NvkDraw &draw) {
     info.stageCount=count;info.pStages=stages;info.pVertexInputState=&input;info.pInputAssemblyState=&assembly;
     info.pViewportState=&viewport;info.pRasterizationState=&raster;info.pMultisampleState=&samples;
     info.pDepthStencilState=&depth;info.pColorBlendState=&blends;info.pDynamicState=&dynamic;info.layout=context.pipeline_layout;
-    VkPipeline result;CHECK(vkCreateGraphicsPipelines(context.device,context.pipeline_cache,1,&info,nullptr,&result));
+    VkPipeline result;
+    ULONGLONG started,ended;
+    VkResult created;
+    {
+        PipelineCacheGuard guard;
+        started=load_timing_clock();
+        created=vkCreateGraphicsPipelines(context.device,context.pipeline_cache,1,&info,nullptr,&result);
+        ended=started?GetTickCount64():0;
+        if(created==VK_SUCCESS)pipeline_cache_dirty=true;
+    }
+    if(started && ended-started>=50) {
+        const auto details=pipeline_load_details(key,draw);
+        report_graphics_load(started,ended,"vk_create_pipeline",VK_SHADER_STAGE_FRAGMENT_BIT,
+                             draw.pixel->entry.c_str(),L"-",created,details.c_str());
+    }
+    check(created,"vkCreateGraphicsPipelines(context.device,context.pipeline_cache,1,&info,nullptr,&result)");
     return &*pipelines.emplace(std::move(key),result).first;
 }
+#include "nv2a_vulkan_pipeline_seed.inc"
 }
 
 int nvk_fill_column_misses_samples(const NvkImage *color,unsigned guest_width,unsigned column_x16) {
@@ -1123,16 +1544,48 @@ int nvk_fill_column_misses_samples(const NvkImage *color,unsigned guest_width,un
     return distance>double(color->width)*0x1p-17+0x1p-8;
 }
 
+int nvk_begin_vertex_snapshot(NvkVertexSnapshot *snapshot,size_t bytes) {
+    NVK_BEGIN
+    require(snapshot && bytes && !context.vertex_snapshot,"Invalid Vulkan vertex snapshot");
+    const auto atom=std::max<VkDeviceSize>(16,context.properties.limits.nonCoherentAtomSize);
+    const auto reserved=(bytes+atom-1)&~(atom-1);
+    auto &chunk=reserve(reserved+atom-1);
+    snapshot->offset=static_cast<uint32_t>(upload_range(chunk,bytes,atom,[&](char *destination) {
+        snapshot->mapped=destination;
+    }));
+    chunk.used=snapshot->offset+reserved;
+    snapshot->generation=chunk.generation;
+    context.vertex_snapshot=snapshot;
+    return 1;
+    NVK_END(0)
+}
+void nvk_end_vertex_snapshot(NvkVertexSnapshot *snapshot) {
+    // Command recording has transferred ownership to the usual read_chunks timeline.
+    context.vertex_snapshot=nullptr;
+    *snapshot={};
+}
 int nvk_draw(NvkDraw *input) {
     NVK_BEGIN
     require(input && input->color && !input->color->volume && (!input->depth || !input->depth->volume) && input->vertex && input->pixel && input->count && input->vertices &&
         input->attribute_count<=16 && input->uniform_count<=8 && input->draw_count &&
         input->draw_first<=input->count && input->draw_count<=input->count-input->draw_first,"Incomplete Vulkan draw");
     const auto &draw=*input;
+    if(draw.current_bytes) {
+        require(draw.current_bytes<=draw.vertex_bytes && !(draw.current_bytes%16),
+            "Invalid Vulkan current attribute range");
+        for(unsigned i=0;i<draw.attribute_count;i++) {
+            const auto &attribute=draw.attributes[i];
+            require(attribute.binding==0 || (attribute.binding==1 &&
+                attribute.format==VK_FORMAT_R32G32B32A32_SFLOAT &&
+                attribute.offset<=draw.current_bytes-16),
+                "Invalid Vulkan vertex attribute binding");
+        }
+    }
     const size_t stream_bytes=draw.vertex_bytes+(draw.indices?draw.count*4:0);
     size_t bytes=32;
     VkDeviceSize align=std::max<VkDeviceSize>(16,context.properties.limits.minUniformBufferOffsetAlignment);
-    unsigned shared_uniform[8]{};
+    // Only entries below uniform_count are read, after this loop writes them.
+    unsigned shared_uniform[8];
     for(unsigned i=0;i<draw.uniform_count;i++) {
         const auto &uniform=draw.uniforms[i];shared_uniform[i]=i;
         for(unsigned j=0;j<i;j++)if(draw.uniforms[j].data==uniform.data && draw.uniforms[j].bytes==uniform.bytes){shared_uniform[i]=j;break;}
@@ -1156,16 +1609,31 @@ int nvk_draw(NvkDraw *input) {
      * size if the constants alone would already require a rotation. */
     if(stream_chunk==chunk_count || active.used+bytes>active.upload.size || active.sets>=2048)
         bytes+=stream_bytes;
+    /* Refine only a capacity miss that can stay in this exact generation. */
+    bytes=current_draw_reservation(draw,active,shared_uniform,stream_chunk,bytes);
     auto &chunk=reserve(bytes);
     VkBuffer vertex_buffer{};VkDeviceSize vertex_offset=0,index_offset=0;
     input->uploaded=input->upload_started=0;
     if(stream_chunk<chunk_count && context.chunks[stream_chunk].generation==*draw.upload_generation) {
         vertex_buffer=context.chunks[stream_chunk].upload.buffer;vertex_offset=*draw.upload_offset;
         index_offset=vertex_offset+draw.vertex_bytes;chunk.read_chunks|=1u<<stream_chunk;
+        if(stream_chunk!=context.active && !context.chunks[stream_chunk].upload.coherent &&
+           context.vertex_snapshot && draw.upload_generation==&context.vertex_snapshot->generation) {
+            /* A guarded guest read can submit halfway through the FIFO copy.
+             * Flush the completed snapshot if this draw will submit elsewhere. */
+            const auto atom=context.properties.limits.nonCoherentAtomSize;
+            VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+            range.memory=context.chunks[stream_chunk].upload.memory;
+            range.offset=vertex_offset;range.size=(draw.vertex_bytes+atom-1)&~(atom-1);
+            CHECK(vkFlushMappedMemoryRanges(context.device,1,&range));
+        }
     }
     if(!vertex_buffer) {
         vertex_buffer=chunk.upload.buffer;vertex_offset=upload(chunk,draw.vertices,draw.vertex_bytes);
-        if(draw.indices)index_offset=upload(chunk,draw.indices,draw.count*4,4);
+        if(draw.indices) {
+            if(draw.prepare_indices)draw.prepare_indices(draw.indices_context);
+            index_offset=upload(chunk,draw.indices,draw.count*4,4);
+        }
         input->uploaded=1;input->upload_started=vertex_offset==0;
         if(draw.upload_generation && draw.upload_offset) {
             *draw.upload_generation=chunk.generation;*draw.upload_offset=(uint32_t)vertex_offset;
@@ -1173,7 +1641,8 @@ int nvk_draw(NvkDraw *input) {
     }
     std::array<uint64_t,16> descriptor_key{};
     std::array<uint32_t,8> dynamic_offsets{};
-    uint32_t uniform_offsets[8]{};
+    // A shared entry refers only to an earlier uniform in this draw.
+    uint32_t uniform_offsets[8];
     for(unsigned i=0;i<8;i++)descriptor_key[i]=16;
     for(unsigned i=0;i<draw.uniform_count;i++) {
         const auto &uniform=draw.uniforms[i];
@@ -1193,7 +1662,7 @@ int nvk_draw(NvkDraw *input) {
         std::memcpy(&descriptor_key[12+i],&handle,sizeof handle);
     }
     const auto *descriptor=context.bound_descriptors;
-    if(!descriptor || descriptor->first!=descriptor_key) {
+    if(!descriptor || !same_draw_binding(descriptor->first,descriptor_key)) {
         auto cached=chunk.descriptor_sets.find(descriptor_key);
         if(cached!=chunk.descriptor_sets.end())descriptor=&*cached;
         else {
@@ -1210,7 +1679,8 @@ int nvk_draw(NvkDraw *input) {
             }
             VkDescriptorImageInfo images[8];
             for(unsigned i=0;i<4;i++)if(texture_slots&(1u<<i)) {
-                const auto *image=draw.textures[i].image;
+                auto *image=draw.textures[i].image;
+                image->cached_descriptor=true;
                 VkSampler handle;
                 std::memcpy(&handle,&descriptor_key[12+i],sizeof handle);
                 images[i*2]={VkSampler{},image->view,image->layout};
@@ -1269,13 +1739,23 @@ int nvk_draw(NvkDraw *input) {
     }
     /* Every graphics pipeline uses the same layout. The bindings survive
      * changes of pipeline and render target within this command buffer. */
-    if(context.bound_descriptors!=descriptor || context.bound_uniform_offsets!=dynamic_offsets) {
+    if(context.bound_descriptors!=descriptor || !same_draw_binding(context.bound_uniform_offsets,dynamic_offsets)) {
         vkCmdBindDescriptorSets(chunk.commands,VK_PIPELINE_BIND_POINT_GRAPHICS,context.pipeline_layout,0,1,
             &descriptor->second,static_cast<uint32_t>(dynamic_offsets.size()),dynamic_offsets.data());
         context.bound_descriptors=descriptor;
         context.bound_uniform_offsets=dynamic_offsets;
     }
-    if(context.bound_vertex!=vertex_buffer || context.bound_vertex_offset!=vertex_offset) {
+    if(draw.current_bytes) {
+        const VkDeviceSize current_offset=vertex_offset+draw.vertex_bytes-draw.current_bytes;
+        if(context.bound_vertex!=vertex_buffer || context.bound_vertex_offset!=vertex_offset ||
+            context.bound_current_vertex!=vertex_buffer || context.bound_current_offset!=current_offset) {
+            const VkBuffer buffers[]={vertex_buffer,vertex_buffer};
+            const VkDeviceSize offsets[]={vertex_offset,current_offset};
+            vkCmdBindVertexBuffers(chunk.commands,0,2,buffers,offsets);
+            context.bound_vertex=vertex_buffer;context.bound_vertex_offset=vertex_offset;
+            context.bound_current_vertex=vertex_buffer;context.bound_current_offset=current_offset;
+        }
+    } else if(context.bound_vertex!=vertex_buffer || context.bound_vertex_offset!=vertex_offset) {
         vkCmdBindVertexBuffers(chunk.commands,0,1,&vertex_buffer,&vertex_offset);
         context.bound_vertex=vertex_buffer;context.bound_vertex_offset=vertex_offset;
     }
@@ -1414,12 +1894,22 @@ int nvk_window_present(void *window,NvkImage *image,unsigned width,unsigned heig
     CHECK(result);return 1;NVK_END(0)
 }
 void nvk_window_close(void) {try{window_close();}catch(const std::exception &e){error=e.what();}}
+void nvk_save_pipeline_cache(void) {
+    /* Window callbacks can reenter a driver call. Never wait here. */
+    if(!TryAcquireSRWLockExclusive(&pipeline_cache_lock))return;
+    try {pipeline_cache_save_locked();}catch(...) {}
+    ReleaseSRWLockExclusive(&pipeline_cache_lock);
+}
 void nvk_shutdown(void) {
     try {
         if(context.device) {
             window_close();
+            image_destroy(idle_depth);idle_depth=nullptr;
             context.bound_pipeline=nullptr;
             for(auto &p:pipelines)vkDestroyPipeline(context.device,p.second,nullptr);pipelines.clear();
+            for(const auto &shader:prepared_shaders)vkDestroyShaderModule(context.device,shader.module,nullptr);
+            prepared_shaders.clear();
+            recent_sampler=nullptr;
             for(auto &s:samplers)vkDestroySampler(context.device,s.second,nullptr);samplers.clear();
             for(auto &pool:occlusion_pools)vkDestroyQueryPool(context.device,pool.handle,nullptr);
             occlusion_pools.clear();
@@ -1430,7 +1920,11 @@ void nvk_shutdown(void) {
                 if(chunk.descriptors)vkDestroyDescriptorPool(context.device,chunk.descriptors,nullptr);
                 if(chunk.acquired)vkDestroySemaphore(context.device,chunk.acquired,nullptr);
             }
-            if(context.pipeline_cache)vkDestroyPipelineCache(context.device,context.pipeline_cache,nullptr);
+            {
+                PipelineCacheGuard guard;
+                if(context.pipeline_cache)vkDestroyPipelineCache(context.device,context.pipeline_cache,nullptr);
+                context.pipeline_cache=VK_NULL_HANDLE;pipeline_cache_path.clear();pipeline_cache_dirty=false;pipeline_seed_ready=false;
+            }
             if(context.pipeline_layout)vkDestroyPipelineLayout(context.device,context.pipeline_layout,nullptr);
             if(context.descriptor_layout)vkDestroyDescriptorSetLayout(context.device,context.descriptor_layout,nullptr);
             if(context.timeline)vkDestroySemaphore(context.device,context.timeline,nullptr);
@@ -1441,6 +1935,7 @@ void nvk_shutdown(void) {
         if(context.compiler)context.compiler->Release();
         /* Driver and compiler modules retain process lifetime, as do the
          * existing graphics runtimes. */
+        bundled_shaders.clear();
         context=Context{};
     }catch(const std::exception &e){error=e.what();}
 }

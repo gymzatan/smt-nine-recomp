@@ -1,3 +1,4 @@
+#define SMT9_CHECKPOINT_TEST_HOOK 1
 #include "kernel/kernel_bridge.c"
 #define RECOMP_GENERATED_CODE
 #include "recomp_types.h"

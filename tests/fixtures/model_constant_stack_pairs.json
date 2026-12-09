@@ -1,0 +1,90 @@
+{
+  "scope": "Exact17 pairs from verified complete-tree candidate",
+  "pairs": [
+    {
+      "function": "sub_002211A0",
+      "before": "    MEMF(eax + 8) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x0022121Bu; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 8) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x0022121Bu; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_002211A0",
+      "before": "    MEMF(eax + 0x10) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00221228u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    fp_push(1.0); /* fld1 */",
+      "after": "    MEMF(eax + 0x10) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00221228u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 1.0; recomp_fp_commit_value(g_fp_top, 1.0); /* fld1 */"
+    },
+    {
+      "function": "sub_002211A0",
+      "before": "    MEMF(eax + 0x18) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00221241u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 0x18) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00221241u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_002211A0",
+      "before": "    MEMF(eax + 0x28) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00221265u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 0x28) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00221265u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_002211A0",
+      "before": "    MEMF(eax + 0x2C) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x0022126Au; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 0x2C) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x0022126Au; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_002211A0",
+      "before": "    MEMF(eax + 0x30) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x0022126Fu; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 0x30) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x0022126Fu; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_002211A0",
+      "before": "    MEMF(eax + 0x34) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00221274u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 0x34) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00221274u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_002211A0",
+      "before": "    MEMF(eax + 0x38) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00221279u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    fp_push(1.0); /* fld1 */",
+      "after": "    MEMF(eax + 0x38) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00221279u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 1.0; recomp_fp_commit_value(g_fp_top, 1.0); /* fld1 */"
+    },
+    {
+      "function": "sub_00220ED1",
+      "before": "    MEMF(eax + 0x1C) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00220EFEu; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 0x1C) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00220EFEu; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_00220ED1",
+      "before": "    MEMF(eax + 0x18) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00220F03u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 0x18) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00220F03u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_00220ED1",
+      "before": "    MEMF(eax + 0x10) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00220F08u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 0x10) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00220F08u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_00220ED1",
+      "before": "    MEMF(eax + 0xC) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00220F0Du; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 0xC) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00220F0Du; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_00220ED1",
+      "before": "    MEMF(eax + 8) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00220F12u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    fp_push(0.0); /* fldz */",
+      "after": "    MEMF(eax + 8) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00220F12u; g_fp_opcode = 0x1EEu; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 0.0; recomp_fp_commit_value(g_fp_top, 0.0); /* fldz */"
+    },
+    {
+      "function": "sub_00220ED1",
+      "before": "    MEMF(eax + 4) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00220F17u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    fp_push(1.0); /* fld1 */",
+      "after": "    MEMF(eax + 4) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00220F17u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 1.0; recomp_fp_commit_value(g_fp_top, 1.0); /* fld1 */"
+    },
+    {
+      "function": "sub_00220ED1",
+      "before": "    MEMF(eax + 0x3C) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00220F1Cu; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    fp_push(1.0); /* fld1 */",
+      "after": "    MEMF(eax + 0x3C) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00220F1Cu; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 1.0; recomp_fp_commit_value(g_fp_top, 1.0); /* fld1 */"
+    },
+    {
+      "function": "sub_00220ED1",
+      "before": "    MEMF(eax + 0x28) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00220F21u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    fp_push(1.0); /* fld1 */",
+      "after": "    MEMF(eax + 0x28) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00220F21u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 1.0; recomp_fp_commit_value(g_fp_top, 1.0); /* fld1 */"
+    },
+    {
+      "function": "sub_00220ED1",
+      "before": "    MEMF(eax + 0x14) = (float)fp_top(); fp_pop(); /* fstp */\n    g_fp_instruction_pointer = 0x00220F26u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    fp_push(1.0); /* fld1 */",
+      "after": "    MEMF(eax + 0x14) = (float)fp_top();  /* fstp */\n    g_fp_instruction_pointer = 0x00220F26u; g_fp_opcode = 0x1E8u; g_fp_code_selector = 8;\n    g_fp_stack[g_fp_top] = 1.0; recomp_fp_commit_value(g_fp_top, 1.0); /* fld1 */"
+    }
+  ]
+}

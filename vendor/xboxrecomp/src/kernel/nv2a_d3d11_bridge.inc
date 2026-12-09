@@ -11,6 +11,7 @@ typedef struct HwMemory {
     XboxSharedMemoryViews views;
     uint8_t *host_view;
     DWORD *write_guard_protections;
+    size_t output_cache_clear_page; /* Physical page index plus one; zero means unknown. */
     struct HwMemory *next;
 } HwMemory;
 static HwMemory *s_hw_memories;
@@ -53,25 +54,31 @@ typedef struct HwTexture {
 /* Retain only the existing attribute conversion and index-to-row results.
  * The original primitive assembly, upload ring and shader binding still run. */
 enum { HW_VERTEX_CACHE_SETS=128, HW_VERTEX_CACHE_WAYS=4,
-       HW_VERTEX_CACHE_ENTRY_BYTES=65536 };
+       HW_VERTEX_CACHE_KEY_WORDS=1+16*4,
+       HW_VERTEX_CACHE_ENTRY_BYTES=65536,
+       HW_VERTEX_CACHE_LARGE_ENTRY_BYTES=1024*1024,
+       HW_VERTEX_CACHE_PAYLOAD_BYTES=32*1024*1024 };
 typedef struct HwVertexRange { HwMemory *memory;size_t offset,bytes; } HwVertexRange;
 typedef struct HwVertexBatch {
-    VertexAttr attr[16];
-    float current[16][4];
-    uint32_t inputs,count,vertices,bytes,hash;
+    uint32_t key[HW_VERTEX_CACHE_KEY_WORDS];
+    uint32_t inputs,count,vertices,bytes,hash,key_words;
     uint64_t used,upload_generation;
     uint32_t upload_offset,upload_primitive,upload_provoking,upload_indices;
     int valid;
     unsigned range_count;
     HwVertexRange ranges[16];
     uint8_t *data;
+    size_t allocation_bytes;
     struct HwVertexBatch *next;
 } HwVertexBatch;
 static HwVertexBatch s_hw_vertex_batches[HW_VERTEX_CACHE_SETS][HW_VERTEX_CACHE_WAYS];
+/* Sets are allocated in ascending order. Entries beyond this bound have never owned a range. */
+static unsigned s_hw_vertex_sets_used;
 static HwVertexBatch *s_hw_vertex_buckets[HW_VERTEX_CACHE_SETS];
 static HwVertexBatch *s_hw_vertex_batch;
 static uint64_t s_hw_vertex_cache_clock;
 static uint64_t s_hw_vertex_cache_hits,s_hw_vertex_cache_misses;
+static size_t s_hw_vertex_cache_payload_bytes;
 
 static HwColor *s_hw_colors;
 static HwDepth *s_hw_depths;
@@ -98,6 +105,9 @@ static uint32_t s_hw_polygon_info[NV_MAX_INDICES];
 static D3D11_PRIMITIVE_TOPOLOGY s_hw_topology;
 static unsigned s_hw_fill_column_x16;
 static uint32_t s_hw_program_vertex_count, s_hw_program_vertex_stride;
+static uint32_t s_hw_program_current_bytes, s_hw_program_current_slots;
+static NvkVertexSnapshot s_hw_strip_snapshot;
+static uint32_t s_hw_program_attribute_offsets[16];
 static uint32_t s_hw_program_inputs;
 /* Valid only during raster_batch_vertices and its immediate flush. */
 static const uint32_t *s_hw_program;
@@ -107,6 +117,15 @@ static uint32_t s_hw_program_vertex_rows[NV_MAX_INDICES];
 /* Bound by the original command consumer for the duration of primitive assembly. */
 static const uint32_t *s_hw_program_row_view;
 static struct { float vertex[NV_MAX_INDICES*16][4]; uint32_t indices[NV_MAX_INDICES*6]; } s_hw_program_upload;
+static struct {
+    const uint32_t *rows;
+    HwVertexBatch *owner;
+    uint32_t vertices;
+    uint32_t primitive;
+    ProvokingVertex provoking;
+    int pending;
+} s_hw_deferred_indices;
+
 /* A three-component input has a packed w of exactly 1. The caller has already
  * selected unskinned fixed-function fill, unlit, with one color pair per row.
  * This function checks the two colors and proves the positional bounds. */
@@ -191,14 +210,37 @@ static int hw_direct_fill_bounds(const float (*rows)[4], unsigned count,
     return 1;
 }
 
-static void hw_program_triangle(uint32_t a,uint32_t b,uint32_t c,uint32_t p)
+static void hw_write_program_triangle(uint32_t *indices,const uint32_t *rows,
+                                      uint32_t a,uint32_t b,uint32_t c,uint32_t p)
 {
-    uint32_t *indices=s_hw_program_upload.indices+s_hw_count;
-    const uint32_t *rows=s_hw_program_row_view;
     const uint32_t provoking_row=rows[p];
     indices[0]=rows[a];indices[1]=provoking_row;
     indices[2]=rows[b];indices[3]=provoking_row;
     indices[4]=rows[c];indices[5]=provoking_row;
+}
+/* The same index writer serves eager triangles and upload-demand assembly. */
+static void hw_write_program_triangles(uint32_t *indices,const uint32_t *rows,
+                                       uint32_t n,ProvokingVertex vertex,uint32_t primitive)
+{
+    const uint32_t step=primitive==NV_PRIM_TRIANGLE_STRIP?1u:3u;
+    for(uint32_t i=0;i+2<n;i+=step,indices+=6) {
+        const uint32_t parity=primitive==NV_PRIM_TRIANGLE_STRIP?(i&1u):0u;
+        hw_write_program_triangle(indices,rows,i+parity,i+1-parity,i+2,provoking_slot(vertex,i));
+    }
+}
+static void hw_prepare_program_indices(void *context)
+{
+    (void)context;
+    if(!s_hw_deferred_indices.pending)return;
+    hw_write_program_triangles(s_hw_program_upload.indices,s_hw_deferred_indices.rows,
+                               s_hw_deferred_indices.vertices,s_hw_deferred_indices.provoking,
+                               s_hw_deferred_indices.primitive);
+    s_hw_deferred_indices.pending=0;
+}
+static void hw_program_triangle(uint32_t a,uint32_t b,uint32_t c,uint32_t p)
+{
+    hw_write_program_triangle(s_hw_program_upload.indices+s_hw_count,
+                               s_hw_program_row_view,a,b,c,p);
     if(!s_hw_count) note_drawn();
     s_hw_count+=6;
 }
@@ -244,7 +286,8 @@ typedef struct HwQuery {
     uint32_t value;
 } HwQuery;
 static HwQuery *s_hw_queries;
-static volatile LONG64 s_hw_query_count;
+/* The allocated query table cannot reach the checkpoint bit. */
+C_ASSERT(SIZE_MAX / sizeof(HwQuery) <= INT64_MAX);
 static size_t s_hw_query_capacity;
 static void hw_check(HRESULT hr, const char *operation)
 {
@@ -261,7 +304,23 @@ static NvkImage *hw_vk_image(NvkImage *image,const char *operation)
 { hw_vk_check(image!=NULL,operation);return image; }
 static NvkImage *hw_vk_render(HwColor *color)
 { return color->native_host?color->native_host:color->native_surface; }
-static NvkImage *s_hw_vk_textures[4];
+
+/* The context lock protects both the completed render target and its optional
+ * private snapshot. Keep the target until it is about to be written or freed. */
+static NvkImage *s_hw_vk_front,*s_hw_vk_front_source;
+static unsigned s_hw_vk_front_width,s_hw_vk_front_height;
+
+static NvkImage *hw_finished_vk_image(void)
+{
+    return s_hw_vk_front_source ? s_hw_vk_front_source : s_hw_vk_front;
+}
+
+static void hw_preserve_vk_front(HwColor *color)
+{
+    if(!s_hw_vk_front_source || s_hw_vk_front_source!=hw_vk_render(color))return;
+    hw_vk_check(nvk_image_copy(s_hw_vk_front_source,s_hw_vk_front,NULL,0),"preserve finished display image");
+    s_hw_vk_front_source=NULL;
+}
 static int hw_enabled(void)
 {
     static int selected = -1;
@@ -296,9 +355,9 @@ static HwMemory *hw_memory(const XboxSharedMemoryViews *views)
 {
     for(HwMemory *m=s_hw_memories;m;m=m->next) if(m->views.section==views->section) return m;
     HwMemory *m=(HwMemory *)calloc(1,sizeof *m);if(!m) hw_check(E_OUTOFMEMORY,"shared memory identity");
-    m->views=*views;m->host_view=(uint8_t *)MapViewOfFile((HANDLE)views->section,FILE_MAP_ALL_ACCESS,0,0,views->view_size);
+    m->views=*views;m->host_view=(uint8_t *)MapViewOfFile((HANDLE)views->section,FILE_MAP_ALL_ACCESS,0,0,views->section_size);
     if(!m->host_view) hw_check(HRESULT_FROM_WIN32(GetLastError()),"shared memory host view");
-    m->write_guard_protections=calloc(((views->view_size+4095)/4096)*views->view_count,sizeof *m->write_guard_protections);
+    m->write_guard_protections=calloc(((views->section_size+4095)/4096)*views->view_count,sizeof *m->write_guard_protections);
     if(!m->write_guard_protections) hw_check(E_OUTOFMEMORY,"CPU write protection ownership");
     m->next=s_hw_memories;s_hw_memories=m;return m;
 }
@@ -308,16 +367,21 @@ static inline HwMemory *hw_find_cpu_view(uintptr_t address,size_t bytes,size_t *
 {
     for(HwMemory *m=s_hw_memories;m;m=m->next) {
         for(unsigned i=0;i<m->views.view_count;i++) {
-            uintptr_t base=(uintptr_t)m->views.cpu_views[i];
-            if(address>=base && address-base<m->views.view_size &&
-               bytes<=m->views.view_size-(address-base)) {
-                *offset=address-base;
+            if(xbox_SharedMemoryViewOffset(&m->views.cpu_views[i],address,bytes,offset)) {
                 if(view)*view=i;
                 return m;
             }
         }
     }
     return NULL;
+}
+static int hw_ranges_overlap(size_t a,size_t an,size_t b,size_t bn) { return a<b+bn && b<a+an; }
+/* Only publishing a valid cache entry can add a reader to an invalidated page. */
+static inline void hw_cache_range_became_valid(HwMemory *memory,size_t offset,size_t bytes)
+{
+    const size_t page=memory->output_cache_clear_page;
+    if(page && hw_ranges_overlap((page-1)*4096,4096,offset,bytes))
+        memory->output_cache_clear_page=0;
 }
 static void hw_texture_invalidate(HwTexture *texture)
 {
@@ -328,6 +392,9 @@ static void hw_texture_invalidate(HwTexture *texture)
 }
 static void hw_texture_validate(HwTexture *texture)
 {
+    hw_cache_range_became_valid(texture->memory,texture->memory_offset,texture->raw_size);
+    if(texture->palette_memory)
+        hw_cache_range_became_valid(texture->palette_memory,texture->palette_offset,sizeof texture->palette);
     texture->valid_next=s_hw_valid_textures;
     texture->valid_link=&s_hw_valid_textures;
     if(texture->valid_next) texture->valid_next->valid_link=&texture->valid_next;
@@ -345,7 +412,7 @@ static unsigned hw_texture_bucket(const Texture *source,size_t bytes)
 static void hw_invalidate_texture_range(HwMemory *memory,size_t offset,size_t bytes)
 {
     size_t lo=offset&~(size_t)4095,hi=(offset+bytes+4095)&~(size_t)4095;
-    for(unsigned set=0;set<HW_VERTEX_CACHE_SETS;set++) for(unsigned way=0;way<HW_VERTEX_CACHE_WAYS;way++) {
+    for(unsigned set=0;set<s_hw_vertex_sets_used;set++) for(unsigned way=0;way<HW_VERTEX_CACHE_WAYS;way++) {
         HwVertexBatch *entry=&s_hw_vertex_batches[set][way];
         if(!entry->valid) continue;
         for(unsigned i=0;i<entry->range_count;i++) {
@@ -360,6 +427,13 @@ static void hw_invalidate_texture_range(HwMemory *memory,size_t offset,size_t by
             hw_texture_invalidate(t);
     }
 }
+static void hw_invalidate_completion_page(HwMemory *memory,size_t page)
+{
+    const size_t index=page/4096+1;
+    if(memory->output_cache_clear_page==index)return;
+    hw_invalidate_texture_range(memory,page,4096);
+    memory->output_cache_clear_page=index;
+}
 enum HwProtectMode {
     HW_PROTECT_NORMAL = 0,
     HW_PROTECT_COMPLETION = 1,
@@ -368,7 +442,8 @@ enum HwProtectMode {
 };
 static void hw_protect_views(HwMemory *memory,size_t offset,size_t bytes,DWORD protection,enum HwProtectMode mode)
 {
-    if(!bytes || offset>memory->views.view_size || bytes>memory->views.view_size-offset) hw_check(E_INVALIDARG,"shared colour protection extent");
+    if(!bytes || offset>memory->views.section_size || bytes>memory->views.section_size-offset) hw_check(E_INVALIDARG,"shared colour protection extent");
+    xbox_RetireNativeCodeSharedRange(&memory->views,offset,bytes);
     if(!(mode&HW_PROTECT_CACHE_INVALIDATED) && (protection==PAGE_NOACCESS || protection==PAGE_READWRITE))
         hw_invalidate_texture_range(memory,offset,bytes);
     if(protection==PAGE_READWRITE) {
@@ -376,29 +451,49 @@ static void hw_protect_views(HwMemory *memory,size_t offset,size_t bytes,DWORD p
             for(unsigned i=0;i<memory->views.view_count;i++) memory->write_guard_protections[page*memory->views.view_count+i]=0;
     }
     for(unsigned i=0;i<memory->views.view_count;i++) {
+        const XboxSharedMemoryView *view=&memory->views.cpu_views[i];
+        size_t begin=offset,end=offset+bytes;
+        if(!xbox_ClipSharedMemoryView(view,&begin,&end))continue;
         DWORD previous;
-        if(!VirtualProtect((uint8_t *)memory->views.cpu_views[i]+offset,bytes,protection,&previous)) hw_check(HRESULT_FROM_WIN32(GetLastError()),"shared colour protection");
+        if(!VirtualProtect(xbox_SharedMemoryViewAddress(view,begin),end-begin,protection,&previous))
+            hw_check(HRESULT_FROM_WIN32(GetLastError()),"shared colour protection");
     }
     if(protection==PAGE_NOACCESS)return; /* The successful full-span write is already strongest. */
     for(HwDepth *d=s_hw_depths;d;d=d->next) if(d->memory==memory && (d->dirty || !d->upload_needed)) {
         size_t lo=offset&~(size_t)4095,hi=(offset+bytes+4095)&~(size_t)4095;
         size_t dlo=d->memory_offset&~(size_t)4095,dhi=(d->memory_offset+hw_depth_bytes(d)+4095)&~(size_t)4095;
         if(lo<dlo)lo=dlo;if(hi>dhi)hi=dhi;
-        for(unsigned i=0;i<memory->views.view_count;i++)for(size_t page=lo;page<hi;page+=4096) {
-            MEMORY_BASIC_INFORMATION info;DWORD old;
-            if(!VirtualQuery((uint8_t *)memory->views.cpu_views[i]+page,&info,sizeof info))hw_check(E_FAIL,"depth page query");
+        for(unsigned i=0;i<memory->views.view_count;i++) {
+            const XboxSharedMemoryView *view=&memory->views.cpu_views[i];
+            size_t begin=lo,end=hi;
+            if(!xbox_ClipSharedMemoryView(view,&begin,&end))continue;
             DWORD guard=d->dirty?PAGE_NOACCESS:PAGE_READONLY;
-            if(info.Protect==PAGE_NOACCESS || info.Protect==guard)continue;
-            if(!VirtualProtect((uint8_t *)memory->views.cpu_views[i]+page,4096,guard,&old))hw_check(E_FAIL,"depth page protection");
+            for(size_t page=begin;page<end;page+=4096) {
+                uint8_t *address=xbox_SharedMemoryViewAddress(view,page);
+                MEMORY_BASIC_INFORMATION info;DWORD old;
+                if(!VirtualQuery(address,&info,sizeof info))hw_check(E_FAIL,"depth page query");
+                if(info.Protect==PAGE_NOACCESS || info.Protect==guard)continue;
+                if(!VirtualProtect(address,4096,guard,&old))hw_check(E_FAIL,"depth page protection");
+            }
         }
     }
 }
 static size_t hw_color_bytes(const HwColor *color) { return (size_t)color->pitch*color->height; }
-static int hw_ranges_overlap(size_t a,size_t an,size_t b,size_t bn) { return a<b+bn && b<a+an; }
+static int hw_surface_pages_private(HwMemory *memory,size_t offset,size_t bytes,const HwDepth *exclude_depth)
+{
+    size_t lo=offset&~(size_t)4095,hi=(offset+bytes+4095)&~(size_t)4095;
+    for(HwColor *color=s_hw_colors;color;color=color->next)
+        if(color->memory==memory && color->height &&
+           hw_ranges_overlap(lo,hi-lo,color->memory_offset,hw_color_bytes(color)))return 0;
+    for(HwDepth *other=s_hw_depths;other;other=other->next)
+        if(other!=exclude_depth && other->memory==memory &&
+           hw_ranges_overlap(lo,hi-lo,other->memory_offset,hw_depth_bytes(other)))return 0;
+    return 1;
+}
 static inline int hw_pending_output_ranges(HwMemory *memory,size_t offset,size_t bytes,
                                            HwMemory *second_memory,size_t second_offset,size_t second_bytes)
 {
-    for(size_t i=0;i<s_hw_query_count;i++) {
+    for(size_t i=0;i<nv2a_pb_completion_count();i++) {
         HwQuery *q=&s_hw_queries[i];
         if(!q->memory || !q->pending) continue;
         if(!memory ||
@@ -442,7 +537,7 @@ static void hw_output_page_protection(HwQuery *query, enum HwOutputProtection tr
         /* Completion without a surface keeps the existing guard regardless
          * of pending outputs. An appended output is already pending itself. */
         if(transition==HW_OUTPUT_COMPLETE && !colour) {
-            hw_invalidate_texture_range(query->memory,page,4096);continue;
+            hw_invalidate_completion_page(query->memory,page);continue;
         }
         if(protection==PAGE_READWRITE &&
            (transition==HW_OUTPUT_APPEND || hw_pending_output(query->memory,page,4096)))
@@ -454,13 +549,18 @@ static void hw_output_page_protection(HwQuery *query, enum HwOutputProtection tr
             if(protection==PAGE_READONLY) {
                 DWORD *permissions=query->memory->write_guard_protections+
                     (page/4096)*query->memory->views.view_count;
-                unsigned i=0;while(i<query->memory->views.view_count && permissions[i])++i;
-                if(i<query->memory->views.view_count)hw_guard_cpu_write_range(query->memory,page,4096);
+                for(unsigned i=0;i<query->memory->views.view_count;i++) {
+                    if(permissions[i])continue;
+                    const XboxSharedMemoryView *view=&query->memory->views.cpu_views[i];
+                    if(page<view->section_offset || page-view->section_offset>=view->size)continue;
+                    hw_guard_cpu_write_range(query->memory,page,4096);
+                    break;
+                }
                 continue;
             }
         }
         if(transition==HW_OUTPUT_COMPLETE && protection==PAGE_READONLY)
-            hw_invalidate_texture_range(query->memory,page,4096);
+            hw_invalidate_completion_page(query->memory,page);
         hw_protect_views(query->memory,page,4096,protection,HW_PROTECT_NORMAL);
     }
 }
@@ -472,7 +572,7 @@ static void hw_protect(HwMemory *memory,size_t offset,size_t bytes,DWORD protect
     int completion=mode==HW_PROTECT_COMPLETION;
     if(!completion)hw_protect_views(memory,offset,bytes,protection,mode);
     if(mode&HW_PROTECT_OUTPUT_CLEAR)return;
-    size_t count=(size_t)s_hw_query_count;
+    size_t count=(size_t)nv2a_pb_completion_count();
     for(size_t i=0;i<count;i++) {
         HwQuery *q=&s_hw_queries[i];
         if(q->memory==memory && q->pending && (completion || hw_ranges_overlap(lo,hi-lo,q->offset,4)))
@@ -481,7 +581,7 @@ static void hw_protect(HwMemory *memory,size_t offset,size_t bytes,DWORD protect
 }
 static HwQuery *hw_append_query(HwQuery query)
 {
-    size_t count=(size_t)s_hw_query_count;
+    size_t count=(size_t)nv2a_pb_completion_count();
     if(count==s_hw_query_capacity) {
         if(s_hw_query_capacity>SIZE_MAX/sizeof(HwQuery)/2) hw_check(E_OUTOFMEMORY,"query output capacity");
         size_t capacity=s_hw_query_capacity?s_hw_query_capacity*2:16;
@@ -490,7 +590,7 @@ static HwQuery *hw_append_query(HwQuery query)
         s_hw_queries=queries;s_hw_query_capacity=capacity;
     }
     query.pending=1;
-    s_hw_queries[count]=query;InterlockedIncrement64(&s_hw_query_count);
+    s_hw_queries[count]=query;InterlockedIncrement64(&g_smt9_scan_requests);
     return &s_hw_queries[count];
 }
 static void hw_initialize(void);
@@ -500,9 +600,9 @@ static void hw_defer_output(uint8_t *output,uint32_t value)
     HwQuery query={0};
     query.memory=hw_find_cpu_view((uintptr_t)output,4,&query.offset,NULL);
     if(!query.memory) {
-        XboxSharedMemoryViews views;
+        XboxSharedMemoryRange views;
         if(!xbox_GetSharedMemoryViews(output,4,&views)) hw_check(E_INVALIDARG,"semaphore shared output identity");
-        query.memory=hw_memory(&views);
+        query.memory=hw_memory(views.memory);
         query.offset=views.offset;
     }
     query.value=value;
@@ -514,7 +614,8 @@ static void hw_defer_output(uint8_t *output,uint32_t value)
         D3D11_QUERY_DESC desc={D3D11_QUERY_EVENT,0};
         hw_check(ID3D11Device_CreateQuery(d3d8_GetD3D11Device(),&desc,&query.query),"semaphore completion event");
     }
-    ID3D11DeviceContext_End(d3d8_GetD3D11Context(),(ID3D11Asynchronous *)query.query);
+    ID3D11DeviceContext *context=d3d8_GetD3D11Context();
+    ID3D11DeviceContext_End(context,(ID3D11Asynchronous *)query.query);
     }
     HwQuery *appended=hw_append_query(query);
     hw_output_page_protection(appended,HW_OUTPUT_APPEND,0);
@@ -543,19 +644,22 @@ static void hw_guard_cpu_write_range(HwMemory *memory,size_t offset,size_t bytes
 {
     size_t lo=offset&~(size_t)4095,hi=(offset+bytes+4095)&~(size_t)4095;
     for(unsigned i=0;i<memory->views.view_count;i++) {
-        uint8_t *base=(uint8_t *)memory->views.cpu_views[i];
-        for(size_t at=lo;at<hi;) {
+        const XboxSharedMemoryView *view=&memory->views.cpu_views[i];
+        size_t begin=lo,limit=hi;
+        if(!xbox_ClipSharedMemoryView(view,&begin,&limit))continue;
+        for(size_t at=begin;at<limit;) {
+            uint8_t *address=xbox_SharedMemoryViewAddress(view,at);
             MEMORY_BASIC_INFORMATION page;
-            if(!VirtualQuery(base+at,&page,sizeof page)) hw_check(HRESULT_FROM_WIN32(GetLastError()),"texture page identity");
-            size_t end=(size_t)((uint8_t *)page.BaseAddress+page.RegionSize-base);
-            if(end>hi) end=hi;
+            if(!VirtualQuery(address,&page,sizeof page)) hw_check(HRESULT_FROM_WIN32(GetLastError()),"texture page identity");
+            size_t end=(uintptr_t)page.BaseAddress+page.RegionSize-(uintptr_t)view->base+view->section_offset;
+            if(end>limit) end=limit;
             if(end<=at) hw_check(E_FAIL,"texture page extent");
             DWORD access=page.Protect&0xff;
             if(access==PAGE_READWRITE || access==PAGE_WRITECOPY ||
                access==PAGE_EXECUTE_READWRITE || access==PAGE_EXECUTE_WRITECOPY) {
                 DWORD previous;
                 DWORD read_only=(access==PAGE_EXECUTE_READWRITE || access==PAGE_EXECUTE_WRITECOPY)?PAGE_EXECUTE_READ:PAGE_READONLY;
-                if(!VirtualProtect(base+at,end-at,read_only|(page.Protect&~0xffu),&previous))
+                if(!VirtualProtect(address,end-at,read_only|(page.Protect&~0xffu),&previous))
                     hw_check(HRESULT_FROM_WIN32(GetLastError()),"texture read protection");
                 for(size_t index=at/4096;index<end/4096;index++)
                     memory->write_guard_protections[index*memory->views.view_count+i]=page.Protect;
@@ -597,7 +701,7 @@ static void hw_release_cpu_write_range(HwMemory *memory,size_t offset,size_t byt
                 while(end<hi && memory->write_guard_protections[(end/4096)*views+i]==permissions[i])
                     end+=4096;
             DWORD previous;
-            if(!VirtualProtect((uint8_t *)memory->views.cpu_views[i]+page,end-page,protection?protection:permissions[i],&previous))
+            if(!VirtualProtect(xbox_SharedMemoryViewAddress(&memory->views.cpu_views[i],page),end-page,protection?protection:permissions[i],&previous))
                 hw_check(HRESULT_FROM_WIN32(GetLastError()),"texture protection release");
             if(!output) for(size_t restored=page;restored<end;restored+=4096)
                 memory->write_guard_protections[(restored/4096)*views+i]=0;
@@ -607,41 +711,111 @@ static void hw_release_cpu_write_range(HwMemory *memory,size_t offset,size_t byt
 
 static void hw_vertex_batch_discard(HwVertexBatch *entry)
 {
+    if(s_hw_deferred_indices.owner==entry)s_hw_deferred_indices.pending=0;
     entry->valid=0;
     for(unsigned i=0;i<entry->range_count;i++)
         hw_release_cpu_write_range(entry->ranges[i].memory,entry->ranges[i].offset,entry->ranges[i].bytes,HW_WRITE_CHECK_OWNERS);
+    s_hw_vertex_cache_payload_bytes-=entry->allocation_bytes;
     free(entry->data);memset(entry,0,sizeof *entry);
+}
+/* Remove exactly the existing cache identity before releasing its payload. */
+static void hw_vertex_batch_remove(HwVertexBatch *entry)
+{
+    if(entry->data) {
+        HwVertexBatch **link=&s_hw_vertex_buckets[entry->hash%HW_VERTEX_CACHE_SETS];
+        while(*link!=entry)link=&(*link)->next;
+        *link=entry->next;
+    }
+    hw_vertex_batch_discard(entry);
 }
 static void hw_free_vertex_batches(void)
 {
-    for(unsigned set=0;set<HW_VERTEX_CACHE_SETS;set++) for(unsigned way=0;way<HW_VERTEX_CACHE_WAYS;way++)
+    for(unsigned set=0;set<s_hw_vertex_sets_used;set++) for(unsigned way=0;way<HW_VERTEX_CACHE_WAYS;way++)
         hw_vertex_batch_discard(&s_hw_vertex_batches[set][way]);
+    s_hw_vertex_sets_used=0;
     memset(s_hw_vertex_buckets,0,sizeof s_hw_vertex_buckets);
     s_hw_vertex_batch=NULL;
 }
+static const uint8_t *hw_xyzrhw_color_uv_range(const unsigned *attributes,
+                                               unsigned attribute_count, uint32_t n);
+
+/* Retain the normal cache for static draws. Only inspect the raw format
+ * after a write invalidates a matching converted quad batch. */
+static int hw_rewritten_packed_quads(uint32_t inputs, uint32_t n)
+{
+    const uint32_t streams = (1u << 0) | (1u << 3) | (1u << 9);
+    const uint32_t current = (inputs & 0xffffu) & ~streams;
+    if (n < 16 || s_gpu.prim != NV_PRIM_QUADS || s_hw_fixed_active ||
+        (inputs & streams) != streams || !current ||
+        !d3d8_IsNativeVulkan() || nv2a_vsh_cxt_write()) return 0;
+    for (uint32_t rest = current; rest; rest &= rest - 1)
+        if (s_gpu.attr[ctz32(rest)].size) return 0;
+    static const unsigned attributes[] = {0, 3, 9};
+    return hw_xyzrhw_color_uv_range(attributes, 3, n) != NULL;
+}
+
+/* Each attribute contributes four words after the source mask. */
+static __forceinline int hw_vertex_key_matches(const uint32_t *cached,const uint32_t *key,unsigned words)
+{
+    if(cached[0]!=key[0])return 0;
+    const __m128i zero=_mm_setzero_si128();
+    __m128i differences=zero;
+    for(unsigned i=1;i<words;i+=4) {
+        const __m128i left=_mm_loadu_si128((const __m128i *)(cached+i));
+        const __m128i right=_mm_loadu_si128((const __m128i *)(key+i));
+        differences=_mm_or_si128(differences,_mm_xor_si128(left,right));
+    }
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(differences,zero))==0xffff;
+}
+
 static HwVertexBatch *hw_vertex_batch_begin(uint32_t inputs,unsigned attribute_count,int *hit)
 {
     uint32_t n=s_gpu.idx_count;
     *hit=0;
-    /* A fixed bound includes both original indices and converted row mapping.
+    /* The per-entry bound includes original indices and converted row mapping.
      * Inline inputs remain owned by their original transient command batch. */
     /* Tiny triangles/quads cost less to convert than to guard their source
      * pages; keep them in the existing uncached conversion path. */
-    if(s_gpu.inline_active || n<=4 ||
-       (uint64_t)n*(attribute_count*16u+8u)>HW_VERTEX_CACHE_ENTRY_BYTES) return NULL;
-    VertexAttr attributes[16]={0};
-    float current[16][4]={0};
-    uint32_t hash=2166136261u;
-    for(unsigned i=0;i<16;i++) if(inputs&(1u<<i)) {
-        attributes[i]=s_gpu.attr[i];
-        const uint32_t *words=(const uint32_t *)&attributes[i];
-        for(unsigned word=0;word<sizeof(VertexAttr)/4;word++) hash=(hash^words[word])*16777619u;
-        if(!attributes[i].size) {
-            memcpy(current[i],s_gpu.imm_attr[i],sizeof current[i]);
-            uint32_t bits[4];memcpy(bits,current[i],sizeof bits);
-            for(unsigned word=0;word<4;word++) hash=(hash^bits[word])*16777619u;
+    if(s_gpu.inline_active || n<=4) return NULL;
+    const uint64_t requested_bytes=(uint64_t)n*(attribute_count*16u+8u);
+    if(requested_bytes>HW_VERTEX_CACHE_ENTRY_BYTES) {
+        /* Preserve mixed-current, packed28 and non-Vulkan conversion paths. */
+        if(s_hw_fixed_active || s_hw_output_active || !d3d8_IsNativeVulkan() ||
+           requested_bytes>HW_VERTEX_CACHE_LARGE_ENTRY_BYTES) return NULL;
+        for(uint32_t active=inputs&0xffffu;active;active&=active-1) {
+            const VertexAttr *attr=&s_gpu.attr[(unsigned)ctz32(active)];
+            if(!attr->size || !attr->stride || !attr->offset) return NULL;
         }
     }
+    /* fetch_attr reads only the resolved array layout or the current register.
+     * The first word distinguishes their otherwise equal-sized payloads. */
+    uint32_t key[HW_VERTEX_CACHE_KEY_WORDS];
+    key[0]=0;
+    unsigned key_words=1;
+    for(uint32_t active=inputs&0xffffu;active;active&=active-1) {
+        unsigned i=(unsigned)ctz32(active);
+        const VertexAttr *attr=&s_gpu.attr[i];
+        if(attr->size) {
+            key[0]|=1u<<i;
+            key[key_words]=attr->offset;
+            key[key_words+1]=attr->type;
+            key[key_words+2]=attr->size;
+            key[key_words+3]=attr->stride;
+        } else {
+            memcpy(key+key_words,s_gpu.imm_attr[i],sizeof s_gpu.imm_attr[i]);
+        }
+        key_words+=4;
+    }
+    /* The first word is the array mask, followed by four words per attribute.
+     * Hash the two halves independently to shorten the per-draw dependency chain. */
+    uint32_t hash=(2166136261u^key[0])*16777619u,other=2166136261u;
+    for(unsigned word=1;word<key_words;word+=4) {
+        hash=(hash^key[word])*16777619u;
+        other=(other^key[word+1])*16777619u;
+        hash=(hash^key[word+2])*16777619u;
+        other=(other^key[word+3])*16777619u;
+    }
+    hash^=(other<<16)|(other>>16);
     hash=(hash^inputs)*16777619u;hash=(hash^n)*16777619u;
     hash=(hash^s_gpu.idx[0])*16777619u;
     hash=(hash^s_gpu.idx[n/2])*16777619u;
@@ -650,13 +824,14 @@ static HwVertexBatch *hw_vertex_batch_begin(uint32_t inputs,unsigned attribute_c
     HwVertexBatch *selected=NULL;
     for(HwVertexBatch *entry=s_hw_vertex_buckets[hash%HW_VERTEX_CACHE_SETS];entry;entry=entry->next) {
         if(entry->data && entry->hash==hash && entry->inputs==inputs && entry->count==n &&
-           !memcmp(entry->attr,attributes,sizeof attributes) && !memcmp(entry->current,current,sizeof current) && !memcmp(entry->data,s_gpu.idx,n*4)) {
+           entry->key_words==key_words && hw_vertex_key_matches(entry->key,key,key_words) && !memcmp(entry->data,s_gpu.idx,n*4)) {
             entry->used=++s_hw_vertex_cache_clock;
             if(entry->valid) {
                 s_hw_program_vertex_count=entry->vertices;
                 s_gpu.vertices_reused+=n-entry->vertices;
                 ++s_hw_vertex_cache_hits;*hit=1;return entry;
             }
+            if (hw_rewritten_packed_quads(inputs,n)) return NULL;
             for(unsigned i=0;i<entry->range_count;i++)
                 hw_guard_cpu_write_range(entry->ranges[i].memory,entry->ranges[i].offset,entry->ranges[i].bytes);
             ++s_hw_vertex_cache_misses;return entry;
@@ -666,33 +841,32 @@ static HwVertexBatch *hw_vertex_batch_begin(uint32_t inputs,unsigned attribute_c
         HwVertexBatch *entry=&s_hw_vertex_batches[set][way];
         if(!selected || entry->used<selected->used) {
             selected=entry;
-            if(!entry->used) goto vertex_batch_selected;
+            if(!entry->used) {
+                if(set>=s_hw_vertex_sets_used)s_hw_vertex_sets_used=set+1;
+                goto vertex_batch_selected;
+            }
         }
     }
 vertex_batch_selected:
-    if(selected->data) {
-        HwVertexBatch **link=&s_hw_vertex_buckets[selected->hash%HW_VERTEX_CACHE_SETS];
-        while(*link!=selected)link=&(*link)->next;
-        *link=selected->next;
-    }
-    hw_vertex_batch_discard(selected);
+    hw_vertex_batch_remove(selected);
+    const size_t allocation_bytes=(size_t)n*(attribute_count*16u+8u);
     uint32_t first=s_gpu.idx[0],last=first;
     for(uint32_t i=1;i<n;i++) {
         if(s_gpu.idx[i]<first)first=s_gpu.idx[i];
         if(s_gpu.idx[i]>last)last=s_gpu.idx[i];
     }
     for(unsigned i=0;i<16;i++) if(inputs&(1u<<i)) {
-        const VertexAttr *attr=&attributes[i];
+        const VertexAttr *attr=&s_gpu.attr[i];
         if(!attr->size || !attr->stride || !attr->offset) continue;
         /* Guard a conservative four-component span; fetch_attr remains the
          * only format decoder and continues to read the original CPU view. */
         size_t at=(size_t)attr->offset+(size_t)first*attr->stride;
         size_t bytes=(size_t)(last-first)*attr->stride+16;
-        XboxSharedMemoryViews views;
+        XboxSharedMemoryRange views;
         if(!xbox_GetSharedMemoryViews((uint8_t *)g_xbox_mem_offset+at,bytes,&views)) {
             hw_vertex_batch_discard(selected);return NULL;
         }
-        HwMemory *memory=hw_memory(&views);
+        HwMemory *memory=hw_memory(views.memory);
         unsigned range;
         for(range=0;range<selected->range_count;range++) {
             HwVertexRange *current=&selected->ranges[range];
@@ -705,12 +879,23 @@ vertex_batch_selected:
         }
         if(range==selected->range_count) selected->ranges[selected->range_count++]=(HwVertexRange){memory,views.offset,bytes};
     }
+    /* Keep the original total payload budget while allowing larger entries.
+     * Reclaim through the same global LRU, bucket links and write guards. */
+    while(s_hw_vertex_cache_payload_bytes+allocation_bytes>HW_VERTEX_CACHE_PAYLOAD_BYTES) {
+        HwVertexBatch *oldest=NULL;
+        for(unsigned set=0;set<s_hw_vertex_sets_used;set++) for(unsigned way=0;way<HW_VERTEX_CACHE_WAYS;way++) {
+            HwVertexBatch *entry=&s_hw_vertex_batches[set][way];
+            if(entry->data && (!oldest || entry->used<oldest->used))oldest=entry;
+        }
+        hw_vertex_batch_remove(oldest);
+    }
     for(unsigned i=0;i<selected->range_count;i++)
         hw_guard_cpu_write_range(selected->ranges[i].memory,selected->ranges[i].offset,selected->ranges[i].bytes);
-    selected->data=malloc((size_t)n*(attribute_count*16u+8u));
+    selected->data=malloc(allocation_bytes);
     if(!selected->data) hw_check(E_OUTOFMEMORY,"vertex conversion cache");
-    memcpy(selected->attr,attributes,sizeof attributes);
-    memcpy(selected->current,current,sizeof current);
+    selected->allocation_bytes=allocation_bytes;
+    s_hw_vertex_cache_payload_bytes+=allocation_bytes;
+    memcpy(selected->key,key,key_words*sizeof *key);selected->key_words=key_words;
     selected->inputs=inputs;selected->count=n;selected->hash=hash;
     selected->used=++s_hw_vertex_cache_clock;
     memcpy(selected->data,s_gpu.idx,n*4);
@@ -723,10 +908,11 @@ static void hw_vertex_batch_end(HwVertexBatch *entry,unsigned attribute_count)
     if(!entry) return;
     entry->upload_generation=0;
     entry->vertices=s_hw_program_vertex_count;entry->bytes=entry->vertices*attribute_count*16u;
-    memcpy(entry->data+entry->count*4,s_hw_program_vertex_rows,entry->count*4);
-    memcpy(entry->data+entry->count*8,s_hw_program_upload.vertex,entry->bytes);
-    for(unsigned i=0;i<entry->range_count;i++)
-        hw_guard_cpu_write_range(entry->ranges[i].memory,entry->ranges[i].offset,entry->ranges[i].bytes);
+    for(unsigned i=0;i<entry->range_count;i++) {
+        const HwVertexRange *range=&entry->ranges[i];
+        hw_guard_cpu_write_range(range->memory,range->offset,range->bytes);
+        hw_cache_range_became_valid(range->memory,range->offset,range->bytes);
+    }
     entry->valid=1;
 }
 
@@ -773,7 +959,8 @@ static unsigned hw_preserve_cpu_write(HwMemory *memory,size_t offset,size_t byte
 enum HwCompletionMode {
     HW_COMPLETION_POLL,
     HW_COMPLETION_WAIT,
-    HW_COMPLETION_RETIRE_READY
+    HW_COMPLETION_RETIRE_READY,
+    HW_COMPLETION_WAIT_IDLE
 };
 static void hw_collect_queries_locked(enum HwCompletionMode mode);
 static void hw_upload_native_color(HwColor *color)
@@ -823,6 +1010,7 @@ static void hw_clear_color_image(HwColor *color)
 }
 static void hw_upload_color(HwColor *color,uint32_t cleared_channels)
 {
+    hw_preserve_vk_front(color);
     ClearBounds bounds=clear_bounds();
     if((cleared_channels&NV097_CLEAR_COLOR_MASK)==NV097_CLEAR_COLOR_MASK &&
        !bounds.x0 && !bounds.y0 && bounds.x1==color->width && bounds.y1==color->height) {
@@ -846,6 +1034,7 @@ static void hw_resolve_color(HwColor *color)
 static void hw_write_color_pixels(HwColor *color,const void *pixels,size_t pitch)
 {
     const RECT *bounds=&color->dirty_bounds;
+    xbox_RetireNativeCodeSharedRange(&color->memory->views,color->memory_offset,hw_color_bytes(color));
     uint8_t *mem=color->memory->host_view+color->memory_offset;
     const size_t row_bytes=(size_t)(bounds->right-bounds->left)*color->bpp;
     const size_t rows=(size_t)(bounds->bottom-bounds->top);
@@ -954,7 +1143,7 @@ static void hw_publish_all_locked(void)
     int output_pending=hw_pending_output(NULL,0,0);
     if(output_pending) hw_collect_queries_locked(HW_COMPLETION_WAIT);
     /* Readbacks below do not append memory outputs under this lock. */
-    enum HwProtectMode protection_mode=output_pending && s_hw_query_count?
+    enum HwProtectMode protection_mode=output_pending && nv2a_pb_completion_count()?
                                        HW_PROTECT_NORMAL:HW_PROTECT_OUTPUT_CLEAR;
     int protection_needed=output_pending;
     NvkImageRead reads[NVK_COLOR_READ_COUNT];
@@ -1019,14 +1208,11 @@ static void hw_cpu_write_begin(uint32_t address,size_t bytes,int overwrite)
     if(!s_hw_initialized) return;
     hw_enter();
     if(hw_pending_output(NULL,0,0))hw_collect_queries_locked(HW_COMPLETION_WAIT);
-    uintptr_t p=(uintptr_t)xbox_GetMemoryOffset()+address;
-    for(HwMemory *m=s_hw_memories;m;m=m->next) for(unsigned i=0;i<m->views.view_count;i++) {
-        uintptr_t b=(uintptr_t)m->views.cpu_views[i];
-        if(p>=b && p-b<m->views.view_size && bytes<=m->views.view_size-(p-b)) {
-            size_t offset=p-b;
-            hw_preserve_cpu_write(m,offset,bytes,overwrite,0);
-            hw_mark_cpu_write(m,offset,bytes,NULL,0,HW_PROTECT_NORMAL);hw_leave();return;
-        }
+    size_t offset;
+    HwMemory *m=hw_find_cpu_view((uintptr_t)xbox_GetMemoryOffset()+address,bytes,&offset,NULL);
+    if(m) {
+        hw_preserve_cpu_write(m,offset,bytes,overwrite,0);
+        hw_mark_cpu_write(m,offset,bytes,NULL,0,HW_PROTECT_NORMAL);
     }
     hw_leave();
 }
@@ -1034,45 +1220,79 @@ int nv2a_pb_host_write_begin(void *address,size_t bytes)
 {
     if(!s_hw_initialized || !bytes) return 0;
     hw_enter();
-    uintptr_t p=(uintptr_t)address;
-    for(HwMemory *m=s_hw_memories;m;m=m->next) for(unsigned i=0;i<m->views.view_count;i++) {
-        uintptr_t b=(uintptr_t)m->views.cpu_views[i];
-        if(p>=b && p-b<m->views.view_size && bytes<=m->views.view_size-(p-b)) {
-            size_t lo=(p-b)&~(size_t)4095,hi=(p-b+bytes+4095)&~(size_t)4095;
-            int pending=hw_pending_output(m,lo,hi-lo);
-            if(pending)hw_collect_queries_locked(HW_COMPLETION_WAIT);
-            /* Host reads may be short or fail: preserve every dirty owner on
-             * pages made writable, without publishing unrelated surfaces.
-             * Preservation adds no outputs while this lock is held. */
-            unsigned surfaces=hw_preserve_cpu_write(m,p-b,bytes,0,1);
-            /* A completed wait can drain the queue. An unready Vulkan
-             * visibility query can still leave pending entries. */
-            int output_pending=pending && s_hw_query_count;
-            enum HwWriteRangeOwners owners=HW_WRITE_CHECK_OWNERS;
-            if(!output_pending)owners=surfaces?HW_WRITE_OUTPUT_CLEAR:HW_WRITE_OWNER_FREE;
-            hw_release_cpu_write_range(m,p-b,bytes,owners);
-            if(!surfaces)return 1;
-            /* Guard release invalidated the entire page span. Later marks use
-             * that span or a subset, so the output check also remains valid. */
-            enum HwProtectMode mode=HW_PROTECT_CACHE_INVALIDATED;
-            if(!output_pending)mode|=HW_PROTECT_OUTPUT_CLEAR;
-            if(surfaces&HW_CPU_WRITE_DEPTH) {
-                /* The full-span mark already covers every colour and depth
-                 * owner that the per-colour page intersections could mark. */
-                hw_mark_cpu_write(m,lo,hi-lo,NULL,0,mode);
-                return 1;
-            }
-            for(HwColor *c=s_hw_colors;c;c=c->next) if(c->memory==m && hw_ranges_overlap(lo,hi-lo,c->memory_offset,hw_color_bytes(c))) {
-                size_t color_lo=c->memory_offset&~(size_t)4095,color_hi=(c->memory_offset+hw_color_bytes(c)+4095)&~(size_t)4095;
-                size_t begin=lo>color_lo?lo:color_lo,end=hi<color_hi?hi:color_hi;
-                hw_mark_cpu_write(m,begin,end-begin,NULL,0,mode);
-            }
-            return 1;
-        }
+    size_t offset;
+    HwMemory *m=hw_find_cpu_view((uintptr_t)address,bytes,&offset,NULL);
+    if(!m) {hw_leave();return 0;}
+    size_t lo=(offset)&~(size_t)4095,hi=(offset+bytes+4095)&~(size_t)4095;
+    int pending=hw_pending_output(m,lo,hi-lo);
+    if(pending)hw_collect_queries_locked(HW_COMPLETION_WAIT);
+    /* Host reads may be short or fail: preserve every dirty owner on
+     * pages made writable, without publishing unrelated surfaces.
+     * Preservation adds no outputs while this lock is held. */
+    unsigned surfaces=hw_preserve_cpu_write(m,offset,bytes,0,1);
+    /* A completed wait can drain the queue. An unready Vulkan
+     * visibility query can still leave pending entries. */
+    int output_pending=pending && nv2a_pb_completion_count();
+    enum HwWriteRangeOwners owners=HW_WRITE_CHECK_OWNERS;
+    if(!output_pending)owners=surfaces?HW_WRITE_OUTPUT_CLEAR:HW_WRITE_OWNER_FREE;
+    hw_release_cpu_write_range(m,offset,bytes,owners);
+    if(!surfaces)return 1;
+    /* Guard release invalidated the entire page span. Later marks use
+     * that span or a subset, so the output check also remains valid. */
+    enum HwProtectMode mode=HW_PROTECT_CACHE_INVALIDATED;
+    if(!output_pending)mode|=HW_PROTECT_OUTPUT_CLEAR;
+    if(surfaces&HW_CPU_WRITE_DEPTH) {
+        /* The full-span mark already covers every colour and depth
+         * owner that the per-colour page intersections could mark. */
+        hw_mark_cpu_write(m,lo,hi-lo,NULL,0,mode);
+        return 1;
     }
-    hw_leave();return 0;
+    for(HwColor *c=s_hw_colors;c;c=c->next) if(c->memory==m && hw_ranges_overlap(lo,hi-lo,c->memory_offset,hw_color_bytes(c))) {
+        size_t color_lo=c->memory_offset&~(size_t)4095,color_hi=(c->memory_offset+hw_color_bytes(c)+4095)&~(size_t)4095;
+        size_t begin=lo>color_lo?lo:color_lo,end=hi<color_hi?hi:color_hi;
+        hw_mark_cpu_write(m,begin,end-begin,NULL,0,mode);
+    }
+    return 1;
 }
 void nv2a_pb_host_write_end(int held) { if(held) hw_leave(); }
+/* A write invalidates the entire cached movie texture. Release its
+ * owned guards together only while every page is exclusive to that texture. */
+static void hw_expand_yuy2_write_span(HwMemory *memory,size_t fault,
+                                      size_t *offset,size_t *bytes)
+{
+    HwTexture *t=s_hw_valid_textures;
+    if(!t)return;
+    const Texture *source=&t->identity;
+    if(t->memory!=memory || !t->content_valid || !source->valid || source->color!=D3DFMT_YUY2 ||
+       source->cube || texture_volume(source) || source->levels>1 ||
+       tex_size_from_format(source->color) || !source->pitch || !source->height ||
+       t->palette_memory || !t->raw_size || t->raw_size!=tex_face_stride(source) ||
+       t->memory_offset>memory->views.section_size ||
+       t->raw_size>memory->views.section_size-t->memory_offset ||
+       fault<t->memory_offset || fault-t->memory_offset>=t->raw_size)return;
+    const size_t lo=t->memory_offset&~(size_t)4095;
+    const size_t hi=(t->memory_offset+t->raw_size+4095)&~(size_t)4095;
+    for(HwColor *c=s_hw_colors;c;c=c->next)
+        if(c->memory==memory && hw_ranges_overlap(lo,hi-lo,c->memory_offset,hw_color_bytes(c)))return;
+    for(HwDepth *d=s_hw_depths;d;d=d->next)
+        if(d->memory==memory && hw_ranges_overlap(lo,hi-lo,d->memory_offset,hw_depth_bytes(d)))return;
+    if(hw_pending_output(memory,lo,hi-lo))return;
+    /* Do not discard still-valid unrelated content merely to expand the
+     * guard release. These are the original cache identities and ranges. */
+    for(HwTexture *other=t->valid_next;other;other=other->valid_next)
+        if((other->memory==memory && hw_ranges_overlap(lo,hi-lo,other->memory_offset,other->raw_size)) ||
+           (other->palette_memory==memory && hw_ranges_overlap(lo,hi-lo,other->palette_offset,sizeof other->palette)))return;
+    for(unsigned set=0;set<s_hw_vertex_sets_used;set++)for(unsigned way=0;way<HW_VERTEX_CACHE_WAYS;way++) {
+        const HwVertexBatch *entry=&s_hw_vertex_batches[set][way];
+        if(!entry->valid)continue;
+        for(unsigned i=0;i<entry->range_count;i++) {
+            const HwVertexRange *range=&entry->ranges[i];
+            if(range->memory==memory && hw_ranges_overlap(lo,hi-lo,range->offset,range->bytes))return;
+        }
+    }
+    *offset=t->memory_offset;*bytes=t->raw_size;
+}
+
 int nv2a_pb_handle_memory_fault(uintptr_t address,int is_write)
 {
     hw_enter();
@@ -1095,7 +1315,7 @@ int nv2a_pb_handle_memory_fault(uintptr_t address,int is_write)
         if(offset>=lo && offset<hi) {depth_owner=1;break;}
     }
     int output_owner=0;
-    size_t query_count=(size_t)s_hw_query_count;
+    size_t query_count=(size_t)nv2a_pb_completion_count();
     if(!owner && !depth_owner) for(size_t n=0;n<query_count;n++) {
         HwQuery *q=&s_hw_queries[n];if(q->memory!=memory) continue;
         size_t lo=q->offset&~(size_t)4095,hi=(q->offset+4+4095)&~(size_t)4095;
@@ -1133,7 +1353,11 @@ int nv2a_pb_handle_memory_fault(uintptr_t address,int is_write)
         } else hw_publish_all_locked();
     } else if(!texture_fault) hw_collect_queries_locked(HW_COMPLETION_WAIT);
     if(is_write) {
-        if(texture_fault) hw_release_cpu_write_range(memory,offset&~(size_t)4095,4096,HW_WRITE_OWNER_FREE);
+        if(texture_fault) {
+            size_t release_offset=offset&~(size_t)4095,release_bytes=4096;
+            hw_expand_yuy2_write_span(memory,offset,&release_offset,&release_bytes);
+            hw_release_cpu_write_range(memory,release_offset,release_bytes,HW_WRITE_OWNER_FREE);
+        }
         else hw_mark_cpu_write(memory,write_offset,write_bytes,NULL,0,HW_PROTECT_NORMAL);
         ++s_gpu.hardware_cpu_write_faults;
     } else ++s_gpu.hardware_cpu_read_faults;
@@ -1147,6 +1371,7 @@ void nv2a_pb_release_memory_views(void)
     hw_free_textures();
     for(HwColor *c=s_hw_colors;c;) {
         HwColor *next=c->next;if(c->height) hw_protect(c->memory,c->memory_offset,hw_color_bytes(c),PAGE_READWRITE,HW_PROTECT_NORMAL);
+        hw_preserve_vk_front(c);
         if(c->native_host)nvk_image_destroy(c->native_host);
         if(c->native_surface)nvk_image_destroy(c->native_surface);
         if(c->host_surface)c->host_surface->lpVtbl->Release(c->host_surface);
@@ -1156,7 +1381,7 @@ void nv2a_pb_release_memory_views(void)
     for(HwDepth *d=s_hw_depths;d;d=d->next){d->dirty=0;d->upload_needed=1;hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_READWRITE,HW_PROTECT_NORMAL);}
     hw_free_depths(s_hw_depths);s_hw_depths=NULL;
     for(HwMemory *m=s_hw_memories;m;) { HwMemory *next=m->next;
-        hw_release_cpu_write_range(m,0,m->views.view_size,HW_WRITE_CHECK_OWNERS);
+        hw_release_cpu_write_range(m,0,m->views.section_size,HW_WRITE_CHECK_OWNERS);
         UnmapViewOfFile(m->host_view);free(m->write_guard_protections);free(m);m=next;
     }
     s_hw_memories=NULL;
@@ -1165,6 +1390,33 @@ void nv2a_pb_release_memory_views(void)
     if(s_hw_clear_rs) { ID3D11RasterizerState_Release(s_hw_clear_rs);s_hw_clear_rs=NULL; }
     for(unsigned i=0;i<4;i++) if(s_hw_clear_ds[i]) { ID3D11DepthStencilState_Release(s_hw_clear_ds[i]);s_hw_clear_ds[i]=NULL; }
     hw_leave();
+}
+static void hw_create_color_image(HwColor *color,uint32_t width,uint32_t height)
+{
+    if(color->host_surface) {
+        color->host_surface->lpVtbl->Release(color->host_surface);
+        color->host_surface=NULL;
+    }
+    if(color->surface) color->surface->lpVtbl->Release(color->surface);
+    color->width=width;color->height=height;
+    if(color->memory_offset>color->memory->views.section_size || hw_color_bytes(color)>color->memory->views.section_size-color->memory_offset) hw_check(E_INVALIDARG,"physical colour shared extent");
+    unsigned scale=d3d8_RenderScale();
+    if(d3d8_IsNativeVulkan()) {
+        hw_preserve_vk_front(color);
+        nvk_image_destroy(color->native_host);nvk_image_destroy(color->native_surface);
+        color->native_host=NULL;
+        color->native_surface=hw_vk_image(nvk_image_create(width,height,1,VK_FORMAT_B8G8R8A8_UNORM,0),"physical render target");
+        if(scale>1)color->native_host=hw_vk_image(nvk_image_create(width*scale,height*scale,1,VK_FORMAT_B8G8R8A8_UNORM,0),"scaled render target");
+    } else {
+        IDirect3DDevice8 *device=d3d8_GetDevice();
+        hw_check(device->lpVtbl->CreateRenderTarget(device,width,height,D3DFMT_LIN_A8R8G8B8,D3DMULTISAMPLE_NONE,TRUE,&color->surface),"physical render target");
+        if(scale>1) {
+            if(width>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION/scale || height>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION/scale)hw_check(E_INVALIDARG,"scaled colour extent");
+            hw_check(device->lpVtbl->CreateRenderTarget(device,width*scale,height*scale,D3DFMT_LIN_A8R8G8B8,D3DMULTISAMPLE_NONE,TRUE,&color->host_surface),"scaled render target");
+            fprintf(stderr,"[GPU RESOLUTION] colour %08X guest=%ux%u host=%ux%u\n",color->address,width,height,width*scale,height*scale);
+        }
+    }
+    color->upload_needed=1;
 }
 static HwColor *hw_color_target_with_clear(const ClearBounds *overwrite)
 {
@@ -1182,14 +1434,25 @@ static HwColor *hw_color_target_with_clear(const ClearBounds *overwrite)
     HwColor *color;
     for(color=s_hw_colors;color;color=color->next) if(color->address==address && color->pitch==pitch) break;
     if(!color) {
-        XboxSharedMemoryViews views;
+        XboxSharedMemoryRange views;
         if(!xbox_GetSharedMemoryViews((uint8_t *)xbox_GetMemoryOffset()+address,(size_t)height*pitch,&views)) hw_check(E_NOTIMPL,"physical colour shared views");
-        HwMemory *memory=hw_memory(&views);
+        HwMemory *memory=hw_memory(views.memory);
         for(color=s_hw_colors;color;color=color->next) if(color->memory==memory && color->memory_offset==views.offset && color->pitch==pitch) break;
         if(!color) {
-            hw_publish_all_locked();color=(HwColor *)calloc(1,sizeof *color);if(!color) hw_check(E_OUTOFMEMORY,"colour identity allocation");
+            /* A fresh image on private pages consumes no pixels from other owners.
+             * Keep their GPU contents and CPU protections until a real consumer. */
+            const int private_pages=!hw_pending_output(NULL,0,0) &&
+                hw_surface_pages_private(memory,views.offset,(size_t)height*pitch,NULL);
+            if(!private_pages)hw_publish_all_locked();
+            color=(HwColor *)calloc(1,sizeof *color);
+            if(!color)hw_check(E_OUTOFMEMORY,"colour identity allocation");
             color->address=address;color->pitch=pitch;color->bpp=bpp;color->memory=memory;color->memory_offset=views.offset;color->upload_needed=1;
             color->next=s_hw_colors;s_hw_colors=color;
+            if(private_pages) {
+                color->format=s_gpu.format;
+                hw_create_color_image(color,width,height);
+                return color;
+            }
         }
     }
     if(hw_pending_output(color->memory,color->memory_offset,(size_t)height*pitch)) hw_collect_queries_locked(HW_COMPLETION_WAIT);
@@ -1220,26 +1483,8 @@ static HwColor *hw_color_target_with_clear(const ClearBounds *overwrite)
     if(!isolated_layout)
         for(HwColor *other=s_hw_colors;other;other=other->next) if(other!=color && other->memory==color->memory && other->dirty && hw_ranges_overlap(other->memory_offset,hw_color_bytes(other),color->memory_offset,(size_t)height*pitch)) { hw_publish_all_locked();break; }
     if(color->height<height || color->width!=width) {
-        hw_publish_all_locked();if(color->host_surface){color->host_surface->lpVtbl->Release(color->host_surface);color->host_surface=NULL;}
-        if(color->surface) color->surface->lpVtbl->Release(color->surface);
-        color->width=width;color->height=height;
-        if(color->memory_offset>color->memory->views.view_size || hw_color_bytes(color)>color->memory->views.view_size-color->memory_offset) hw_check(E_INVALIDARG,"physical colour shared extent");
-        unsigned scale=d3d8_RenderScale();
-        if(d3d8_IsNativeVulkan()) {
-            nvk_image_destroy(color->native_host);nvk_image_destroy(color->native_surface);
-            color->native_host=NULL;
-            color->native_surface=hw_vk_image(nvk_image_create(width,height,1,VK_FORMAT_B8G8R8A8_UNORM,0),"physical render target");
-            if(scale>1)color->native_host=hw_vk_image(nvk_image_create(width*scale,height*scale,1,VK_FORMAT_B8G8R8A8_UNORM,0),"scaled render target");
-        } else {
-        IDirect3DDevice8 *device=d3d8_GetDevice();
-        hw_check(device->lpVtbl->CreateRenderTarget(device,width,height,D3DFMT_LIN_A8R8G8B8,D3DMULTISAMPLE_NONE,TRUE,&color->surface),"physical render target");
-        if(scale>1) {
-            if(width>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION/scale || height>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION/scale)hw_check(E_INVALIDARG,"scaled colour extent");
-            hw_check(device->lpVtbl->CreateRenderTarget(device,width*scale,height*scale,D3DFMT_LIN_A8R8G8B8,D3DMULTISAMPLE_NONE,TRUE,&color->host_surface),"scaled render target");
-            fprintf(stderr,"[GPU RESOLUTION] colour %08X guest=%ux%u host=%ux%u\n",address,width,height,width*scale,height*scale);
-        }
-        }
-        color->upload_needed=1;
+        hw_publish_all_locked();
+        hw_create_color_image(color,width,height);
     }
     return color;
 }
@@ -1277,13 +1522,12 @@ static void hw_complete_commands(void)
 /* The finished image belongs to the existing context. The window never takes
  * PFIFO while holding this context lock, or accesses guest render state. */
 static IDirect3DSurface8 *s_hw_front;
-static NvkImage *s_hw_vk_front;
-static unsigned s_hw_vk_front_width,s_hw_vk_front_height;
 static int s_hw_native_present;
 static void hw_front_size(unsigned width,unsigned height)
 {
     if(d3d8_IsNativeVulkan()) {
         if(s_hw_vk_front && width==s_hw_vk_front_width && height==s_hw_vk_front_height)return;
+        s_hw_vk_front_source=NULL;
         nvk_image_destroy(s_hw_vk_front);s_hw_vk_front=NULL;
         s_hw_vk_front_width=width;s_hw_vk_front_height=height;
         if(width && height)s_hw_vk_front=hw_vk_image(nvk_image_create(width,height,1,VK_FORMAT_B8G8R8A8_UNORM,0),"finished display surface");
@@ -1301,13 +1545,13 @@ static void hw_front_size(unsigned width,unsigned height)
 static void hw_finish_native_frame(uint32_t address,uint32_t pitch)
 {
     hw_enter();
-    XboxSharedMemoryViews views;
+    XboxSharedMemoryRange views;
     unsigned scale=d3d8_RenderScale(),width=d3d8_GetBackbufferWidth(),height=d3d8_GetBackbufferHeight();
     if(!xbox_GetSharedMemoryViews((uint8_t *)xbox_GetMemoryOffset()+address,(size_t)height*pitch,&views))
         hw_check(E_INVALIDARG,"finished display identity");
     HwColor *color;
     for(color=s_hw_colors;color;color=color->next)
-        if(color->memory->views.section==views.section && color->memory_offset==views.offset && color->pitch==pitch)break;
+        if(color->memory->views.section==views.memory->section && color->memory_offset==views.offset && color->pitch==pitch)break;
     if(!color || color->width<width || color->height<height) {
         fprintf(stderr,"[DISPLAY] address=%08X pitch=%u expected=%ux%u actual=%ux%u\n",address,pitch,width,height,color?color->width:0,color?color->height:0);
         hw_check(E_INVALIDARG,"finished display owner");
@@ -1316,26 +1560,39 @@ static void hw_finish_native_frame(uint32_t address,uint32_t pitch)
     hw_front_size(width*scale,height*scale);
     int native_vulkan=d3d8_IsNativeVulkan();
     if(native_vulkan) {
-        int32_t bounds[4]={0,0,width*scale,height*scale};
-        hw_vk_check(nvk_image_copy_rect(hw_vk_render(color),s_hw_vk_front,bounds,bounds,0),"finished display copy");
+        NvkImage *image=hw_vk_render(color);
+        if(color->width==width && color->height==height) {
+            s_hw_vk_front_source=image;
+        } else {
+            int32_t bounds[4]={0,0,width*scale,height*scale};
+            hw_vk_check(nvk_image_copy_rect(image,s_hw_vk_front,bounds,bounds,0),"finished display copy");
+            s_hw_vk_front_source=NULL;
+        }
     } else {
     D3D11_BOX box={0,0,0,width*scale,height*scale,1};
     ID3D11DeviceContext_CopySubresourceRegion(d3d8_GetD3D11Context(),
         (ID3D11Resource *)((D3D8Surface *)s_hw_front)->d3d11_texture,0,0,0,0,
         (ID3D11Resource *)((D3D8Surface *)hw_render_surface(color))->d3d11_texture,0,&box);
     }
-    /* Preserve the original flip's real GPU completion before acknowledgement.
-     * RAM publication remains demand driven by the existing memory guards. */
-    hw_complete_commands_locked();
-    /* The completed Vulkan fence already covers the queued output serials. */
-    hw_collect_queries_locked(native_vulkan?HW_COMPLETION_POLL:HW_COMPLETION_WAIT);hw_leave();
+    if(native_vulkan && !smt9_scan_request_snapshot()) {
+        /* Presentation and front-image preservation run in order on this
+         * Vulkan queue. CPU reads and checkpoints synchronize at their own
+         * publication boundaries. */
+        uint64_t serial=nvk_fence();
+        hw_vk_check(nvk_submit()>=serial,"finished display submission");
+    } else {
+        hw_complete_commands_locked();
+        hw_collect_queries_locked(native_vulkan?HW_COMPLETION_POLL:HW_COMPLETION_WAIT);
+    }
+    hw_leave();
 }
 static int hw_display_native(void *window,unsigned width,unsigned height,const int32_t bounds[4])
 {
     if(!width || !height)return 0;
     hw_context_enter();
-    if(s_hw_vk_front) {
-        int result=nvk_window_present(window,s_hw_vk_front,width,height,bounds,d3d8_DisplayVSync());
+    NvkImage *image=hw_finished_vk_image();
+    if(image) {
+        int result=nvk_window_present(window,image,width,height,bounds,d3d8_DisplayVSync());
         hw_vk_check(result,"native window present");
         LeaveCriticalSection(&s_hw_lock);return result==1;
     }
@@ -1354,10 +1611,11 @@ static int hw_display_native(void *window,unsigned width,unsigned height,const i
 static int hw_capture_native(void)
 {
     hw_context_enter();
-    if(s_hw_vk_front) {
+    NvkImage *image=hw_finished_vk_image();
+    if(image) {
         uint32_t *pixels=malloc((size_t)s_hw_vk_front_width*s_hw_vk_front_height*4);
         if(!pixels)hw_check(E_OUTOFMEMORY,"finished capture pixels");
-        hw_vk_check(nvk_image_read(s_hw_vk_front,pixels,s_hw_vk_front_width*4),"finished display capture");
+        hw_vk_check(nvk_image_read(image,pixels,s_hw_vk_front_width*4),"finished display capture");
         xbox_FramebufferWindowPresentHost(pixels,s_hw_vk_front_width*4,s_hw_vk_front_width,s_hw_vk_front_height);free(pixels);
     } else if(s_hw_front) {
         D3D8Surface *front=(D3D8Surface *)s_hw_front;D3DLOCKED_RECT pixels;
@@ -1372,6 +1630,7 @@ static int hw_restore_native(const uint32_t *pixels,unsigned width,unsigned heig
     hw_context_enter();
     if(pixels)hw_initialize();
     hw_front_size(pixels?width:0,pixels?height:0);
+    s_hw_vk_front_source=NULL;
     if(pixels && s_hw_vk_front)hw_vk_check(nvk_image_upload(s_hw_vk_front,pixels,width*4),"finished display restore");
     else if(pixels)ID3D11DeviceContext_UpdateSubresource(d3d8_GetD3D11Context(),
         (ID3D11Resource *)((D3D8Surface *)s_hw_front)->d3d11_texture,0,NULL,pixels,width*4,0);
@@ -1385,31 +1644,42 @@ static void hw_close_native(void)
     hw_front_size(0,0);
     LeaveCriticalSection(&s_hw_lock);
 }
+static void hw_save_native_cache(void)
+{
+    if(d3d8_IsNativeVulkan())nvk_save_pipeline_cache();
+}
 const FramebufferNativeRenderer *nv2a_pb_native_renderer(void)
 {
-    static const FramebufferNativeRenderer renderer={hw_display_native,hw_capture_native,hw_restore_native,hw_close_native};
+    static const FramebufferNativeRenderer renderer={hw_display_native,hw_capture_native,hw_restore_native,hw_close_native,hw_save_native_cache};
+    xbox_GraphicsCacheSave=hw_save_native_cache;
     s_hw_native_present=hw_enabled() && getenv("RECOMP_FB_WINDOW") && !getenv("RECOMP_FB_VA");
     return s_hw_native_present?&renderer:NULL;
+}
+static int hw_create_depth_image(HwDepth *d,const void *pixels)
+{
+    ID3D11Device *device=d3d8_GetD3D11Device();ID3D11DeviceContext *ctx=d3d8_GetD3D11Context();
+    unsigned scale=d3d8_RenderScale(),width=d->width*scale,height=d->height*scale;
+    D3D11_TEXTURE2D_DESC desc={0};desc.Width=width;desc.Height=height;desc.MipLevels=desc.ArraySize=1;
+    desc.SampleDesc.Count=1;desc.Format=DXGI_FORMAT_D32_FLOAT_S8X24_UINT;desc.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+    ID3D11Texture2D *texture=NULL;ID3D11DepthStencilView *view=NULL;
+    D3D11_SUBRESOURCE_DATA data={pixels,width*8,0};
+    HRESULT hr=ID3D11Device_CreateTexture2D(device,&desc,pixels?&data:NULL,&texture);
+    if(SUCCEEDED(hr))hr=ID3D11Device_CreateDepthStencilView(device,(ID3D11Resource *)texture,NULL,&view);
+    if(FAILED(hr)){if(texture)ID3D11Texture2D_Release(texture);return 0;}
+    ID3D11DeviceContext_OMSetRenderTargets(ctx,0,NULL,NULL);
+    if(d->view)ID3D11DepthStencilView_Release(d->view);if(d->texture)ID3D11Texture2D_Release(d->texture);
+    d->texture=texture;d->view=view;return 1;
 }
 /* Transfer the existing native depth image, never a second depth cache. */
 static int hw_depth_transfer(HwDepth *d,void *pixels,int upload,unsigned read_step)
 {
     if(!read_step || (upload && read_step!=1) || (d->width*d3d8_RenderScale())%read_step || (d->height*d3d8_RenderScale())%read_step)hw_check(E_INVALIDARG,"depth sampling step");
     if(d->native)return nvk_depth_transfer(d->native,pixels,upload,read_step);
+    if(upload)return hw_create_depth_image(d,pixels);
     ID3D11Device *device=d3d8_GetD3D11Device();ID3D11DeviceContext *ctx=d3d8_GetD3D11Context();
     unsigned scale=d3d8_RenderScale(),width=d->width*scale,height=d->height*scale;
     D3D11_TEXTURE2D_DESC desc={0};desc.Width=width;desc.Height=height;desc.MipLevels=desc.ArraySize=1;
-    desc.SampleDesc.Count=1;desc.Format=DXGI_FORMAT_D32_FLOAT_S8X24_UINT;desc.BindFlags=D3D11_BIND_DEPTH_STENCIL;
-    if(upload) {
-        ID3D11Texture2D *texture=NULL;ID3D11DepthStencilView *view=NULL;
-        D3D11_SUBRESOURCE_DATA data={pixels,width*8,0};
-        HRESULT hr=ID3D11Device_CreateTexture2D(device,&desc,&data,&texture);
-        if(SUCCEEDED(hr))hr=ID3D11Device_CreateDepthStencilView(device,(ID3D11Resource *)texture,NULL,&view);
-        if(FAILED(hr)){if(texture)ID3D11Texture2D_Release(texture);return 0;}
-        ID3D11DeviceContext_OMSetRenderTargets(ctx,0,NULL,NULL);
-        if(d->view)ID3D11DepthStencilView_Release(d->view);if(d->texture)ID3D11Texture2D_Release(d->texture);
-        d->texture=texture;d->view=view;return 1;
-    }
+    desc.SampleDesc.Count=1;
     desc.Format=DXGI_FORMAT_R32G8X24_TYPELESS;desc.BindFlags=0;desc.Usage=D3D11_USAGE_STAGING;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
     ID3D11Texture2D *staging=NULL;HRESULT hr=ID3D11Device_CreateTexture2D(device,&desc,NULL,&staging);if(FAILED(hr))return 0;
     ID3D11DeviceContext_CopyResource(ctx,(ID3D11Resource *)staging,(ID3D11Resource *)d->texture);
@@ -1426,10 +1696,62 @@ static size_t hw_depth_offset(const HwDepth *d,unsigned x,unsigned y)
     unsigned bpp=d->format==1?2:4;
     return color_pixel_offset(d->surface_format,d->pitch,bpp,x,y);
 }
-static void hw_upload_depth(HwDepth *d)
+static void hw_write_stencil_plane(void *destination,size_t pitch,const void *source) {
+    const HwDepth *d=source;unsigned scale=d3d8_RenderScale();
+    if(scale==2) {
+        const __m128i mask=_mm_set1_epi32(255),zero=_mm_setzero_si128();
+        for(unsigned y=0;y<d->height;y++) {
+            const uint8_t *input=d->memory->host_view+d->memory_offset+(size_t)y*d->pitch;
+            uint8_t *row=(uint8_t *)destination+(size_t)y*2*pitch;unsigned x=0;
+            for(;x+16<=d->width;x+=16) {
+                __m128i a=_mm_and_si128(_mm_loadu_si128((const __m128i *)(input+x*4)),mask);
+                __m128i b=_mm_and_si128(_mm_loadu_si128((const __m128i *)(input+x*4+16)),mask);
+                __m128i c=_mm_and_si128(_mm_loadu_si128((const __m128i *)(input+x*4+32)),mask);
+                __m128i e=_mm_and_si128(_mm_loadu_si128((const __m128i *)(input+x*4+48)),mask);
+                __m128i bytes=_mm_packus_epi16(_mm_packs_epi32(a,b),_mm_packs_epi32(c,e));
+                __m128i lo=_mm_unpacklo_epi8(bytes,bytes),hi=_mm_unpackhi_epi8(bytes,bytes);
+                _mm_storeu_si128((__m128i *)(row+x*2),lo);_mm_storeu_si128((__m128i *)(row+x*2+16),hi);
+                _mm_storeu_si128((__m128i *)(row+pitch+x*2),lo);_mm_storeu_si128((__m128i *)(row+pitch+x*2+16),hi);
+            }
+            if(x+8<=d->width) {
+                __m128i a=_mm_and_si128(_mm_loadu_si128((const __m128i *)(input+x*4)),mask);
+                __m128i b=_mm_and_si128(_mm_loadu_si128((const __m128i *)(input+x*4+16)),mask);
+                __m128i bytes=_mm_packus_epi16(_mm_packs_epi32(a,b),zero),pairs=_mm_unpacklo_epi8(bytes,bytes);
+                _mm_storeu_si128((__m128i *)(row+x*2),pairs);_mm_storeu_si128((__m128i *)(row+pitch+x*2),pairs);x+=8;
+            }
+            for(;x<d->width;x++){uint16_t pair=(uint16_t)input[x*4]*0x101u;memcpy(row+x*2,&pair,2);memcpy(row+pitch+x*2,&pair,2);}
+        }
+        return;
+    }
+    const uint8_t *memory=d->memory->host_view+d->memory_offset;
+    for(unsigned y=0;y<d->height;y++) {
+        uint8_t *row=(uint8_t *)destination+(size_t)y*scale*pitch;
+        const uint8_t *input=memory+(size_t)y*d->pitch;
+        for(unsigned x=0;x<d->width;x++) {
+            uint8_t stencil=input[(size_t)x*4];
+            for(unsigned yy=0;yy<scale;yy++)for(unsigned xx=0;xx<scale;xx++)
+                row[(size_t)yy*pitch+(size_t)x*scale+xx]=stencil;
+        }
+    }
+}
+
+enum HwDepthClearUpload { HW_DEPTH_UPLOAD_ALL,HW_DEPTH_OVERWRITE_BOTH,HW_DEPTH_PRESERVE_STENCIL };
+static int hw_upload_depth_for_clear(HwDepth *d,enum HwDepthClearUpload overwrite)
 {
-    if(!d->upload_needed)return;
+    if(!d->upload_needed)return 0;
     if(d->dirty)hw_copy_depth_to_memory(d);
+    if(overwrite==HW_DEPTH_OVERWRITE_BOTH) {
+        if(!d->native && !d->view)hw_vk_check(hw_create_depth_image(d,NULL),"depth clear target");
+        d->upload_needed=0;d->dirty=1;
+        hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_NOACCESS,HW_PROTECT_NORMAL);
+        return 1;
+    }
+    if(overwrite==HW_DEPTH_PRESERVE_STENCIL) {
+        hw_vk_check(nvk_depth_stencil_upload_written(d->native,hw_write_stencil_plane,d),"depth stencil RAM upload");
+        d->upload_needed=0;d->dirty=1;
+        hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_NOACCESS,HW_PROTECT_NORMAL);
+        return 1;
+    }
     unsigned scale=d3d8_RenderScale(),width=d->width*scale,height=d->height*scale;
     uint32_t *pixels=malloc((size_t)width*height*8);if(!pixels)hw_check(E_OUTOFMEMORY,"depth upload storage");
     const uint8_t *mem=d->memory->host_view+d->memory_offset;float maximum=d->format==1?65536.0f:16777216.0f;
@@ -1449,32 +1771,106 @@ static void hw_upload_depth(HwDepth *d)
     }
     hw_vk_check(hw_depth_transfer(d,pixels,1,1),"depth RAM upload");free(pixels);d->upload_needed=0;
     hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_READONLY,HW_PROTECT_NORMAL);
+    return 0;
+}
+static void hw_upload_depth(HwDepth *d)
+{
+    hw_upload_depth_for_clear(d,HW_DEPTH_UPLOAD_ALL);
+}
+
+static void hw_publish_depth_pixels(HwDepth *d,const uint8_t *depth,const uint8_t *stencil,
+    size_t depth_row,size_t stencil_row,unsigned depth_step,unsigned stencil_step)
+{
+    unsigned bpp=d->format==1?2:4;int swizzled=color_swizzled(d->surface_format);
+    size_t bytes=swizzled?hw_depth_bytes(d):(size_t)(d->height-1)*d->pitch+(size_t)d->width*bpp;
+    xbox_RetireNativeCodeSharedRange(&d->memory->views,d->memory_offset,bytes);
+    uint8_t *mem=d->memory->host_view+d->memory_offset;float maximum=d->format==1?65536.0f:16777216.0f;
+    uint32_t mask_x=0,mask_y=0,off_y=0;
+    if(swizzled)xbox_swizzle_masks(color_width(d->surface_format,d->pitch,bpp),color_height(d->surface_format,0),&mask_x,&mask_y);
+    for(unsigned y=0;y<d->height;y++) {
+        size_t row_base=swizzled?0:(size_t)y*d->pitch;uint32_t off_x=0;
+        unsigned x=0;
+        /* Positive Z24 in [0.5,1) is already a 24-bit integer after scaling
+         * by 2^24. Stop at the first other value and resume the original loop. */
+        if(!swizzled && d->format==2 && depth_step==8 && stencil_step==2) {
+            const uint8_t *depth_src=depth+(size_t)y*depth_row;
+            const uint8_t *stencil_src=stencil+(size_t)y*stencil_row;
+            const __m128i exponent_mask=_mm_set1_epi32((int)0xff800000u);
+            const __m128i exponent=_mm_set1_epi32(0x3f000000);
+            /* The two planes of a 2x Vulkan readback contain every other
+             * sample. Leave the last group to the scalar prefix so the loads
+             * stay inside the sampled row even with no trailing padding. */
+            /* Classify eight mapped samples before publishing either vector. */
+            for(;d->width-x>8;x+=8) {
+                __m128i a=_mm_loadu_si128((const __m128i *)(depth_src+(size_t)x*8));
+                __m128i b=_mm_loadu_si128((const __m128i *)(depth_src+(size_t)x*8+16));
+                __m128i c=_mm_loadu_si128((const __m128i *)(depth_src+(size_t)x*8+32));
+                __m128i e=_mm_loadu_si128((const __m128i *)(depth_src+(size_t)x*8+48));
+                __m128i z0=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a),_mm_castsi128_ps(b),_MM_SHUFFLE(2,0,2,0)));
+                __m128i z1=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(c),_mm_castsi128_ps(e),_MM_SHUFFLE(2,0,2,0)));
+                __m128i m0=_mm_cmpeq_epi32(_mm_and_si128(z0,exponent_mask),exponent);
+                __m128i m1=_mm_cmpeq_epi32(_mm_and_si128(z1,exponent_mask),exponent);
+                if(_mm_movemask_epi8(_mm_and_si128(m0,m1))!=0xffff)break;
+                __m128i s=_mm_loadu_si128((const __m128i *)(stencil_src+(size_t)x*2));
+                s=_mm_and_si128(s,_mm_set1_epi16(255));
+                __m128i s0=_mm_unpacklo_epi16(s,_mm_setzero_si128());
+                __m128i s1=_mm_unpackhi_epi16(s,_mm_setzero_si128());
+                z0=_mm_or_si128(_mm_slli_epi32(z0,8),_mm_set1_epi32((int)0x80000000u));
+                z1=_mm_or_si128(_mm_slli_epi32(z1,8),_mm_set1_epi32((int)0x80000000u));
+                _mm_storeu_si128((__m128i *)(mem+row_base+(size_t)x*4),_mm_or_si128(z0,s0));
+                _mm_storeu_si128((__m128i *)(mem+row_base+(size_t)x*4+16),_mm_or_si128(z1,s1));
+            }
+            for(;d->width-x>4;x+=4) {
+                __m128i a=_mm_loadu_si128((const __m128i *)(depth_src+(size_t)x*8));
+                __m128i b=_mm_loadu_si128((const __m128i *)(depth_src+(size_t)x*8+16));
+                __m128i samples=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a),_mm_castsi128_ps(b),_MM_SHUFFLE(2,0,2,0)));
+                __m128i match=_mm_cmpeq_epi32(_mm_and_si128(samples,exponent_mask),exponent);
+                if(_mm_movemask_epi8(match)!=0xffff)break;
+                __m128i s=_mm_loadl_epi64((const __m128i *)(stencil_src+(size_t)x*2));
+                s=_mm_unpacklo_epi16(_mm_and_si128(s,_mm_set1_epi16(255)),_mm_setzero_si128());
+                __m128i z=_mm_or_si128(_mm_slli_epi32(samples,8),_mm_set1_epi32((int)0x80000000u));
+                _mm_storeu_si128((__m128i *)(mem+row_base+(size_t)x*4),_mm_or_si128(z,s));
+            }
+        }
+        if(!swizzled && d->format==2)for(;x<d->width;x++) {
+            uint32_t bits;memcpy(&bits,depth+(size_t)y*depth_row+(size_t)x*depth_step,4);
+            if((bits&0xff800000u)!=0x3f000000u)break;
+            uint32_t raw=(bits&0x7fffffu)|0x800000u;
+            *(uint32_t *)(mem+row_base+(size_t)x*4)=(raw<<8)|stencil[(size_t)y*stencil_row+(size_t)x*stencil_step];
+        }
+        for(;x<d->width;x++) {
+            size_t at;
+            if(swizzled){at=(size_t)(off_x|off_y)*bpp;off_x=(off_x-mask_x)&mask_x;}
+            else at=row_base+(size_t)x*bpp;
+            float z;memcpy(&z,depth+(size_t)y*depth_row+(size_t)x*depth_step,4);
+            uint32_t raw=(uint32_t)fmin((double)maximum-1,floor(fmax(0,(double)z*maximum)+0.5));
+            if(d->format==1)*(uint16_t *)(mem+at)=(uint16_t)raw;else *(uint32_t *)(mem+at)=(raw<<8)|stencil[(size_t)y*stencil_row+(size_t)x*stencil_step];
+        }
+        if(swizzled)off_y=(off_y-mask_y)&mask_y;
+    }
+}
+static void hw_publish_native_depth(void *destination,const void *depth,const void *stencil,size_t physical_width,unsigned step)
+{
+    hw_publish_depth_pixels(destination,depth,stencil,physical_width*4*step,physical_width*step,4*step,step);
+}
+static void hw_finish_depth_publication(HwDepth *d)
+{
+    d->dirty=0;hw_invalidate_texture_range(d->memory,d->memory_offset,hw_depth_bytes(d));
+    for(HwColor *c=s_hw_colors;c;c=c->next)if(c->memory==d->memory && hw_ranges_overlap(c->memory_offset,hw_color_bytes(c),d->memory_offset,hw_depth_bytes(d)))c->upload_needed=1;
+    for(HwDepth *other=s_hw_depths;other;other=other->next)if(other!=d && other->memory==d->memory && hw_ranges_overlap(other->memory_offset,hw_depth_bytes(other),d->memory_offset,hw_depth_bytes(d)))other->upload_needed=1;
 }
 static void hw_copy_depth_to_memory(HwDepth *d)
 {
     if(!d->dirty)return;
     unsigned scale=d3d8_RenderScale(),width=d->width,height=d->height;
-    uint32_t *pixels=malloc((size_t)width*height*8);if(!pixels)hw_check(E_OUTOFMEMORY,"depth readback storage");
-    hw_vk_check(hw_depth_transfer(d,pixels,0,scale),"depth RAM readback");
-    uint8_t *mem=d->memory->host_view+d->memory_offset;float maximum=d->format==1?65536.0f:16777216.0f;
-    unsigned bpp=d->format==1?2:4;int swizzled=color_swizzled(d->surface_format);
-    uint32_t mask_x=0,mask_y=0,off_y=0;
-    if(swizzled)xbox_swizzle_masks(color_width(d->surface_format,d->pitch,bpp),color_height(d->surface_format,0),&mask_x,&mask_y);
-    for(unsigned y=0;y<d->height;y++) {
-        size_t row_base=swizzled?0:(size_t)y*d->pitch;uint32_t off_x=0;
-        for(unsigned x=0;x<d->width;x++) {
-            size_t at;
-            if(swizzled){at=(size_t)(off_x|off_y)*bpp;off_x=(off_x-mask_x)&mask_x;}
-            else at=row_base+(size_t)x*bpp;
-            size_t k=((size_t)y*width+x)*2;float z;memcpy(&z,pixels+k,4);
-            uint32_t raw=(uint32_t)fmin((double)maximum-1,floor(fmax(0,(double)z*maximum)+0.5));
-            if(d->format==1)*(uint16_t *)(mem+at)=(uint16_t)raw;else *(uint32_t *)(mem+at)=(raw<<8)|(pixels[k+1]&255);
-        }
-        if(swizzled)off_y=(off_y-mask_y)&mask_y;
+    if(d->native)hw_vk_check(nvk_depth_read_published(d->native,d,scale,hw_publish_native_depth),"depth RAM readback");
+    else {
+        uint32_t *pixels=malloc((size_t)width*height*8);if(!pixels)hw_check(E_OUTOFMEMORY,"depth readback storage");
+        hw_vk_check(hw_depth_transfer(d,pixels,0,scale),"depth RAM readback");
+        hw_publish_depth_pixels(d,(const uint8_t *)pixels,(const uint8_t *)(pixels+1),(size_t)width*8,(size_t)width*8,8,8);
+        free(pixels);
     }
-    free(pixels);d->dirty=0;hw_invalidate_texture_range(d->memory,d->memory_offset,hw_depth_bytes(d));
-    for(HwColor *c=s_hw_colors;c;c=c->next)if(c->memory==d->memory && hw_ranges_overlap(c->memory_offset,hw_color_bytes(c),d->memory_offset,hw_depth_bytes(d)))c->upload_needed=1;
-    for(HwDepth *other=s_hw_depths;other;other=other->next)if(other!=d && other->memory==d->memory && hw_ranges_overlap(other->memory_offset,hw_depth_bytes(other),d->memory_offset,hw_depth_bytes(d)))other->upload_needed=1;
+    hw_finish_depth_publication(d);
 }
 static void hw_begin_depth_write(HwDepth *d)
 {
@@ -1482,18 +1878,84 @@ static void hw_begin_depth_write(HwDepth *d)
     for(HwColor *c=s_hw_colors;c;c=c->next)if(c->memory==d->memory && c->dirty && hw_ranges_overlap(c->memory_offset,hw_color_bytes(c),d->memory_offset,hw_depth_bytes(d))){hw_copy_color_to_memory(c);d->upload_needed=1;}
     hw_upload_depth(d);d->dirty=1;hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_NOACCESS,HW_PROTECT_NORMAL);
 }
-static void hw_depth_draw_write(HwDepth *d)
+static void hw_depth_draw_write(HwDepth *d,int writes_depth)
 {
-    if(!d)return;
-    const DWORD *rs=d3d8_GetRenderStates();
-    int zwrite=rs[D3DRS_ZENABLE] && rs[D3DRS_ZWRITEENABLE];
-    int swrite=rs[D3DRS_STENCILENABLE] && (rs[D3DRS_STENCILWRITEMASK]&255) &&
-        (rs[D3DRS_STENCILFAIL]!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP || rs[D3DRS_STENCILZFAIL]!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP || rs[D3DRS_STENCILPASS]!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP);
-    if(!zwrite && !swrite)return;
+    if(!d || !writes_depth)return;
     if(d->dirty)return; /* All protection writers preserve dirty-depth ownership. */
     d->dirty=1;hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_NOACCESS,HW_PROTECT_NORMAL);
 }
-static HwDepth *hw_depth(void)
+static int hw_depth_has_private_pages(const HwDepth *depth,HwMemory *memory,size_t offset,size_t bytes)
+{
+    if(depth->memory) {
+        if(depth->memory!=memory || depth->memory_offset!=offset)return 0;
+        if(hw_depth_bytes(depth)>bytes)bytes=hw_depth_bytes(depth);
+    }
+    return hw_surface_pages_private(memory,offset,bytes,depth);
+}
+static void hw_publish_native_stencil(void *destination,const void *depth,const void *stencil,size_t physical_width,unsigned step)
+{
+    (void)depth;
+    HwDepth *d=destination;
+    xbox_RetireNativeCodeSharedRange(&d->memory->views,d->memory_offset,hw_depth_bytes(d));
+    uint8_t *pixels=d->memory->host_view+d->memory_offset;
+    const uint8_t *plane=stencil;
+    for(unsigned y=0;y<d->height;++y) {
+        uint8_t *row=pixels+(size_t)y*d->pitch;
+        const uint8_t *input=plane+(size_t)y*physical_width*step;
+        for(unsigned x=0;x<d->width;++x)row[(size_t)x*4]=input[(size_t)x*step];
+    }
+}
+
+static void hw_add_depth_read(const HwDepth *source,HwDepth *slice,NvkDepthRead *read,
+    unsigned x,unsigned y,unsigned width,unsigned height,VkImageAspectFlags aspects)
+{
+    *slice=*source;
+    slice->memory_offset+=(size_t)y*source->pitch+(size_t)x*4;
+    slice->width=width;slice->height=height;
+    *read=(NvkDepthRead){x,y,width,height,aspects,slice,
+        aspects&VK_IMAGE_ASPECT_DEPTH_BIT?hw_publish_native_depth:hw_publish_native_stencil};
+}
+
+/* The caller has resolved output queries and proved exclusive ownership of
+ * the rounded old and new spans. Equal linear pitches give the old and new
+ * images the same address for each overlapping pixel. */
+static int hw_read_depth_before_clear(HwDepth *d,uint32_t width,uint32_t height,uint32_t pitch,
+    uint32_t format,uint32_t layout,const ClearBounds *bounds,unsigned clear_mask)
+{
+    const unsigned both=NV097_CLEAR_SURFACE_Z|NV097_CLEAR_SURFACE_STENCIL;
+    if(!d->native || d->upload_needed || d->format!=2 || format!=2 || d->pitch!=pitch ||
+       GET_MASK(d->surface_format,NV097_SET_SURFACE_FORMAT_TYPE)!=NV097_SET_SURFACE_FORMAT_TYPE_PITCH ||
+       GET_MASK(layout,NV097_SET_SURFACE_FORMAT_TYPE)!=NV097_SET_SURFACE_FORMAT_TYPE_PITCH ||
+       !bounds || bounds->x0 || bounds->y0 || bounds->x1!=width || bounds->y1!=height ||
+       (clear_mask!=NV097_CLEAR_SURFACE_Z && clear_mask!=both))return 0;
+
+    const unsigned overlap_width=d->width<width?d->width:width;
+    const unsigned overlap_height=d->height<height?d->height:height;
+    const VkImageAspectFlags depth_stencil=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
+    HwDepth slices[NVK_DEPTH_READ_COUNT];
+    NvkDepthRead reads[NVK_DEPTH_READ_COUNT];
+    unsigned count=0;
+    if(d->width>overlap_width) {
+        hw_add_depth_read(d,&slices[count],&reads[count],overlap_width,0,d->width-overlap_width,
+                          overlap_height,depth_stencil);
+        ++count;
+    }
+    if(d->height>overlap_height) {
+        hw_add_depth_read(d,&slices[count],&reads[count],0,overlap_height,d->width,
+                          d->height-overlap_height,depth_stencil);
+        ++count;
+    }
+    if(clear_mask==NV097_CLEAR_SURFACE_Z) {
+        hw_add_depth_read(d,&slices[count],&reads[count],0,0,overlap_width,overlap_height,
+                          VK_IMAGE_ASPECT_STENCIL_BIT);
+        ++count;
+    }
+    if(count)hw_vk_check(nvk_depth_read_regions(d->native,reads,count,d3d8_RenderScale()),"depth rebind preservation");
+    hw_finish_depth_publication(d);
+    return 1;
+}
+
+static HwDepth *hw_depth_target_with_clear(const ClearBounds *overwrite,unsigned clear_mask,int *write_ready)
 {
     hw_initialize();
     uint32_t width=color_width(s_gpu.format,s_gpu.pitch,surface_bpp()),height=color_height(s_gpu.format,s_gpu.clip_y+s_gpu.clip_h);
@@ -1506,20 +1968,56 @@ static HwDepth *hw_depth(void)
     if(!d){d=calloc(1,sizeof *d);if(!d)hw_check(E_OUTOFMEMORY,"depth identity");d->address=address;d->next=s_hw_depths;s_hw_depths=d;}
     int reinterpret=d->pitch!=pitch || d->format!=format || d->surface_format!=layout || d->width!=width;
     if(!d->memory || reinterpret || d->height<height) {
-        hw_publish_all_locked();
-        if(d->native){nvk_image_destroy(d->native);d->native=NULL;}
+        const size_t bytes=(size_t)pitch*height;
+        XboxSharedMemoryRange views;
+        if(!xbox_GetSharedMemoryViews((uint8_t *)xbox_GetMemoryOffset()+address,bytes,&views))hw_check(E_INVALIDARG,"depth shared identity");
+        HwMemory *memory=hw_memory(views.memory);
+        /* Disjoint surfaces retain their GPU pixels and CPU access protections. */
+        int selective=0;
+        if(hw_depth_has_private_pages(d,memory,views.offset,bytes)) {
+            if(hw_pending_output(NULL,0,0))hw_collect_queries_locked(HW_COMPLETION_WAIT);
+            if(d->dirty) {
+                selective=hw_read_depth_before_clear(d,width,height,pitch,format,layout,overwrite,clear_mask);
+                if(!selective)hw_copy_depth_to_memory(d);
+            }
+        } else hw_publish_all_locked();
+        NvkImage *replacement=NULL;
+        if(d3d8_IsNativeVulkan()) {
+            replacement=nvk_depth_image_replace(d->native,width*d3d8_RenderScale(),height*d3d8_RenderScale());
+            d->native=NULL;
+        } else if(d->native){nvk_image_destroy(d->native);d->native=NULL;}
         if(d->view){ID3D11DepthStencilView_Release(d->view);d->view=NULL;}
         if(d->texture){ID3D11Texture2D_Release(d->texture);d->texture=NULL;}
-        if(d->memory){d->upload_needed=1;hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_READWRITE,HW_PROTECT_NORMAL);}
+        if(d->memory) {
+            const size_t old_end=d->memory_offset+hw_depth_bytes(d);
+            /* Bytes skipped by the readback stay guarded until the new clear.
+             * In a shrink, only pages beyond the new owner can be released. */
+            const size_t release=selective?(views.offset+bytes+4095)&~(size_t)4095:d->memory_offset;
+            d->upload_needed=1;
+            if(release<old_end)
+                hw_protect(d->memory,release,old_end-release,PAGE_READWRITE,
+                           selective?HW_PROTECT_CACHE_INVALIDATED:HW_PROTECT_NORMAL);
+        }
         d->width=width;d->height=height;d->format=format;d->pitch=pitch;d->surface_format=layout;
-        XboxSharedMemoryViews views;if(!xbox_GetSharedMemoryViews((uint8_t *)xbox_GetMemoryOffset()+address,hw_depth_bytes(d),&views))hw_check(E_INVALIDARG,"depth shared identity");
-        d->memory=hw_memory(&views);d->memory_offset=views.offset;d->upload_needed=1;
-        if(d3d8_IsNativeVulkan())d->native=hw_vk_image(nvk_image_create(width*d3d8_RenderScale(),height*d3d8_RenderScale(),1,VK_FORMAT_D32_SFLOAT_S8_UINT,0),"physical depth target");
+        d->memory=memory;d->memory_offset=views.offset;d->upload_needed=1;
+        if(d3d8_IsNativeVulkan())d->native=hw_vk_image(replacement,"physical depth target");
     }
     for(HwDepth *other=s_hw_depths;other;other=other->next)if(other!=d && other->memory==d->memory && other->dirty && hw_ranges_overlap(other->memory_offset,hw_depth_bytes(other),d->memory_offset,hw_depth_bytes(d))){hw_copy_depth_to_memory(other);d->upload_needed=1;}
     for(HwColor *c=s_hw_colors;c;c=c->next)if(c->memory==d->memory && c->dirty && hw_ranges_overlap(c->memory_offset,hw_color_bytes(c),d->memory_offset,hw_depth_bytes(d))){hw_copy_color_to_memory(c);d->upload_needed=1;}
-    hw_upload_depth(d);return d;
+    const int full_clear=overwrite && !overwrite->x0 && !overwrite->y0 &&
+        overwrite->x1==d->width && overwrite->y1==d->height;
+    enum HwDepthClearUpload overwrite_mode=HW_DEPTH_UPLOAD_ALL;
+    if(full_clear && clear_mask==(NV097_CLEAR_SURFACE_Z|NV097_CLEAR_SURFACE_STENCIL))overwrite_mode=HW_DEPTH_OVERWRITE_BOTH;
+    else if(full_clear && clear_mask==NV097_CLEAR_SURFACE_Z && d->native && d->format==2 && GET_MASK(d->surface_format,NV097_SET_SURFACE_FORMAT_TYPE)==NV097_SET_SURFACE_FORMAT_TYPE_PITCH)overwrite_mode=HW_DEPTH_PRESERVE_STENCIL;
+    int ready=hw_upload_depth_for_clear(d,overwrite_mode);
+    if(write_ready)*write_ready=ready;
+    return d;
 }
+static HwDepth *hw_depth(void)
+{
+    return hw_depth_target_with_clear(NULL,0,NULL);
+}
+
 #include "nv2a_scaled_checkpoint.inc"
 typedef struct HwDepthCheckpoint { uint32_t address,width,height,format,scale,pitch,surface_format,normalization;uint64_t bytes; } HwDepthCheckpoint;
 static int hw_save_depths(FILE *out) {
@@ -1568,9 +2066,9 @@ static int hw_prepare_depths(FILE *in,HwDepth **result,HwColor **colors) {
         if(fread(bytes,(size_t)header.bytes,1,in)!=1) {free(bytes);goto failed;}
         HwDepth *d=calloc(1,sizeof *d);if(!d){free(bytes);goto failed;}
         *next=d;next=&d->next;d->address=header.address;d->width=header.width;d->height=header.height;d->format=header.format;d->pitch=header.pitch;d->surface_format=header.surface_format;
-        XboxSharedMemoryViews views;
+        XboxSharedMemoryRange views;
         if(d->pitch<d->width*(d->format==1?2u:4u) || !xbox_GetSharedMemoryViews((uint8_t *)xbox_GetMemoryOffset()+d->address,hw_depth_bytes(d),&views)){free(bytes);goto failed;}
-        d->memory=hw_memory(&views);d->memory_offset=views.offset;
+        d->memory=hw_memory(views.memory);d->memory_offset=views.offset;
         if(d3d8_IsNativeVulkan()) {
             d->native=nvk_image_create(d->width*header.scale,d->height*header.scale,1,VK_FORMAT_D32_SFLOAT_S8_UINT,0);
             int ok=d->native && nvk_depth_transfer(d->native,bytes,1,1);free(bytes);
@@ -1597,6 +2095,7 @@ static void hw_apply_depths(HwDepth *depths,HwColor *colors) {
     for(HwColor *color=s_hw_colors;color;color=color->next)hw_upload_native_color(color);
     hw_free_vertex_batches();
     hw_free_textures();
+    s_hw_deferred_indices.pending=0;
     s_hw_count=0;s_hw_program_active=0;s_hw_fixed_active=0;s_hw_output_active=0;
     s_hw_fill_column_x16=0;
 }
@@ -1696,10 +2195,11 @@ static void hw_clear_depth(uint32_t param)
     hw_enter();
     ClearBounds bounds=clear_bounds();
     if(bounds.x0>=bounds.x1 || bounds.y0>=bounds.y1) { hw_leave();return; }
-    HwDepth *depth=hw_depth();
+    int write_ready=0;
+    HwDepth *depth=hw_depth_target_with_clear(&bounds,param&(NV097_CLEAR_SURFACE_Z|NV097_CLEAR_SURFACE_STENCIL),&write_ready);
     if(bounds.x1>depth->width || bounds.y1>depth->height) hw_check(E_INVALIDARG,"depth clear extent");
     UINT flags=((param&NV097_CLEAR_SURFACE_Z)?D3D11_CLEAR_DEPTH:0)|((param&NV097_CLEAR_SURFACE_STENCIL)?D3D11_CLEAR_STENCIL:0);
-    hw_begin_depth_write(depth);
+    if(!write_ready)hw_begin_depth_write(depth);
     float scale=depth->format==1?65536.0f:16777216.0f;
     float normalized_depth=zclear_value()/scale;
     if(!bounds.x0 && !bounds.y0 && bounds.x1==depth->width && bounds.y1==depth->height)
@@ -1716,6 +2216,7 @@ static void hw_clear_depth(uint32_t param)
 }
 static void hw_begin_color_write(HwColor *color)
 {
+    hw_preserve_vk_front(color);
     color->uniform_clear=0;
     for(HwDepth *d=s_hw_depths;d;d=d->next)if(d->memory==color->memory && hw_ranges_overlap(d->memory_offset,hw_depth_bytes(d),color->memory_offset,hw_color_bytes(color))) {
         if(d->dirty)hw_copy_depth_to_memory(d);d->upload_needed=1;
@@ -1791,16 +2292,27 @@ static void hw_write_dxt_upload(void *destination,size_t pitch,const void *opaqu
                             entry->raw,(uint8_t *)destination,pitch);
     }
 }
-static void hw_texture_bind(unsigned stage,HwColor *current_target)
+static void hw_convert_yuv_rows(const Texture *source,const uint8_t *raw,
+                                uint8_t *destination,size_t pitch)
+{
+    for(unsigned y=0;y<source->height;y++)
+        d3d8_convert_linear_pixels((D3DFORMAT)source->color,source->width,1,
+            raw+(size_t)y*source->pitch,destination+(size_t)y*pitch,0);
+}
+static void hw_write_yuv_upload(void *destination,size_t pitch,const void *opaque)
+{
+    const HwTexture *entry=(const HwTexture *)opaque;
+    hw_convert_yuv_rows(&entry->identity,entry->raw,(uint8_t *)destination,pitch);
+}
+static NvkImage *hw_texture_bind(unsigned stage,HwColor *current_target)
 {
     Texture *source=&s_gpu.texs[stage];
     unsigned mode=(s_gpu.rc.stage_program>>(stage*5))&31;
     ID3D11DeviceContext *context=d3d8_GetD3D11Context();
     if(!texture_stage_samples(mode)) {
-        if(d3d8_IsNativeVulkan())s_hw_vk_textures[stage]=NULL;
-        else { ID3D11ShaderResourceView *empty=NULL;
+        if(!d3d8_IsNativeVulkan()) { ID3D11ShaderResourceView *empty=NULL;
         ID3D11DeviceContext_PSSetShaderResources(context,stage,1,&empty); }
-        return;
+        return NULL;
     }
     if(!source->valid) hw_check(E_NOTIMPL,"enabled texture identity");
     unsigned shadow=texture_shadow_mode(stage),luma=texture_luma_stage(stage),float_texture=shadow||luma;
@@ -1827,12 +2339,12 @@ static void hw_texture_bind(unsigned stage,HwColor *current_target)
             if(current_target->upload_needed)hw_upload_color(current_target,0);
             if(color==current_target)continue;
             if(color->upload_needed)hw_upload_color(color,0);
-            if(color->native_surface){s_hw_vk_textures[stage]=hw_vk_render(color);return;}
+            if(color->native_surface)return hw_vk_render(color);
             if(!surface->scale_srv)hw_check(ID3D11Device_CreateShaderResourceView(d3d8_GetD3D11Device(),(ID3D11Resource *)surface->d3d11_texture,NULL,&surface->scale_srv),"render target texture view");
             ID3D11DeviceContext_PSSetShaderResources(context,stage,1,&surface->scale_srv);
             static unsigned reported;
             if(reported++<8)fprintf(stderr,"[GPU TARGET TEXTURE] original=%08X native=%ux%u host=%ux%u\n",color->address,color->width,color->height,surface->width,surface->height);
-            return;
+            return NULL;
         }
     }
     if(!volume && !float_texture && !source->cube && source->color==6) {
@@ -1840,7 +2352,7 @@ static void hw_texture_bind(unsigned stage,HwColor *current_target)
             if(!color->dirty || color->bpp!=4 || (color->format&15)!=8 || !color_swizzled(color->format) ||
                source->offset!=color->address || source->width!=color->width || source->height!=color->height)continue;
             if(color->upload_needed)continue;
-            if(color->memory_offset>color->memory->views.view_size || bytes>color->memory->views.view_size-color->memory_offset)continue;
+            if(color->memory_offset>color->memory->views.section_size || bytes>color->memory->views.section_size-color->memory_offset)continue;
             if(color->memory==current_target->memory && hw_ranges_overlap(color->memory_offset,bytes,current_target->memory_offset,hw_color_bytes(current_target)))continue;
             /* Deferred GPU ownership must cover complete protection pages. */
             if((color->memory_offset|hw_color_bytes(color))&(size_t)4095)continue;
@@ -1859,11 +2371,11 @@ static void hw_texture_bind(unsigned stage,HwColor *current_target)
             /* Disjoint source pages and no pending outputs keep this source valid. */
             if(current_target->upload_needed)hw_upload_color(current_target,0);
             hw_resolve_color(color);
-            if(color->native_surface){s_hw_vk_textures[stage]=color->native_surface;return;}
+            if(color->native_surface)return color->native_surface;
             D3D8Surface *surface=(D3D8Surface *)color->surface;
             if(!surface->scale_srv)hw_check(ID3D11Device_CreateShaderResourceView(d3d8_GetD3D11Device(),(ID3D11Resource *)surface->d3d11_texture,NULL,&surface->scale_srv),"guest render target texture view");
             ID3D11DeviceContext_PSSetShaderResources(context,stage,1,&surface->scale_srv);
-            return;
+            return NULL;
         }
     }
     for(HwColor *color=s_hw_colors;color;color=color->next) {
@@ -1887,17 +2399,17 @@ static void hw_texture_bind(unsigned stage,HwColor *current_target)
         if(!entry) hw_check(E_OUTOFMEMORY,"texture identity allocation");
         entry->identity=*source; entry->raw_size=bytes; entry->raw=(uint8_t *)malloc(bytes);
         if(!entry->raw) hw_check(E_OUTOFMEMORY,"texture publication storage");
-        XboxSharedMemoryViews views;
+        XboxSharedMemoryRange views;
         if(!xbox_GetSharedMemoryViews(raw,bytes,&views)) hw_check(E_INVALIDARG,"texture shared memory identity");
-        entry->memory=hw_memory(&views);entry->memory_offset=views.offset;
+        entry->memory=hw_memory(views.memory);entry->memory_offset=views.offset;
         entry->next=s_hw_textures; s_hw_textures=entry;
         entry->hash_next=s_hw_texture_buckets[bucket];s_hw_texture_buckets[bucket]=entry;
     }
     if(palette && (!entry->palette_memory || entry->identity.palette!=source->palette)) {
         if(entry->palette_memory) hw_release_cpu_write_range(entry->palette_memory,entry->palette_offset,sizeof entry->palette,HW_WRITE_CHECK_OWNERS);
-        XboxSharedMemoryViews views;
+        XboxSharedMemoryRange views;
         if(!xbox_GetSharedMemoryViews(palette,sizeof entry->palette,&views)) hw_check(E_INVALIDARG,"palette shared memory identity");
-        entry->palette_memory=hw_memory(&views);entry->palette_offset=views.offset;
+        entry->palette_memory=hw_memory(views.memory);entry->palette_offset=views.offset;
         entry->identity.palette=source->palette;hw_texture_invalidate(entry);
     }
     int pending=palette
@@ -1930,22 +2442,27 @@ static void hw_texture_bind(unsigned stage,HwColor *current_target)
         }
         ++s_gpu.hardware_texture_uploads;
         size_t native_row=(size_t)width*4;
-        int direct_upload=entry->native && !volume && !source->cube &&
+        const int native_2d=entry->native && !volume && !source->cube;
+        const int direct_upload=native_2d &&
             (asset || (!float_texture && source->color==D3DFMT_LIN_A8R8G8B8 && source->pitch>=native_row));
-        const int write_dxt=entry->native && !asset && !volume && !source->cube &&
-            !float_texture && (source->color==D3DFMT_DXT1 ||
+        const int write_native=native_2d && !asset && !float_texture;
+        const int write_dxt=write_native && (source->color==D3DFMT_DXT1 ||
             (source->color==D3DFMT_DXT5 && width>=128 && height>=128));
+        const int write_yuv=write_native && !(width&1) &&
+            (source->color==D3DFMT_YUY2 || source->color==D3DFMT_UYVY);
+        const int write_upload=write_dxt || write_yuv;
         uint8_t *native_pixels=NULL;
-        if(entry->native && !direct_upload && !write_dxt) {
+        if(entry->native && !direct_upload && !write_upload) {
             native_pixels=malloc((size_t)width*height*4*(volume?depth:source->cube?6:1));
             if(!native_pixels)hw_check(E_OUTOFMEMORY,"native texture pixels");
         }
-        if(write_dxt) {
-            /* Capture the guarded guest bytes before Vulkan reserves a range.
-             * The writer only reads this cache copy and cannot fault back
-             * into graphics publication while filling the upload range. */
+        if(write_upload) {
+            /* Capture guarded guest bytes before Vulkan reserves its range.
+             * Both writers read only this cache copy while filling it. */
             memcpy(entry->raw,raw,bytes);
-            hw_vk_check(nvk_image_upload_written(entry->native,hw_write_dxt_upload,entry),"DXT texture upload");
+            hw_vk_check(nvk_image_upload_written(entry->native,
+                write_dxt?hw_write_dxt_upload:hw_write_yuv_upload,entry),
+                write_dxt?"DXT texture upload":"YUV texture upload");
         } else if(direct_upload) {
             hw_vk_check(nvk_image_upload(entry->native,asset?asset:raw,asset?native_row:source->pitch),"texture upload");
         } else if(volume) {
@@ -1976,10 +2493,8 @@ static void hw_texture_bind(unsigned stage,HwColor *current_target)
             } else if(!float_texture && source->color==D3DFMT_A8R8G8B8 && (size_t)locked.Pitch==(size_t)width*4) {
                 xbox_unswizzle_rect(locked.pBits,raw+(size_t)face*stride,width,height,4);
             } else if(!float_texture && !(width&1) && (source->color==D3DFMT_YUY2 || source->color==D3DFMT_UYVY)) {
-                for(unsigned y=0;y<height;y++)
-                    d3d8_convert_linear_pixels((D3DFORMAT)source->color,width,1,
-                        raw+(size_t)face*stride+(size_t)y*source->pitch,
-                        (uint8_t *)locked.pBits+(size_t)y*locked.Pitch,0);
+                hw_convert_yuv_rows(source,raw+(size_t)face*stride,
+                    (uint8_t *)locked.pBits,locked.Pitch);
             } else if(!float_texture && d3d8_format_dxt_block_bytes(source->color)) {
                 hw_decode_dxt(source,raw+(size_t)face*stride,(uint8_t *)locked.pBits,locked.Pitch);
             } else for(uint32_t y=0;y<source->height;y++) for(uint32_t x=0;x<source->width;x++) {
@@ -1997,7 +2512,7 @@ static void hw_texture_bind(unsigned stage,HwColor *current_target)
             else { IDirect3DTexture8 *texture=(IDirect3DTexture8 *)entry->texture; hw_check(texture->lpVtbl->UnlockRect(texture,0),"texture upload"); }
         }
         if(native_pixels){hw_vk_check(nvk_image_upload(entry->native,native_pixels,width*4),"texture upload");free(native_pixels);}
-        if(!write_dxt)memcpy(entry->raw,raw,bytes);
+        if(!write_upload)memcpy(entry->raw,raw,bytes);
         if(palette) memcpy(entry->palette,palette,1024);
     }
     if(!entry->content_valid) {
@@ -2005,9 +2520,10 @@ static void hw_texture_bind(unsigned stage,HwColor *current_target)
         if(palette) hw_guard_cpu_write_range(entry->palette_memory,entry->palette_offset,sizeof entry->palette);
         hw_texture_validate(entry);
     }
-    if(entry->native)s_hw_vk_textures[stage]=entry->native;
-    else { ID3D11ShaderResourceView *view=d3d8_base_srv(entry->texture);
+    if(entry->native)return entry->native;
+    { ID3D11ShaderResourceView *view=d3d8_base_srv(entry->texture);
     ID3D11DeviceContext_PSSetShaderResources(context,stage,1,&view); }
+    return NULL;
 }
 static DWORD hw_blend_enum(uint32_t value)
 {
@@ -2021,13 +2537,33 @@ static DWORD hw_blend_enum(uint32_t value)
     default:hw_check(E_NOTIMPL,"blend factor");return 0;
     }
 }
+/* Vulkan draw and transfer recording owns the upload data. The title can
+ * reuse its command ring once the FIFO has consumed it. Guest-visible surface
+ * memory and other outputs keep their original GPU completion boundaries. */
+static int hw_ring_outputs_are_private(size_t count)
+{
+    HwMemory *memory=s_hw_queries[0].memory;
+    XboxSharedMemoryRange ring;
+    if(!memory || !xbox_GetNv2aCommandRingFence(&ring) || memory->views.section!=ring.memory->section)
+        return 0;
+    for(size_t i=0;i<count;i++) {
+        const HwQuery *query=&s_hw_queries[i];
+        if(!query->pending || query->memory!=memory || query->offset!=ring.offset)
+            return 0;
+    }
+    return hw_surface_pages_private(memory,ring.offset,sizeof(uint32_t),NULL);
+}
+
 static void hw_collect_queries_locked(enum HwCompletionMode mode)
 {
-    const int wait=mode==HW_COMPLETION_WAIT;
-    size_t consumed=0,count=(size_t)s_hw_query_count;
+    const int wait=mode==HW_COMPLETION_WAIT || mode==HW_COMPLETION_WAIT_IDLE;
+    size_t consumed=0,count=(size_t)nv2a_pb_completion_count();
     if(!count)return;
     const int native_vulkan=d3d8_IsNativeVulkan();
-    uint64_t completed_output_serial=0;
+    ID3D11DeviceContext *context=native_vulkan?NULL:d3d8_GetD3D11Context();
+    const int private_ring=native_vulkan && mode!=HW_COMPLETION_WAIT &&
+        hw_ring_outputs_are_private(count);
+    uint64_t retired_output_serial=0;
     HwMemory *empty_page_memory=NULL;
     size_t empty_page_lo=0,empty_page_hi=0;
     for(;consumed<count;consumed++) {
@@ -2037,16 +2573,17 @@ static void hw_collect_queries_locked(enum HwCompletionMode mode)
             int result;
             if(q->memory) {
                 result=1;
-                /* Later writes can belong to the same completed submission. */
-                if(q->native_serial>completed_output_serial) {
-                    if(wait) hw_vk_check(nvk_wait(q->native_serial),"output completion");
-                    else result=nvk_completed(q->native_serial,mode!=HW_COMPLETION_RETIRE_READY);
-                    if(result>0)completed_output_serial=q->native_serial;
+                /* Later writes can belong to the same submission. */
+                if(q->native_serial>retired_output_serial) {
+                    if(!private_ring) {
+                        if(wait) hw_vk_check(nvk_wait(q->native_serial),"output completion");
+                        else result=nvk_completed(q->native_serial,mode!=HW_COMPLETION_RETIRE_READY);
+                    }
+                    if(result>0)retired_output_serial=q->native_serial;
                 }
             } else result=nvk_query_result(q->native_query,&pixels,wait);
             hw_vk_check(result>=0,"query output result");hr=result?S_OK:S_FALSE;
         } else do {
-            ID3D11DeviceContext *context=d3d8_GetD3D11Context();
             hr=ID3D11DeviceContext_GetData(context,(ID3D11Asynchronous *)q->query,
                 q->memory?NULL:(void *)&pixels,q->memory?0:sizeof pixels,0);
             if(hr!=S_FALSE) break;
@@ -2068,7 +2605,8 @@ static void hw_collect_queries_locked(enum HwCompletionMode mode)
              * caches, which cannot be repopulated during this locked pass. */
             int already_invalidated=q->memory==empty_page_memory && lo==empty_page_lo && hi==empty_page_hi;
             int surface_empty=1;
-            if(!already_invalidated) {
+            /* The ring ownership check already covered every output's page. */
+            if(!already_invalidated && !private_ring) {
                 for(HwColor *c=s_hw_colors;c;c=c->next) if(c->memory==q->memory) {
                     if(surface_empty && hw_ranges_overlap(lo,hi-lo,c->memory_offset,hw_color_bytes(c)))surface_empty=0;
                     if(hw_ranges_overlap(c->memory_offset,hw_color_bytes(c),q->offset,4)) hw_copy_color_to_memory(c);
@@ -2078,6 +2616,7 @@ static void hw_collect_queries_locked(enum HwCompletionMode mode)
                     if(hw_ranges_overlap(d->memory_offset,hw_depth_bytes(d),q->offset,4))hw_copy_depth_to_memory(d);
                 }
             }
+            xbox_RetireNativeCodeSharedRange(&q->memory->views,q->offset,4);
             memcpy(q->memory->host_view+q->offset,&q->value,4);
             if(!already_invalidated) {
                 hw_mark_cpu_write(q->memory,q->offset,4,q,surface_empty,HW_PROTECT_COMPLETION);
@@ -2092,13 +2631,23 @@ static void hw_collect_queries_locked(enum HwCompletionMode mode)
     if(consumed) {
         const size_t remaining=count-consumed;
         if(remaining)memmove(s_hw_queries,s_hw_queries+consumed,remaining*sizeof *s_hw_queries);
-        InterlockedExchange64(&s_hw_query_count,(LONG64)remaining);
+        /* Appends and retirement are serialized by the graphics lock.
+         * Subtract only these entries, retaining the asynchronous checkpoint bit. */
+        InterlockedExchangeAdd64(&g_smt9_scan_requests,-(LONG64)consumed);
     }
 }
 static void hw_collect_queries(int wait)
 {
     hw_enter();
     hw_collect_queries_locked(wait?HW_COMPLETION_WAIT:HW_COMPLETION_POLL);
+    hw_leave();
+}
+
+static void hw_wait_idle(void)
+{
+    if(!hw_enabled() || !hw_pending_output(NULL,0,0))return;
+    hw_enter();
+    hw_collect_queries_locked(HW_COMPLETION_WAIT_IDLE);
     hw_leave();
 }
 
@@ -2157,8 +2706,8 @@ static void hw_fixed_line(const Nv2aVshOutput *a,const Nv2aVshOutput *b)
     s_hw_bounds=(RECT){(LONG)s_gpu.clip_x,(LONG)s_gpu.clip_y,(LONG)(s_gpu.clip_x+s_gpu.clip_w),(LONG)(s_gpu.clip_y+s_gpu.clip_h)};
     s_hw_topology=D3D11_PRIMITIVE_TOPOLOGY_LINELIST;note_drawn();
 }
-enum { HW_VK_GEOMETRY_DEPTH_GUARD=9, HW_VK_GEOMETRY_SMOOTH_TRIANGLE };
-static NvkShader *s_hw_vk_geometry[HW_VK_GEOMETRY_SMOOTH_TRIANGLE+1],*s_hw_vk_fixed[2],*s_hw_vk_outputs;
+enum { HW_VK_GEOMETRY_DEPTH_GUARD=9, HW_VK_GEOMETRY_SMOOTH_TRIANGLE, HW_VK_GEOMETRY_PROGRAM_STRIP };
+static NvkShader *s_hw_vk_geometry[HW_VK_GEOMETRY_PROGRAM_STRIP+1],*s_hw_vk_fixed[2],*s_hw_vk_outputs;
 static NvkShader *hw_vk_shader(NvkShader *shader,const char *operation)
 { hw_vk_check(shader!=NULL,operation);return shader; }
 static VkPrimitiveTopology hw_vk_topology(D3D11_PRIMITIVE_TOPOLOGY topology)
@@ -2190,38 +2739,20 @@ static VkStencilOp hw_vk_stencil(DWORD value)
     if(value>=sizeof map/sizeof *map)hw_check(E_INVALIDARG,"native stencil operation");
     return map[value];
 }
-static void hw_vk_draw_state(NvkDraw *draw,HwColor *color,HwDepth *depth)
+static void hw_vk_texture_sampling(NvkTexture *texture,NvkImage *image,DWORD u,DWORD v,DWORD w,
+                                   DWORD border,int linear)
 {
-    const DWORD *rs=d3d8_GetRenderStates();
-    draw->color=hw_vk_render(color);draw->depth=depth?depth->native:NULL;
-    draw->topology=hw_vk_topology(s_hw_topology);
-    draw->wireframe=rs[D3DRS_FILLMODE]==D3DFILL_WIREFRAME;
-    draw->depth_test=rs[D3DRS_ZENABLE]!=0;draw->depth_write=rs[D3DRS_ZWRITEENABLE]!=0;
-    draw->depth_compare=(VkCompareOp)(rs[D3DRS_ZFUNC]-1);
-    draw->stencil=rs[D3DRS_STENCILENABLE]!=0;
-    draw->stencil_state=(VkStencilOpState){hw_vk_stencil(rs[D3DRS_STENCILFAIL]),hw_vk_stencil(rs[D3DRS_STENCILPASS]),
-        hw_vk_stencil(rs[D3DRS_STENCILZFAIL]),(VkCompareOp)(rs[D3DRS_STENCILFUNC]?rs[D3DRS_STENCILFUNC]-1:VK_COMPARE_OP_ALWAYS),
-        rs[D3DRS_STENCILMASK]&255,rs[D3DRS_STENCILWRITEMASK]&255,rs[D3DRS_STENCILREF]};
-    draw->logic=rs[D3DRS_NV2ALOGICOP]!=0;
-    draw->logic_op=(VkLogicOp)(rs[D3DRS_NV2ALOGICOP]&15);
-    draw->blend=rs[D3DRS_ALPHABLENDENABLE]!=0 && !draw->logic;draw->source_blend=hw_vk_blend(rs[D3DRS_SRCBLEND]);
-    draw->destination_blend=hw_vk_blend(rs[D3DRS_DESTBLEND]);draw->blend_op=(VkBlendOp)(rs[D3DRS_BLENDOP]-1);
-    draw->color_mask=rs[D3DRS_COLORWRITEENABLE]&15;
     static const VkSamplerAddressMode address[]={VK_SAMPLER_ADDRESS_MODE_REPEAT,VK_SAMPLER_ADDRESS_MODE_REPEAT,
         VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE};
-    for(unsigned i=0;i<4;i++) {
-        draw->textures[i].image=s_hw_vk_textures[i];
-        if(!draw->textures[i].image)continue;
-        const DWORD *tss=d3d8_GetTSS(i);
-        draw->textures[i].u=address[tss[D3DTSS_ADDRESSU]];draw->textures[i].v=address[tss[D3DTSS_ADDRESSV]];
-        draw->textures[i].w=address[tss[D3DTSS_NV2AADDRESSW]];
-        nv2a_rc_unpack(s_gpu.texs[i].border_color,draw->textures[i].border);
-        draw->textures[i].filter=tss[D3DTSS_MINFILTER]==D3DTEXF_LINEAR?VK_FILTER_LINEAR:VK_FILTER_NEAREST;
-    }
+    texture->image=image;
+    texture->u=address[u];texture->v=address[v];texture->w=address[w];
+    nv2a_rc_unpack(border,texture->border);
+    texture->filter=linear?VK_FILTER_LINEAR:VK_FILTER_NEAREST;
 }
 static unsigned hw_geometry_kind(unsigned mode)
 {
+    if(s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)return HW_VK_GEOMETRY_PROGRAM_STRIP;
     if(s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_POINTLIST)return 2;
     if(s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ)return s_hw_output_active?6:1;
     return s_hw_output_active?(mode==2?7:mode==1?8:5):(mode==2?3:mode==1?4:0);
@@ -2229,19 +2760,23 @@ static unsigned hw_geometry_kind(unsigned mode)
 static NvkShader *hw_vk_geometry_shader(unsigned kind)
 {
     static const char *entries[]={"main","main_line","main_point","main_polygon_line","main_polygon_point",
-        "main_output","main_output_line","main_output_polygon_line","main_output_polygon_point","main_depth_guard","main"};
+        "main_output","main_output_line","main_output_polygon_line","main_output_polygon_point","main_depth_guard","main","main_strip"};
     if(!s_hw_vk_geometry[kind]) {
         const char *source=d3d8_vsh_geometry_source();
-        char *depth_guard=NULL;
+        char *owned_source=NULL;
         if(kind==HW_VK_GEOMETRY_DEPTH_GUARD) {
-            depth_guard=d3d8_vsh_depth_guard_source();
-            hw_check(depth_guard?S_OK:E_OUTOFMEMORY,"depth guard geometry source");
-            source=depth_guard;
+            owned_source=d3d8_vsh_depth_guard_source();
+            hw_check(owned_source?S_OK:E_OUTOFMEMORY,"depth guard geometry source");
+            source=owned_source;
+        } else if(kind==HW_VK_GEOMETRY_PROGRAM_STRIP) {
+            owned_source=d3d8_vsh_program_strip_source();
+            hw_check(owned_source?S_OK:E_OUTOFMEMORY,"program strip geometry source");
+            source=owned_source;
         } else if(kind==HW_VK_GEOMETRY_SMOOTH_TRIANGLE) {
             source=d3d8_vsh_smooth_triangle_source();
         }
         NvkShader *shader=nvk_shader_create(source,entries[kind],VK_SHADER_STAGE_GEOMETRY_BIT);
-        free(depth_guard);
+        free(owned_source);
         s_hw_vk_geometry[kind]=hw_vk_shader(shader,"geometry shader");
     }
     return s_hw_vk_geometry[kind];
@@ -2342,19 +2877,99 @@ static unsigned hw_fixed_fill_empty_prefix(const unsigned char *vertices,unsigne
     return first;
 }
 
-static void hw_flush_batch(void)
+/* Decode the guest state once. Native draws consume it directly. */
+static __declspec(noinline) int hw_set_batch_raster_states(const struct PGRAPHState *draw_pgraph,
+                                                           NvkDraw *draw)
 {
-    const unsigned fill_column_x16=s_hw_fill_column_x16;
-    s_hw_fill_column_x16=0;
-    if(!s_hw_count) { s_hw_program_active=s_hw_output_active=0;return; }
+    uint32_t logic_state=draw_pgraph->regs[NV_PGRAPH_BLEND];
+    DWORD equation;
+    switch(s_gpu.blend_equation) { case 0:case 0x8006:equation=1;break;case 0x800A:equation=2;break;case 0x800B:equation=3;break;case 0x8007:equation=4;break;case 0x8008:equation=5;break;default:hw_check(E_NOTIMPL,"blend equation");equation=0; }
+    const uint32_t mask=s_gpu.color_mask;
+    const uint32_t stencil=draw_pgraph->regs[NV_PGRAPH_CONTROL_1];
+    const uint32_t stencil_ops=draw_pgraph->regs[NV_PGRAPH_CONTROL_2];
+    const DWORD depth_test=s_gpu.depth_test;
+    const DWORD depth_func=depth_test?s_gpu.depth_func-0x1FF:D3DCMP_ALWAYS;
+    const DWORD depth_write=depth_test && s_gpu.depth_mask;
+    const DWORD logic=(logic_state&NV_PGRAPH_BLEND_LOGICOP_ENABLE)
+        ? 0x1500|GET_MASK(logic_state,NV_PGRAPH_BLEND_LOGICOP):0;
+    const DWORD blend=s_gpu.blend_enable;
+    const DWORD source_blend=hw_blend_enum(s_gpu.blend_sfactor);
+    const DWORD destination_blend=hw_blend_enum(s_gpu.blend_dfactor);
+    const DWORD color_mask=((mask>>16)&1)|(((mask>>8)&1)<<1)|((mask&1)<<2)|(((mask>>24)&1)<<3);
+    const DWORD stencil_on=(stencil&NV_PGRAPH_CONTROL_1_STENCIL_TEST_ENABLE)!=0;
+    const DWORD stencil_func=GET_MASK(stencil,NV_PGRAPH_CONTROL_1_STENCIL_FUNC)+1;
+    const DWORD stencil_ref=GET_MASK(stencil,NV_PGRAPH_CONTROL_1_STENCIL_REF);
+    const DWORD stencil_read=GET_MASK(stencil,NV_PGRAPH_CONTROL_1_STENCIL_MASK_READ);
+    const DWORD stencil_write=(draw_pgraph->regs[NV_PGRAPH_CONTROL_0]&NV_PGRAPH_CONTROL_0_STENCIL_WRITE_ENABLE)
+        ? GET_MASK(stencil,NV_PGRAPH_CONTROL_1_STENCIL_MASK_WRITE):0;
+    const DWORD fail=GET_MASK(stencil_ops,NV_PGRAPH_CONTROL_2_STENCIL_OP_FAIL);
+    const DWORD depth_fail=GET_MASK(stencil_ops,NV_PGRAPH_CONTROL_2_STENCIL_OP_ZFAIL);
+    const DWORD pass=GET_MASK(stencil_ops,NV_PGRAPH_CONTROL_2_STENCIL_OP_ZPASS);
+
+    if(draw) {
+        draw->wireframe=0;
+        draw->depth_test=depth_test!=0;draw->depth_write=depth_write!=0;
+        draw->depth_compare=(VkCompareOp)(depth_func-1);
+        draw->stencil=stencil_on!=0;
+        draw->stencil_state=(VkStencilOpState){hw_vk_stencil(fail),hw_vk_stencil(pass),
+            hw_vk_stencil(depth_fail),(VkCompareOp)(stencil_func-1),
+            stencil_read&255,stencil_write&255,stencil_ref};
+        draw->logic=logic!=0;draw->logic_op=(VkLogicOp)(logic&15);
+        draw->blend=blend!=0 && !draw->logic;
+        draw->source_blend=hw_vk_blend(source_blend);
+        draw->destination_blend=hw_vk_blend(destination_blend);
+        draw->blend_op=(VkBlendOp)(equation-1);
+        draw->color_mask=color_mask;
+    } else {
+        const D3D8RenderStateUpdate raster_states[]={
+            {D3DRS_CULLMODE,D3DCULL_NONE}, {D3DRS_FILLMODE,D3DFILL_SOLID},
+            {D3DRS_ZENABLE,depth_test}, {D3DRS_ZFUNC,depth_func}, {D3DRS_ZWRITEENABLE,depth_write},
+            {D3DRS_NV2ALOGICOP,logic}, {D3DRS_ALPHABLENDENABLE,blend},
+            {D3DRS_SRCBLEND,source_blend}, {D3DRS_DESTBLEND,destination_blend},
+            {D3DRS_BLENDOP,equation}, {D3DRS_COLORWRITEENABLE,color_mask},
+            {D3DRS_STENCILENABLE,stencil_on}, {D3DRS_STENCILFUNC,stencil_func},
+            {D3DRS_STENCILREF,stencil_ref}, {D3DRS_STENCILMASK,stencil_read},
+            {D3DRS_STENCILWRITEMASK,stencil_write}, {D3DRS_STENCILFAIL,fail},
+            {D3DRS_STENCILZFAIL,depth_fail}, {D3DRS_STENCILPASS,pass},
+        };
+        d3d8_SetRenderStates(raster_states, sizeof raster_states/sizeof raster_states[0]);
+    }
+    /* Page protection uses the original stencil codes, including reserved zero. */
+    return depth_write || (stencil_on && (stencil_write&255) &&
+        (fail!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP ||
+         depth_fail!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP ||
+         pass!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP));
+}
+
+/* The draw mutates its own copy. Reuse the register decode under the existing
+ * hardware lock, including after a checkpoint replaces the raw registers. */
+static const NV2ACombinerState *hw_decoded_combiner(const Nv2aCombiner *registers)
+{
+    static Nv2aCombiner previous;
+    static NV2ACombinerState decoded;
+    static int valid;
+    if (!valid || memcmp(&previous, registers, sizeof previous) != 0) {
+        memset(&decoded, 0, sizeof decoded);
+        d3d8_combiners_from_nv2a(registers, &decoded);
+        previous = *registers;
+        valid = 1;
+    }
+    return &decoded;
+}
+
+/* Keep the large draw-state frame behind the empty-batch check, including
+ * optimized builds: an empty flush must not probe pages for unused state. */
+static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x16,NV2ANativeFixed *fixed)
+{
     hw_enter();
     uint64_t timing_start=gpu_timing_clock();
     HwColor *color=hw_color(0);
     struct PGRAPHState *const draw_pgraph=&nv2a_get_state()->pgraph;
     HwDepth *depth=(s_gpu.depth_test || (draw_pgraph->regs[NV_PGRAPH_CONTROL_1]&NV_PGRAPH_CONTROL_1_STENCIL_TEST_ENABLE))?hw_depth():NULL;
     ID3D11DeviceContext *ctx=d3d8_GetD3D11Context();
-    const int direct_fill=s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-    NvkDraw native_draw={0};NV2ANativeGeometry geometry={0};NV2ANativeFixed fixed;
+    const int direct_fill=s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && s_hw_fixed_active;
+    const int native_strip=s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && !s_hw_fixed_active;
+    NvkDraw native_draw={0};NV2ANativeGeometry geometry={0};
     unsigned vertex_constant_count=NV2A_VS_MAX_CONSTANTS;
     int constant_w=0;
     struct PGRAPHState *offset_pg=draw_pgraph;
@@ -2379,39 +2994,8 @@ static void hw_flush_batch(void)
     timing_start=gpu_timing_clock();
     DWORD fill_mode=D3DFILL_SOLID;
     int polygon_modes=s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ && polygon_modes_active(offset_pg);
-    uint32_t logic_state=draw_pgraph->regs[NV_PGRAPH_BLEND];
-    DWORD equation;
-    switch(s_gpu.blend_equation) { case 0:case 0x8006:equation=1;break;case 0x800A:equation=2;break;case 0x800B:equation=3;break;case 0x8007:equation=4;break;case 0x8008:equation=5;break;default:hw_check(E_NOTIMPL,"blend equation");equation=0; }
-    uint32_t mask=s_gpu.color_mask;
-    uint32_t stencil=draw_pgraph->regs[NV_PGRAPH_CONTROL_1];
-    uint32_t stencil_ops=draw_pgraph->regs[NV_PGRAPH_CONTROL_2];
-    uint32_t stencil_write=draw_pgraph->regs[NV_PGRAPH_CONTROL_0]&NV_PGRAPH_CONTROL_0_STENCIL_WRITE_ENABLE;
-
-    const D3D8RenderStateUpdate raster_states[]={
-        {D3DRS_CULLMODE, D3DCULL_NONE},
-        {D3DRS_FILLMODE, fill_mode},
-        {D3DRS_ZENABLE, s_gpu.depth_test},
-        {D3DRS_ZFUNC, s_gpu.depth_test?s_gpu.depth_func-0x1FF:D3DCMP_ALWAYS},
-        {D3DRS_ZWRITEENABLE, s_gpu.depth_test && s_gpu.depth_mask},
-        {D3DRS_NV2ALOGICOP, (logic_state&NV_PGRAPH_BLEND_LOGICOP_ENABLE)?
-        0x1500|GET_MASK(logic_state,NV_PGRAPH_BLEND_LOGICOP):0},
-        {D3DRS_ALPHABLENDENABLE, s_gpu.blend_enable},
-        {D3DRS_SRCBLEND, hw_blend_enum(s_gpu.blend_sfactor)},
-        {D3DRS_DESTBLEND, hw_blend_enum(s_gpu.blend_dfactor)},
-        {D3DRS_BLENDOP, equation},
-        {D3DRS_COLORWRITEENABLE, ((mask>>16)&1)|(((mask>>8)&1)<<1)|((mask&1)<<2)|(((mask>>24)&1)<<3)},
-        {D3DRS_STENCILENABLE, (stencil&NV_PGRAPH_CONTROL_1_STENCIL_TEST_ENABLE)!=0},
-        {D3DRS_STENCILFUNC, GET_MASK(stencil,NV_PGRAPH_CONTROL_1_STENCIL_FUNC)+1},
-        {D3DRS_STENCILREF, GET_MASK(stencil,NV_PGRAPH_CONTROL_1_STENCIL_REF)},
-        {D3DRS_STENCILMASK, GET_MASK(stencil,NV_PGRAPH_CONTROL_1_STENCIL_MASK_READ)},
-        {D3DRS_STENCILWRITEMASK, stencil_write?GET_MASK(stencil,NV_PGRAPH_CONTROL_1_STENCIL_MASK_WRITE):0},
-        {D3DRS_STENCILFAIL, GET_MASK(stencil_ops,NV_PGRAPH_CONTROL_2_STENCIL_OP_FAIL)},
-        {D3DRS_STENCILZFAIL, GET_MASK(stencil_ops,NV_PGRAPH_CONTROL_2_STENCIL_OP_ZFAIL)},
-        {D3DRS_STENCILPASS, GET_MASK(stencil_ops,NV_PGRAPH_CONTROL_2_STENCIL_OP_ZPASS)},
-    };
-    d3d8_SetRenderStates(raster_states, sizeof raster_states/sizeof raster_states[0]);
-    NV2ACombinerState combiner={0};
-    d3d8_combiners_from_nv2a(&s_gpu.rc,&combiner);
+    const int writes_depth=hw_set_batch_raster_states(draw_pgraph,native_vulkan?&native_draw:NULL);
+    NV2ACombinerState combiner=*hw_decoded_combiner(&s_gpu.rc);
     unsigned combiner_count=(unsigned)combiner.num_stages;
     combiner.clip_plane_mode=s_gpu.clip_plane_mode;
     NV2APSConstants constants={0};
@@ -2451,33 +3035,39 @@ static void hw_flush_batch(void)
             combiner.dependent_source[stage]=texture_dependent_source(stage);
         }
         if(mode==1 || mode==2) combiner.projected_mask|=1u<<stage;
-        if(texture_stage_samples(mode) && texture_luma_stage(stage))combiner.luma_mask|=1u<<stage;
+        const int samples=texture_stage_samples(mode);
+        if(samples && texture_luma_stage(stage))combiner.luma_mask|=1u<<stage;
         unsigned shadow=texture_shadow_mode(stage);
         if(shadow && (mode==1 || mode==2)) {
             combiner.shadow_bits[stage]=shadow;combiner.shadow_mask|=1u<<stage;
             if(mode==2)combiner.shadow_project_mask|=1u<<stage;
             combiner.shadow_function=draw_pgraph->regs[NV_PGRAPH_SHADOWCTL]&7;
         }
-        if(texture_stage_samples(mode) && texture_alpha_kill_enabled(stage)) combiner.alpha_kill_mask|=1u<<stage;
-        if(texture_stage_samples(mode)) {
+        if(samples && texture_alpha_kill_enabled(stage)) combiner.alpha_kill_mask|=1u<<stage;
+        if(samples) {
             combiner.color_key_mode[stage]=texture_color_key_mode(stage);
             constants.color_key[stage]=draw_pgraph->regs[NV_PGRAPH_COLORKEYCOLOR0+stage*4];
             constants.color_key_mask[stage]=texture_color_key_mask(stage);
         }
-        hw_texture_bind(stage,color);
-        Texture *texture=&s_gpu.texs[stage];
+        NvkImage *bound_image=(samples || !native_vulkan)?hw_texture_bind(stage,color):NULL;
+        const Texture *texture=&s_gpu.texs[stage];
         DWORD address_u=texture->addr_u,address_v=texture->addr_v;
         if(address_u>5 || address_v>5) hw_check(E_NOTIMPL,"texture address mode");
-        DWORD address_w=texture_volume(texture) && texture_stage_samples(mode)?texture_address_w(stage):D3DTADDRESS_WRAP;
+        if(native_vulkan && !bound_image)continue;
+        DWORD address_w=texture_volume(texture) && samples?texture_address_w(stage):D3DTADDRESS_WRAP;
         uint32_t mag=(texture->filter>>24)&15,min=(texture->filter>>16)&255;
         int linear=mag==2 || mag==4 || min==2 || min==4 || min==6;
-        d3d8_SetNV2ATextureSampling(stage,address_u,address_v,address_w,texture->border_color,
-                                     linear?D3DTEXF_LINEAR:D3DTEXF_POINT);
+        if(native_vulkan)
+            hw_vk_texture_sampling(&native_draw.textures[stage],bound_image,address_u,address_v,address_w,
+                                   texture->border_color,linear);
+        else
+            d3d8_SetNV2ATextureSampling(stage,address_u,address_v,address_w,texture->border_color,
+                                        linear?D3DTEXF_LINEAR:D3DTEXF_POINT);
     }
-    if(native_vulkan && combiner.num_stages && s_hw_vk_textures[0] &&
+    if(native_vulkan && combiner.num_stages && native_draw.textures[0].image &&
        combiner.tex_mode[0]==NV2A_TEXMODE_2D && (combiner.projected_mask&1u) &&
        !(combiner.luma_mask&1u) && !(combiner.shadow_mask&1u) &&
-       nvk_image_format(s_hw_vk_textures[0])==VK_FORMAT_B8G8R8A8_UNORM)
+       nvk_image_format(native_draw.textures[0].image)==VK_FORMAT_B8G8R8A8_UNORM)
         combiner.texture0_unorm=1;
     gpu_timing_finish(timing_start,&s_gpu.hardware_texture_ticks);
     timing_start=gpu_timing_clock();
@@ -2541,69 +3131,67 @@ static void hw_flush_batch(void)
             else hw_check(d3d8_vsh_bind_native(program,length,s_hw_program_revision,nv2a_vsh_constant(0),&geometry,s_hw_topology,&s_hw_program_inputs),"native vertex program binding");
         } else {
             struct PGRAPHState *pg=point_pg;
-            memset(&fixed,0,sizeof fixed);
+            memset(fixed,0,sizeof *fixed);
             uint32_t c=pg->regs[NV_PGRAPH_CSV0_C],d=pg->regs[NV_PGRAPH_CSV0_D];
-            fixed.flags[0]=(c&NV_PGRAPH_CSV0_C_LIGHTING)!=0;
-            fixed.flags[1]=(c&NV_PGRAPH_CSV0_C_NORMALIZATION_ENABLE)!=0;
-            fixed.flags[2]=(c&NV_PGRAPH_CSV0_C_LOCALEYE)!=0;
-            fixed.flags[3]=(c&NV_PGRAPH_CSV0_C_SEPARATE_SPECULAR)!=0;
+            fixed->flags[0]=(c&NV_PGRAPH_CSV0_C_LIGHTING)!=0;
+            fixed->flags[1]=(c&NV_PGRAPH_CSV0_C_NORMALIZATION_ENABLE)!=0;
+            fixed->flags[2]=(c&NV_PGRAPH_CSV0_C_LOCALEYE)!=0;
+            fixed->flags[3]=(c&NV_PGRAPH_CSV0_C_SEPARATE_SPECULAR)!=0;
             const uint32_t texgen[2]={pg->regs[NV_PGRAPH_CSV1_A],pg->regs[NV_PGRAPH_CSV1_B]};
-            const uint32_t texgen_mask=NV_PGRAPH_CSV1_A_T0_S|NV_PGRAPH_CSV1_A_T0_T|
-                                       NV_PGRAPH_CSV1_A_T0_R|NV_PGRAPH_CSV1_A_T0_Q;
-            const int generate_texcoords=((texgen[0]|texgen[1])&(texgen_mask|(texgen_mask<<16)))!=0;
+            const bool generate_texcoords = texgen_modes_enabled(texgen[0], texgen[1]);
             unsigned texture_matrix_enabled=0;
             for(unsigned stage=0;stage<4;stage++) {
-                fixed.texture_matrix[stage]=pg->texture_matrix_enable[stage];
-                texture_matrix_enabled|=fixed.texture_matrix[stage];
+                fixed->texture_matrix[stage]=pg->texture_matrix_enable[stage];
+                texture_matrix_enabled|=fixed->texture_matrix[stage];
                 if(!generate_texcoords) continue;
                 for(unsigned component=0;component<4;component++) {
                     uint32_t mask=NV_PGRAPH_CSV1_A_T0_S<<(component*3+(stage%2)*16);
-                    fixed.texgen[stage][component]=GET_MASK(texgen[stage/2],mask);
+                    fixed->texgen[stage][component]=GET_MASK(texgen[stage/2],mask);
                 }
             }
-            if(fixed.flags[0]) {
-                memcpy(fixed.scene,pg->ltctxa[NV_IGRAPH_XF_LTCTXA_FR_AMB],sizeof fixed.scene);
-                memcpy(fixed.emission,pg->ltctxa[NV_IGRAPH_XF_LTCTXA_CM_COL],sizeof fixed.emission);
-                fixed.sources[0]=GET_MASK(c,NV_PGRAPH_CSV0_C_EMISSION);
-                fixed.sources[1]=GET_MASK(c,NV_PGRAPH_CSV0_C_AMBIENT);
-                fixed.sources[2]=GET_MASK(c,NV_PGRAPH_CSV0_C_DIFFUSE);
-                fixed.sources[3]=GET_MASK(c,NV_PGRAPH_CSV0_C_SPECULAR);
-                fixed.material[0]=pg->material_alpha;
-                memcpy(&fixed.material[1],pg->specular_params,12);
-                memcpy(fixed.specular_second,pg->specular_params+3,12);
+            if(fixed->flags[0]) {
+                memcpy(fixed->scene,pg->ltctxa[NV_IGRAPH_XF_LTCTXA_FR_AMB],sizeof fixed->scene);
+                memcpy(fixed->emission,pg->ltctxa[NV_IGRAPH_XF_LTCTXA_CM_COL],sizeof fixed->emission);
+                fixed->sources[0]=GET_MASK(c,NV_PGRAPH_CSV0_C_EMISSION);
+                fixed->sources[1]=GET_MASK(c,NV_PGRAPH_CSV0_C_AMBIENT);
+                fixed->sources[2]=GET_MASK(c,NV_PGRAPH_CSV0_C_DIFFUSE);
+                fixed->sources[3]=GET_MASK(c,NV_PGRAPH_CSV0_C_SPECULAR);
+                fixed->material[0]=pg->material_alpha;
+                memcpy(&fixed->material[1],pg->specular_params,12);
+                memcpy(fixed->specular_second,pg->specular_params+3,12);
                 if(geometry.point_flags[2]) {
-                    memcpy(fixed.back_scene,pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BR_AMB],sizeof fixed.back_scene);
-                    memcpy(fixed.back_emission,pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL],sizeof fixed.back_emission);
-                    fixed.back_material[0]=pg->back_material_alpha;
-                    memcpy(&fixed.back_material[1],pg->back_specular_params,12);
-                    memcpy(fixed.back_specular_second,pg->back_specular_params+3,12);
-                    for(unsigned source=0;source<4;source++)fixed.back_sources[source]=(pg->back_material_sources>>(source*2))&3u;
+                    memcpy(fixed->back_scene,pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BR_AMB],sizeof fixed->back_scene);
+                    memcpy(fixed->back_emission,pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL],sizeof fixed->back_emission);
+                    fixed->back_material[0]=pg->back_material_alpha;
+                    memcpy(&fixed->back_material[1],pg->back_specular_params,12);
+                    memcpy(fixed->back_specular_second,pg->back_specular_params+3,12);
+                    for(unsigned source=0;source<4;source++)fixed->back_sources[source]=(pg->back_material_sources>>(source*2))&3u;
                 }
             }
-            fixed.skinning[0]=GET_MASK(d,NV_PGRAPH_CSV0_D_SKIN);
-            fixed.skinning[1]=GET_MASK(d,NV_PGRAPH_CSV0_D_TEXGEN_REF);
+            fixed->skinning[0]=GET_MASK(d,NV_PGRAPH_CSV0_D_SKIN);
+            fixed->skinning[1]=GET_MASK(d,NV_PGRAPH_CSV0_D_TEXGEN_REF);
             /* Without an eye-space consumer, pass the texture attributes straight through. */
-            fixed.direct_attributes=!fixed.flags[0] && !fixed.skinning[0] && !geometry.point_flags[0] &&
+            fixed->direct_attributes=!fixed->flags[0] && !fixed->skinning[0] && !geometry.point_flags[0] &&
                                     !s_gpu.fog_enable && !generate_texcoords && !texture_matrix_enabled;
             for(unsigned i=0;i<8;i++) {
                 unsigned mode=GET_MASK(d,NV_PGRAPH_CSV0_D_LIGHT0<<(i*2));
-                fixed.light_modes[i/4][i%4]=mode;
-                if(!fixed.flags[0] || !mode)continue;
-                memcpy(fixed.half_vector[i],pg->light_infinite_half_vector[i],sizeof fixed.half_vector[i]);
-                memcpy(fixed.direction[i],pg->light_infinite_direction[i],sizeof fixed.direction[i]);
-                memcpy(fixed.position[i],pg->light_local_position[i],sizeof fixed.position[i]);
-                memcpy(fixed.attenuation[i],pg->light_local_attenuation[i],sizeof fixed.attenuation[i]);
-                memcpy(fixed.ambient[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_AMB+i*6],16);
-                memcpy(fixed.diffuse[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_DIF+i*6],16);
-                memcpy(fixed.specular[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_SPC+i*6],16);
+                fixed->light_modes[i/4][i%4]=mode;
+                if(!fixed->flags[0] || !mode)continue;
+                memcpy(fixed->half_vector[i],pg->light_infinite_half_vector[i],sizeof fixed->half_vector[i]);
+                memcpy(fixed->direction[i],pg->light_infinite_direction[i],sizeof fixed->direction[i]);
+                memcpy(fixed->position[i],pg->light_local_position[i],sizeof fixed->position[i]);
+                memcpy(fixed->attenuation[i],pg->light_local_attenuation[i],sizeof fixed->attenuation[i]);
+                memcpy(fixed->ambient[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_AMB+i*6],16);
+                memcpy(fixed->diffuse[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_DIF+i*6],16);
+                memcpy(fixed->specular[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_SPC+i*6],16);
                 if(geometry.point_flags[2]) {
-                    memcpy(fixed.back_ambient[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_BAMB+i*6],16);
-                    memcpy(fixed.back_diffuse[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_BDIF+i*6],16);
-                    memcpy(fixed.back_specular[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_BSPC+i*6],16);
+                    memcpy(fixed->back_ambient[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_BAMB+i*6],16);
+                    memcpy(fixed->back_diffuse[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_BDIF+i*6],16);
+                    memcpy(fixed->back_specular[i],pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_BSPC+i*6],16);
                 }
-                memcpy(&fixed.attenuation[i][3],&pg->ltc1[NV_IGRAPH_XF_LTC1_r0+i][0],4);
-                memcpy(fixed.spot_falloff[i],pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_K+i*2],16);
-                memcpy(fixed.spot_direction[i],pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_SPT+i*2],16);
+                memcpy(&fixed->attenuation[i][3],&pg->ltc1[NV_IGRAPH_XF_LTC1_r0+i][0],4);
+                memcpy(fixed->spot_falloff[i],pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_K+i*2],16);
+                memcpy(fixed->spot_direction[i],pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_SPT+i*2],16);
             }
             if(native_vulkan) {
                 if(!s_hw_vk_fixed[direct_fill]) {
@@ -2614,7 +3202,7 @@ static void hw_flush_batch(void)
                     free(source);
                 }
                 native_draw.vertex=s_hw_vk_fixed[direct_fill];
-            } else hw_check(d3d8_vsh_bind_fixed(nv2a_vsh_constant(0),&geometry,&fixed,s_hw_topology),"native fixed vertex binding");
+            } else hw_check(d3d8_vsh_bind_fixed(nv2a_vsh_constant(0),&geometry,fixed,s_hw_topology),"native fixed vertex binding");
         }
     } else if(native_vulkan) {
         if(!s_hw_vk_outputs)s_hw_vk_outputs=hw_vk_shader(nvk_shader_create(d3d8_shaders_nv2a_output_source(),"main",VK_SHADER_STAGE_VERTEX_BIT),"vertex outputs");
@@ -2664,7 +3252,7 @@ static void hw_flush_batch(void)
             }
             if(s_hw_fixed_active) {
                 native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){&geometry,sizeof geometry,2};
-                native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){&fixed,sizeof fixed,3};
+                native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){fixed,sizeof *fixed,3};
             }
             if(s_hw_output_active) {
                 const unsigned output_locations[]={2,0,1,7,3,4,5,6};native_draw.attribute_count=8;
@@ -2672,13 +3260,33 @@ static void hw_flush_batch(void)
             } else {
                 native_draw.attribute_count=nvk_shader_vertex_attributes(native_draw.vertex,s_hw_program_inputs,native_draw.attributes);
                 if(native_draw.attribute_count>16)hw_check(E_INVALIDARG,"vertex shader inputs");
+                if(s_hw_program_current_bytes) {
+                    for(unsigned i=0;i<native_draw.attribute_count;++i) {
+                        VkVertexInputAttributeDescription *attribute=&native_draw.attributes[i];
+                        const unsigned slot=attribute->offset/16u;
+                        attribute->binding=(s_hw_program_current_slots>>slot)&1u;
+                        attribute->offset=s_hw_program_attribute_offsets[slot];
+                        if(s_hw_program_vertex_stride==28 && !attribute->binding) {
+                            switch(attribute->offset) {
+                            case 0: attribute->format=VK_FORMAT_R32G32B32A32_SFLOAT; break;
+                            case 16: attribute->format=VK_FORMAT_B8G8R8A8_UNORM; break;
+                            case 32:
+                                attribute->format=VK_FORMAT_R32G32_SFLOAT;
+                                attribute->offset=20;
+                                break;
+                            default: hw_check(E_INVALIDARG,"packed vertex attribute offset");
+                            }
+                        }
+                    }
+                }
             }
         } else {
             native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){output_screen,sizeof output_screen,0};
             const unsigned locations[]={2,0,1,7,3,4,5,6};native_draw.attribute_count=8;
             for(unsigned i=0;i<8;i++)native_draw.attributes[i]=(VkVertexInputAttributeDescription){locations[i],0,VK_FORMAT_R32G32B32A32_SFLOAT,i*16};
         }
-        hw_vk_draw_state(&native_draw,color,depth);
+        native_draw.color=hw_vk_render(color);native_draw.depth=depth?depth->native:NULL;
+        native_draw.topology=hw_vk_topology(s_hw_topology);
         /* Per-polygon passes can still change depth offset and stipple. */
         if(!polygon_modes && !native_draw.depth && !native_draw.depth_test && !native_draw.stencil &&
            native.skip_xy_clipping && !native.stipple_enabled && native.flags[1] && !native.flags[2] &&
@@ -2700,7 +3308,8 @@ static void hw_flush_batch(void)
     UINT vertex_stride=sizeof *s_hw_vertices;
     if(s_hw_program_active)vertex_stride=s_hw_program_vertex_stride;
     uint32_t vertex_bytes=s_hw_program_active?s_hw_program_vertex_count*vertex_stride:s_hw_count*sizeof *s_hw_vertices;
-    uint32_t index_bytes=s_hw_program_active && !direct_fill?s_hw_count*sizeof(uint32_t):0;
+    if(s_hw_program_active)vertex_bytes+=s_hw_program_current_bytes;
+    uint32_t index_bytes=s_hw_program_active && !direct_fill && !native_strip?s_hw_count*sizeof(uint32_t):0;
     uint32_t bytes=vertex_bytes+index_bytes;
     ID3D11Buffer *vertices_buffer=NULL;
     UINT offset=0;
@@ -2711,7 +3320,19 @@ static void hw_flush_batch(void)
     if(native_vulkan) {
         native_draw.vertices=vertex_data;
         native_draw.vertex_bytes=vertex_bytes;native_draw.stride=vertex_stride;native_draw.count=s_hw_count;
-        if(index_bytes)native_draw.indices=s_hw_program_upload.indices;
+        native_draw.current_bytes=s_hw_program_active?s_hw_program_current_bytes:0;
+        if(s_hw_strip_snapshot.mapped) {
+            native_draw.vertices=s_hw_strip_snapshot.mapped;
+            native_draw.upload_generation=&s_hw_strip_snapshot.generation;
+            native_draw.upload_offset=&s_hw_strip_snapshot.offset;
+        }
+        if(index_bytes) {
+            native_draw.indices=s_hw_program_upload.indices;
+            if(s_hw_deferred_indices.pending) {
+                native_draw.prepare_indices=hw_prepare_program_indices;
+                native_draw.indices_context=NULL;
+            }
+        }
         if(entry && entry->valid) {
             if(entry->upload_primitive!=s_gpu.prim || entry->upload_provoking!=provoking || entry->upload_indices!=s_hw_count)
                 entry->upload_generation=0;
@@ -2747,7 +3368,7 @@ static void hw_flush_batch(void)
         }
     }
     hw_begin_color_write(color);
-    hw_depth_draw_write(depth);
+    hw_depth_draw_write(depth,writes_depth);
     if(polygon_modes) {
         /* Keep original primitive order. Face-specific modes are separate
          * native raster consumers of each primitive, never reordered batches. */
@@ -2801,9 +3422,27 @@ static void hw_flush_batch(void)
     if(bounds.right>(LONG)color->width) bounds.right=(LONG)color->width;
     if(bounds.bottom>(LONG)color->height) bounds.bottom=(LONG)color->height;
     hw_end_color_write(color,bounds);
+    if(s_hw_strip_snapshot.mapped)nvk_end_vertex_snapshot(&s_hw_strip_snapshot);
+    s_hw_deferred_indices.pending=0;
     s_hw_count=0;s_hw_program_active=0;s_hw_fixed_active=0;
     if(!native_vulkan)hw_check(ID3D11Device_GetDeviceRemovedReason(d3d8_GetD3D11Device()),"hardware device status");
     gpu_timing_finish(timing_start,&s_gpu.hardware_submit_ticks);
     hw_leave();
 }
 
+/* Fixed-function lighting storage is needed only by fixed draws. Keep its
+ * lifetime through submission without reserving it for programmable draws. */
+static __declspec(noinline) void hw_flush_fixed_batch(unsigned fill_column_x16)
+{
+    NV2ANativeFixed fixed;
+    hw_flush_nonempty_batch(fill_column_x16,&fixed);
+}
+
+static void hw_flush_batch(void)
+{
+    const unsigned fill_column_x16=s_hw_fill_column_x16;
+    s_hw_fill_column_x16=0;
+    if(!s_hw_count) { s_hw_program_active=s_hw_output_active=0;return; }
+    if(s_hw_fixed_active)hw_flush_fixed_batch(fill_column_x16);
+    else hw_flush_nonempty_batch(fill_column_x16,NULL);
+}

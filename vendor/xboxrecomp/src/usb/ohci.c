@@ -52,6 +52,8 @@ extern uint32_t xbox_AllocThreadTib(void);
 /* ---- OHCI 1.0a operational registers, by byte offset ------------------- */
 #define HcRevision              0x00
 #define HcControl               0x04
+#define HCFS_MASK               0xC0u
+#define HCFS_OPERATIONAL        0x80u
 #define HcCommandStatus         0x08
 #define HcInterruptStatus       0x0C
 #define HcInterruptEnable       0x10
@@ -156,6 +158,14 @@ static unsigned s_ndp = OHCI_PORTS;
 static int s_npads = 1;          /* RECOMP_USB_PADS */
 static int s_enabled;
 static int s_trace;
+#if defined(_WIN32)
+static HANDLE s_operational_event;
+
+static int ohci_is_operational(uint32_t control)
+{
+    return (control & HCFS_MASK) == HCFS_OPERATIONAL;
+}
+#endif
 
 static uint32_t *reg_of(OhciController *hc, uint32_t off)
 {
@@ -206,6 +216,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
     uint32_t aligned = off & ~3u;
     uint32_t *r = reg_of(hc, aligned);
     uint32_t v = (uint32_t)val;
+    uint32_t previous;
 
     hc->writes++;
     if (!r)
@@ -230,7 +241,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
         *r |= v;
         if (*r & CS_HCR) {
             *r &= ~CS_HCR;
-            hc->reg[HcControl / 4] &= ~0xC0u;    /* back to UsbReset state  */
+            hc->reg[HcControl / 4] &= ~HCFS_MASK;    /* back to UsbReset state  */
             hc->reg[HcInterruptStatus / 4] = 0;
             hc->reg[HcInterruptEnable / 4] = 0;
         }
@@ -332,6 +343,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
         break;
     }
 
+    previous = *r;
     if (size == 4) {
         *r = v;
     } else {
@@ -339,6 +351,13 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
         uint32_t mask = ((size == 1) ? 0xFFu : 0xFFFFu) << shift;
         *r = (*r & ~mask) | ((v << shift) & mask);
     }
+#if defined(_WIN32)
+    if (aligned == HcControl && hc->index == s_device_hc && s_operational_event &&
+        !ohci_is_operational(previous) && ohci_is_operational(*r))
+        SetEvent(s_operational_event);
+#else
+    (void)previous;
+#endif
 }
 
 /* ---- the control list -------------------------------------------------- */
@@ -978,7 +997,8 @@ static void ohci_reset(OhciController *hc, uint32_t base, int index)
  * lists come after that answer, not before it.
  */
 typedef struct OhciWorkerState {
-    unsigned waited;int plugged;uint32_t last_status;unsigned repeats;
+    unsigned reserved_startup_wait; /* Retains the serialized OHCI field layout. */
+    int plugged;uint32_t last_status;unsigned repeats;
     int held_off_warned;unsigned last_ack,first_port,settle;
 } OhciWorkerState;
 static OhciWorkerState s_worker;
@@ -1007,6 +1027,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         g_fs_base = tib;
     }
     xbox_CheckpointDeviceLeave(XBOX_CHECKPOINT_USB);
+    const ULONGLONG started = GetTickCount64();
 
     for (;;) {
         OhciController *hc = &s_hc[s_device_hc];
@@ -1014,19 +1035,18 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         uint32_t pass_done = 0;     /* this pass's done queue, newest first */
 
         Sleep(OHCI_TICK_MS);
-        int stop=0;
+        int stop=0, wait_for_operational=0;
         xbox_CheckpointDeviceEnter(XBOX_CHECKPOINT_USB);
         do {
         control = hc->reg[HcControl / 4];
         enable  = hc->reg[HcInterruptEnable / 4];
 
-        /* Operational is HCFS == 10b in bits 7:6. Interrupting a controller
-         * the driver has not started yet is not a test of anything. */
-        if ((control & 0xC0u) != 0x80u) {
-            if (++s_worker.waited > 1500) {            /* 30 s and it never started */
-                stop=1;break;
-            }
-            continue;
+        /* The guest starts or resumes the controller with an HcControl write.
+         * A cold graphics startup can delay that write. Park outside the
+         * checkpoint lock until the guest or a restored state starts it. */
+        if (!ohci_is_operational(control)) {
+            wait_for_operational=1;
+            break;
         }
         if (!(enable & INTR_MIE))
             continue;
@@ -1049,8 +1069,9 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             s_worker.plugged = 1;
             s_plugged_pads = 1;
             s_worker.first_port = port;
-            fprintf(stderr, "  [OHCI0] operational after %u ms; device "
-                            "arriving on port 1\n", s_worker.waited * 20);
+            fprintf(stderr, "  [OHCI%d] operational after %llu ms; device "
+                            "arriving on port %u\n", hc->index,
+                    (unsigned long long)(GetTickCount64() - started), port + 1);
             fflush(stderr);
         }
 
@@ -1217,6 +1238,9 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         } while (0);
         xbox_CheckpointDeviceLeave(XBOX_CHECKPOINT_USB);
         if (stop) break;
+        if (wait_for_operational &&
+            WaitForSingleObject(s_operational_event, INFINITE) != WAIT_OBJECT_0)
+            break;
     }
     return 0;
 }
@@ -1294,11 +1318,21 @@ void xbox_OhciInit(void)
 
 #if defined(_WIN32)
     {
+        s_operational_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!s_operational_event) {
+            fprintf(stderr, "  OHCI: cannot create controller wake event (error %lu)\n",
+                    GetLastError());
+            return;
+        }
         xbox_CheckpointDeviceCreating(XBOX_CHECKPOINT_USB);
         HANDLE th = CreateThread(NULL, 0, ohci_thread, NULL, 0, NULL);
-        if (th)
+        if (th) {
             CloseHandle(th);
-        else xbox_CheckpointDeviceCreated(XBOX_CHECKPOINT_USB);
+        } else {
+            CloseHandle(s_operational_event);
+            s_operational_event = NULL;
+            xbox_CheckpointDeviceCreated(XBOX_CHECKPOINT_USB);
+        }
     }
 #endif
 }
@@ -1379,7 +1413,12 @@ int xbox_OhciLoadCheckpoint(FILE *in)
     memcpy(g_ctrl_buf_,saved.control,sizeof g_ctrl_buf_);memcpy(g_ctrl_len_,saved.control_len,sizeof g_ctrl_len_);
     memcpy(g_ctrl_sent_,saved.control_sent,sizeof g_ctrl_sent_);
     s_n_report=saved.reports;s_n_ctrl=saved.controls;s_n_out_ep0=saved.out_ep0;s_n_out_other=saved.out_other;
-    usb_gamepad_apply_checkpoint(pads);usb_gamepad_free_checkpoint(pads);return 1;
+    usb_gamepad_apply_checkpoint(pads);usb_gamepad_free_checkpoint(pads);
+#if defined(_WIN32)
+    if (s_operational_event && ohci_is_operational(s_hc[s_device_hc].reg[HcControl / 4]))
+        SetEvent(s_operational_event);
+#endif
+    return 1;
 }
 
 void xbox_OhciReport(void)

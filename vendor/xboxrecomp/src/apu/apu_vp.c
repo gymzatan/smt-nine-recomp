@@ -21,6 +21,8 @@
 
 #include "apu_state.h"
 #include "fpconv.h"
+#include "kernel/xbox_memory_layout.h"
+#include <stddef.h>
 
 /* #define DEBUG_MCPX */
 
@@ -173,7 +175,8 @@ static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
         d->vp.voice_locked[v / 64] &= ~mask;
     }
 
-    qemu_cond_signal(&d->cond);
+    /* Setting the lock cannot make the voice-unlocked predicate true. */
+    if (!lock && d->voice_waiters) qemu_cond_signal(&d->cond);
 }
 
 static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
@@ -194,14 +197,44 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
     d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
 }
 
+/* Keep coefficient conversion out of the integer command loop. */
+static
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void fe_set_hrir(MCPXAPUState *d, uint32_t method, uint32_t argument)
+{
+    if (method != NV1BA0_PIO_SET_HRIR_X) {
+        assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+        const unsigned slot = (method - NV1BA0_PIO_SET_HRIR) / 4;
+        int8_t left0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
+        int8_t right0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
+        int8_t left1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
+        int8_t right1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
+        int coeff_idx = slot * 2;
+        set_hrir_coeff_tar(d, 0, coeff_idx, left0);
+        set_hrir_coeff_tar(d, 1, coeff_idx, right0);
+        set_hrir_coeff_tar(d, 0, coeff_idx + 1, left1);
+        set_hrir_coeff_tar(d, 1, coeff_idx + 1, right1);
+        return;
+    }
+    assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+    int8_t left30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
+    int8_t right30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
+    int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
+    set_hrir_coeff_tar(d, 0, 30, left30);
+    set_hrir_coeff_tar(d, 1, 30, right30);
+    d->vp.hrtf.entries[d->vp.hrtf.current_entry].itd = s6p9_to_float(itd);
+}
+
 /* ============================================================
  * Front-End method dispatch
  * ============================================================ */
 
-static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+static inline void fe_trace_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 {
-    unsigned int slot;
-
     if (g_dbg.trace_enabled && method == SE2FE_IDLE_VOICE)
         fprintf(stderr, "  [APUFE] idle voice=%u fectl=%08X heads=%04X/%04X/%04X vpvaddr=%08X\n",
                 argument, d->regs[NV_PAPU_FECTL], d->regs[NV_PAPU_TVL2D],
@@ -217,13 +250,37 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
                 (unsigned long)GetCurrentThreadId(),
                 method, argument, d->regs[NV_PAPU_FECV], d->vp.ssl_base_page,
                 d->regs[NV_PAPU_VPSSLADDR]);
+}
+
+static inline void fe_publish_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+{
     d->regs[NV_PAPU_FEDECMETH] = method;
     d->regs[NV_PAPU_FEDECPARAM] = argument;
+}
+
+static inline void fe_select_voice(MCPXAPUState *d, uint32_t argument)
+{
+    d->regs[NV_PAPU_FECV] = argument;
+}
+
+static inline void fe_set_voice_lock(MCPXAPUState *d, uint32_t argument)
+{
+    voice_lock(d, (uint16_t)d->regs[NV_PAPU_FECV], argument & 1);
+}
+
+static void fe_methods(MCPXAPUState *d, uint32_t method, uint32_t argument,
+                       const uint32_t tail[][2], unsigned remaining)
+{
+    unsigned int slot;
+
+next_method:
+    fe_trace_method(d, method, argument);
+    fe_publish_method(d, method, argument);
     unsigned int selected_handle, list;
 
     switch (method) {
     case NV1BA0_PIO_VOICE_LOCK:
-        voice_lock(d, (uint16_t)d->regs[NV_PAPU_FECV], argument & 1);
+        fe_set_voice_lock(d, argument);
         break;
 
     case NV1BA0_PIO_SET_ANTECEDENT_VOICE:
@@ -358,7 +415,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
 
     case NV1BA0_PIO_SET_CURRENT_VOICE:
-        d->regs[NV_PAPU_FECV] = argument;
+        fe_select_voice(d, argument);
         break;
 
     case NV1BA0_PIO_SET_VOICE_CFG_VBIN:
@@ -521,26 +578,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 
     default:
         /* Handle range-based cases that can't use case ranges in MSVC */
-        if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
-            assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
-            slot = (method - NV1BA0_PIO_SET_HRIR) / 4;
-            int8_t left0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
-            int8_t right0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
-            int8_t left1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
-            int8_t right1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
-            int coeff_idx = slot * 2;
-            set_hrir_coeff_tar(d, 0, coeff_idx, left0);
-            set_hrir_coeff_tar(d, 1, coeff_idx, right0);
-            set_hrir_coeff_tar(d, 0, coeff_idx + 1, left1);
-            set_hrir_coeff_tar(d, 1, coeff_idx + 1, right1);
-        } else if (method == NV1BA0_PIO_SET_HRIR_X) {
-            assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
-            int8_t left30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
-            int8_t right30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
-            int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
-            set_hrir_coeff_tar(d, 0, 30, left30);
-            set_hrir_coeff_tar(d, 1, 30, right30);
-            d->vp.hrtf.entries[d->vp.hrtf.current_entry].itd = s6p9_to_float(itd);
+        if (method >= NV1BA0_PIO_SET_HRIR && method <= NV1BA0_PIO_SET_HRIR_X) {
+            fe_set_hrir(d, method, argument);
         } else if (method >= NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET &&
                    method < NV1BA0_PIO_SET_SSL_SEGMENT_LENGTH + 8 * 64) {
             assert((method & 0x3) == 0);
@@ -565,11 +604,28 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         }
         break;
     }
+
+    if (!remaining) return;
+    method = tail[0][0] - 0x20000u;
+    argument = tail[0][1];
+    ++tail;
+    --remaining;
+    goto next_method;
 }
 
 /* ============================================================
  * VP MMIO read/write (exposed to apu_core.c)
  * ============================================================ */
+
+const uint32_t mcpx_apu_vp_free_bytes = 0x80;
+
+#ifdef _WIN32
+/* The native title's constant register read shares this value and checks the
+ * existing trace flag before taking its leaf path. */
+_Static_assert(offsetof(struct McpxApuDebug, trace_enabled) == 0 && sizeof(g_dbg.trace_enabled) == 1,
+               "native APU trace flag layout");
+_Static_assert(NV1BA0_PIO_FREE == 0x10, "native APU voice FIFO register");
+#endif
 
 uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size)
 {
@@ -577,7 +633,7 @@ uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size)
 
     switch (addr) {
     case NV1BA0_PIO_FREE:
-        return 0x80; /* Always pretend queue is empty */
+        return mcpx_apu_vp_free_bytes; /* Always pretend queue is empty */
     default:
         break;
     }
@@ -590,8 +646,135 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
     MCPXAPUState *d = (MCPXAPUState *)opaque;
     (void)size;
 
-    /* Dispatch known methods through fe_method */
-    fe_method(d, (uint32_t)addr, (uint32_t)val);
+    fe_methods(d, (uint32_t)addr, (uint32_t)val, NULL, 0);
+}
+
+static void vp_sequence_error(const uint32_t write[2])
+{
+    fprintf(stderr, "[STOP] unsupported APU VP write: offset=%05X value=%08X\n",
+            write[0], write[1]);
+    exit(5);
+}
+
+void mcpx_apu_submit_vp_sequence(MCPXAPUState *d, const uint32_t writes[][2], unsigned count)
+{
+    if (!count) return;
+    if (!d) vp_sequence_error(writes[0]);
+
+    qemu_mutex_lock(&d->lock);
+    fe_methods(d, writes[0][0] - 0x20000u, writes[0][1], writes + 1, count - 1);
+    qemu_mutex_unlock(&d->lock);
+}
+
+#ifdef _WIN32
+static inline void fe_record_voice_register(MCPXAPUState *d, uint32_t method,
+                                            hwaddr offset, uint32_t argument)
+{
+    fe_publish_method(d, method, argument);
+    voice_write_register(d, offset, argument);
+}
+
+static inline void fe_begin_generated_volume(MCPXAPUState *d, const uint32_t *values)
+{
+    const uint32_t voice = values[0];
+    fe_publish_method(d, NV1BA0_PIO_SET_CURRENT_VOICE, voice);
+    fe_select_voice(d, voice);
+    const uint32_t lock = values[1];
+    fe_trace_method(d, NV1BA0_PIO_VOICE_LOCK, lock);
+    fe_publish_method(d, NV1BA0_PIO_VOICE_LOCK, lock);
+    fe_set_voice_lock(d, lock);
+}
+
+_Static_assert(NV_PAVS_VOICE_TAR_VOLB == NV_PAVS_VOICE_TAR_VOLA + sizeof(uint32_t) &&
+               NV_PAVS_VOICE_TAR_VOLC == NV_PAVS_VOICE_TAR_VOLB + sizeof(uint32_t),
+               "Voice volume registers must be contiguous");
+_Static_assert(NV1BA0_PIO_SET_VOICE_TAR_VOLB == NV1BA0_PIO_SET_VOICE_TAR_VOLA + sizeof(uint32_t) &&
+               NV1BA0_PIO_SET_VOICE_TAR_VOLC == NV1BA0_PIO_SET_VOICE_TAR_VOLB + sizeof(uint32_t),
+               "Voice volume methods must be contiguous");
+
+static inline void fe_write_volume_prefix(MCPXAPUState *d, uint8_t *target,
+                                          const uint32_t *values, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned offset = i * sizeof(uint32_t);
+        const uint32_t volume = values[i];
+        fe_publish_method(d, NV1BA0_PIO_SET_VOICE_TAR_VOLA + offset, volume);
+        *(uint32_t *)(target + offset) = volume;
+    }
+}
+
+__declspec(noinline) static void fe_invalid_volume_span(
+    MCPXAPUState *d, hwaddr first, const uint32_t *values, uint8_t *ram)
+{
+    const unsigned valid = ram && first < XBOX_TOTAL_RAM
+        ? (unsigned)((XBOX_TOTAL_RAM - first) / sizeof(uint32_t)) : 0;
+    if (valid)
+        fe_write_volume_prefix(d, ram + first, values, valid);
+    const unsigned offset = valid * sizeof(uint32_t);
+    fe_publish_method(d, NV1BA0_PIO_SET_VOICE_TAR_VOLA + offset, values[valid]);
+    /* Report the first invalid word after publishing exactly its valid prefix. */
+    (void)mcpx_apu_phys(first + offset, sizeof(uint32_t));
+}
+
+static inline void fe_commit_generated_volume(MCPXAPUState *d, const uint32_t *values)
+{
+    /* Under d->lock the selected voice and its physical RAM binding stay fixed. */
+    const hwaddr first = voice_register_address(d, (uint16_t)d->regs[NV_PAPU_FECV],
+                                                NV_PAVS_VOICE_TAR_VOLA);
+    uint8_t *const ram = g_apu_ram_ptr;
+    if (!ram || first > XBOX_TOTAL_RAM - 3 * sizeof(uint32_t)) {
+        fe_invalid_volume_span(d, first, values, ram);
+        return;
+    }
+    fe_write_volume_prefix(d, ram + first, values, 3);
+    const uint32_t unlock = values[3];
+    fe_trace_method(d, NV1BA0_PIO_VOICE_LOCK, unlock);
+    fe_publish_method(d, NV1BA0_PIO_VOICE_LOCK, unlock);
+    fe_set_voice_lock(d, unlock);
+}
+
+void mcpx_apu_submit_generated_volume_values(MCPXAPUState *d, const uint32_t *values, unsigned count)
+{
+    if (!count) return;
+    if (!d) {
+        const uint32_t first_method = count == 5 ? NV1BA0_PIO_SET_VOICE_CFG_FMT : NV1BA0_PIO_SET_CURRENT_VOICE;
+        const uint32_t write[2] = {0x20000u + first_method, values[0]};
+        vp_sequence_error(write);
+    }
+
+    qemu_mutex_lock(&d->lock);
+    switch (count) {
+    case 3:
+        fe_begin_generated_volume(d, values);
+        fe_record_voice_register(d, NV1BA0_PIO_SET_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN, values[2]);
+        break;
+    case 5:
+        fe_record_voice_register(d, NV1BA0_PIO_SET_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT, values[0]);
+        fe_commit_generated_volume(d, values + 1);
+        break;
+    case 6:
+        fe_begin_generated_volume(d, values);
+        fe_commit_generated_volume(d, values + 2);
+        break;
+    default: {
+        const uint32_t write[2] = {0x20000u, values[0]};
+        vp_sequence_error(write);
+    }
+    }
+    qemu_mutex_unlock(&d->lock);
+}
+#endif
+
+void mcpx_apu_mmio_write_vp_sequence(MCPXAPUState *d, const uint32_t writes[][2], unsigned count)
+{
+    if (d) {
+        for (unsigned i = 0; i < count; ++i) {
+            uint32_t addr = writes[i][0];
+            if (addr < 0x20000 || addr >= 0x30000 || (addr & 3))
+                vp_sequence_error(writes[i]);
+        }
+    }
+    mcpx_apu_submit_vp_sequence(d, writes, count);
 }
 
 /* ============================================================
@@ -1326,13 +1509,15 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
 
             if (!VOICE_GET_FIXED_MASK(d, v, NV_PAVS_VOICE_PAR_STATE,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
-                fe_method(d, SE2FE_IDLE_VOICE, v);
+                fe_methods(d, SE2FE_IDLE_VOICE, v, NULL, 0);
             } else {
                 /* The original dispatcher waits for VOICE_LOCK before
                  * consuming descriptors. Keep that gate on the direct path. */
                 while (is_voice_locked(d, v)) {
                     if (qatomic_read(&d->pause_requested)) return;
+                    ++d->voice_waiters;
                     qemu_cond_timedwait(&d->cond, &d->lock, 1);
+                    --d->voice_waiters;
                 }
                 /* Process voice directly (single-threaded) */
                 voice_process(d, mixbins, d->vp.sample_buf, v, list);

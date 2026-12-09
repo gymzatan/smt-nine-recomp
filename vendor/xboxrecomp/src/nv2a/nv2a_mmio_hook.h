@@ -31,7 +31,9 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t offset, int is_write,
  */
 void nv2a_hook_init(ptrdiff_t xbox_mem_offset);
 
-/* Direct lifted word accesses use the same NV2A aperture and handlers. */
+/* Direct lifted accesses use the same NV2A aperture and handlers. */
+uint8_t nv2a_guest_read8(uint32_t address);
+void nv2a_guest_write8(uint32_t address, uint8_t value);
 uint32_t nv2a_guest_read32(uint32_t address);
 void nv2a_guest_write32(uint32_t address, uint32_t value);
 

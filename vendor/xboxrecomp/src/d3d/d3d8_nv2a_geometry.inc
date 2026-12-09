@@ -149,6 +149,15 @@ NV2A_GEOMETRY_FILL
 #undef NV2A_GEOMETRY_POLYGON
 #undef NV2A_GEOMETRY_INPUTS
 
+static const char nv2a_program_strip_entry[] =
+"\n"
+"[maxvertexcount(21)] void main_strip(triangle V input[3],uint primitive:SV_PrimitiveID,inout TriangleStream<O> stream) {\n"
+"    V expanded[6]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};\n"
+"    uint a=(primitive&1)?2:0,b=(primitive&1)?0:1,c=(primitive&1)?1:2;\n"
+"    expanded[0]=input[a];expanded[2]=input[b];expanded[4]=input[c];\n"
+"    emit_polygon_fill(expanded,stream);\n"
+"}\n";
+
 static const char nv2a_depth_guard_source[] =
 "// Track position and weights while clipping before interpolating full vertex outputs.\n"
 "struct GuardVertex {float3 xyw;float3 weights;};\n"
@@ -259,20 +268,27 @@ HRESULT d3d8_vsh_bind_geometry(const float *constants,const NV2ANativeGeometry *
 
 static VshCacheEntry *native_program(const DWORD *microcode,int length,uint64_t revision)
 {
-    static DWORD previous_program[NV2A_VS_MAX_INSTRUCTIONS * 4];
-    static int previous_length;
-    static uint32_t previous_hash;
+    /* Titles often alternate vertex programs in the same transform slots. */
+    static struct {
+        DWORD words[NV2A_VS_MAX_INSTRUCTIONS * 4];
+        int length;
+        uint32_t hash;
+    } recent[2];
+    static unsigned active;
     static uint64_t previous_revision;
     if(previous_revision!=revision) {
         size_t program_bytes=(size_t)length*16;
-        if(previous_length!=length || memcmp(previous_program,microcode,program_bytes)) {
-            previous_hash=fnv1a_hash(microcode,program_bytes);
-            memcpy(previous_program,microcode,program_bytes);
-            previous_length=length;
+        if(recent[active].length!=length || memcmp(recent[active].words,microcode,program_bytes)) {
+            active^=1;
+            if(recent[active].length!=length || memcmp(recent[active].words,microcode,program_bytes)) {
+                recent[active].hash=fnv1a_hash(microcode,program_bytes);
+                memcpy(recent[active].words,microcode,program_bytes);
+                recent[active].length=length;
+            }
         }
         previous_revision=revision;
     }
-    uint32_t hash=previous_hash;
+    uint32_t hash=recent[active].hash;
     VshCacheEntry *entry=cache_lookup(hash);
     if(!entry) entry=compile_shader(microcode,length,hash);
     return entry;

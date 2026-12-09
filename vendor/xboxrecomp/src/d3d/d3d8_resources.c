@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <emmintrin.h>
 #include <stdio.h>
 
 /* Forward declarations for mip/slice addressing helpers (defined below,
@@ -492,6 +493,15 @@ BOOL d3d8_format_is_palettized(D3DFORMAT fmt)
     return fmt == D3DFMT_P8;
 }
 
+/* Each chroma lane supplies the same contribution to two adjacent pixels.
+ * Round and shift in signed 32-bit lanes before saturating to byte range. */
+static __inline __m128i yuv_channel_words(__m128i y_lo, __m128i y_hi, __m128i chroma)
+{
+    __m128i lo = _mm_add_epi32(y_lo, _mm_unpacklo_epi32(chroma, chroma));
+    __m128i hi = _mm_add_epi32(y_hi, _mm_unpackhi_epi32(chroma, chroma));
+    return _mm_packs_epi32(_mm_srai_epi32(lo, 8), _mm_srai_epi32(hi, 8));
+}
+
 /* Convert width*height texels of a linear (unswizzled) Xbox layout into
  * the layout the D3D11 texture expects. src uses d3d8_format_bpp()/8,
  * dst uses d3d8_upload_bpp()/8 bytes per pixel. `palette` selects the
@@ -600,7 +610,33 @@ void d3d8_convert_linear_pixels(D3DFORMAT fmt, UINT width, UINT height,
         for (y = 0; y < height; y++) {
             const BYTE *s = src + (size_t)y * width * 2;
             BYTE *d = dst + (size_t)y * width * 4;
-            for (x = 0; x + 1 < width; x += 2) {
+            for (x = 0; width - x >= 8; x += 8) {
+                __m128i packed = _mm_loadu_si128((const __m128i *)(s + (size_t)x * 2));
+                __m128i bytes_lo = _mm_and_si128(packed, _mm_set1_epi16(255));
+                __m128i bytes_hi = _mm_srli_epi16(packed, 8);
+                __m128i luma = yoff ? bytes_hi : bytes_lo;
+                __m128i uv = yoff ? bytes_lo : bytes_hi;
+                luma = _mm_sub_epi16(luma, _mm_set1_epi16(16));
+                uv = _mm_sub_epi16(uv, _mm_set1_epi16(128));
+
+                /* PMADDWD computes 298*(Y-16)+128, and one U,V dot
+                 * product per channel for each of the four pixel pairs. */
+                const __m128i one = _mm_set1_epi16(1);
+                const __m128i scale = _mm_set1_epi32((128 << 16) | 298);
+                __m128i y_lo = _mm_madd_epi16(_mm_unpacklo_epi16(luma, one), scale);
+                __m128i y_hi = _mm_madd_epi16(_mm_unpackhi_epi16(luma, one), scale);
+                __m128i b = yuv_channel_words(y_lo, y_hi, _mm_madd_epi16(uv, _mm_set1_epi32(516)));
+                __m128i g = yuv_channel_words(y_lo, y_hi,
+                    _mm_madd_epi16(uv, _mm_setr_epi16(-100, -208, -100, -208, -100, -208, -100, -208)));
+                __m128i r = yuv_channel_words(y_lo, y_hi, _mm_madd_epi16(uv, _mm_set1_epi32(409 << 16)));
+                __m128i bg = _mm_packus_epi16(b, g);
+                __m128i ra = _mm_packus_epi16(r, _mm_set1_epi16(255));
+                bg = _mm_unpacklo_epi8(bg, _mm_srli_si128(bg, 8));
+                ra = _mm_unpacklo_epi8(ra, _mm_srli_si128(ra, 8));
+                _mm_storeu_si128((__m128i *)(d + (size_t)x * 4), _mm_unpacklo_epi16(bg, ra));
+                _mm_storeu_si128((__m128i *)(d + (size_t)x * 4 + 16), _mm_unpackhi_epi16(bg, ra));
+            }
+            for (; x + 1 < width; x += 2) {
                 int y0 = s[x * 2 + yoff];
                 int u  = s[x * 2 + (1 - yoff)];
                 int y1 = s[x * 2 + 2 + yoff];

@@ -24,6 +24,25 @@
 #include "fpconv.h"
 #include "dsp/debug.h"
 
+
+#include "apu/ownership.h"
+static INIT_ONCE execution_once=INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION execution_lock;
+static BOOL CALLBACK initialize_execution(PINIT_ONCE once,PVOID arg,PVOID *ctx) {
+    (void)once;(void)arg;(void)ctx;InitializeCriticalSection(&execution_lock);return TRUE;
+}
+void apu_dsp_execution_enter(void) {
+    if(!InitOnceExecuteOnce(&execution_once,initialize_execution,NULL,NULL))abort();
+    EnterCriticalSection(&execution_lock);
+}
+void apu_dsp_execution_leave(void) {LeaveCriticalSection(&execution_lock);}
+void apu_dsp_callback_enter(void *opaque) {
+    DSPState *dsp=opaque;MCPXAPUState *d=dsp->dma.rw_opaque;qemu_mutex_lock(&d->lock);
+}
+void apu_dsp_callback_leave(void *opaque) {
+    DSPState *dsp=opaque;MCPXAPUState *d=dsp->dma.rw_opaque;qemu_mutex_unlock(&d->lock);
+}
+
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
 {
     d->monitor.point=d->monitor.ac97_output_channel==7 ? MCPX_APU_DEBUG_MON_AC97 : MCPX_APU_DEBUG_MON_GP_OR_EP;
@@ -263,6 +282,7 @@ static void proc_rst_write(DSPState *dsp, uint32_t oldval, uint32_t val)
 /* Global Processor - programmable DSP */
 static uint64_t gp_read(void *opaque, hwaddr addr, unsigned int size)
 {
+    apu_dsp_execution_enter();
     MCPXAPUState *d = opaque;
 
     assert(size == 4);
@@ -273,25 +293,25 @@ static uint64_t gp_read(void *opaque, hwaddr addr, unsigned int size)
         uint32_t xaddr = (addr - NV_PAPU_GPXMEM) / 4;
         r = dsp_read_memory(d->gp.dsp, 'X', xaddr);
         // fprintf(stderr, "read GP NV_PAPU_GPXMEM [%x] -> %x\n", xaddr, r);
-        return r;
+        apu_dsp_execution_leave(); return r;
     }
     if (addr >= NV_PAPU_GPMIXBUF && addr <= NV_PAPU_GPMIXBUF + 0x400 * 4 - 1) {
         uint32_t xaddr = (addr - NV_PAPU_GPMIXBUF) / 4;
         r = dsp_read_memory(d->gp.dsp, 'X', GP_DSP_MIXBUF_BASE + xaddr);
         // fprintf(stderr, "read GP NV_PAPU_GPMIXBUF [%x] -> %x\n", xaddr, r);
-        return r;
+        apu_dsp_execution_leave(); return r;
     }
     if (addr >= NV_PAPU_GPYMEM && addr <= NV_PAPU_GPYMEM + 0x800 * 4 - 1) {
         uint32_t yaddr = (addr - NV_PAPU_GPYMEM) / 4;
         r = dsp_read_memory(d->gp.dsp, 'Y', yaddr);
         // fprintf(stderr, "read GP NV_PAPU_GPYMEM [%x] -> %x\n", yaddr, r);
-        return r;
+        apu_dsp_execution_leave(); return r;
     }
     if (addr >= NV_PAPU_GPPMEM && addr <= NV_PAPU_GPPMEM + 0x1000 * 4 - 1) {
         uint32_t paddr = (addr - NV_PAPU_GPPMEM) / 4;
         r = dsp_read_memory(d->gp.dsp, 'P', paddr);
         // fprintf(stderr, "read GP NV_PAPU_GPPMEM [%x] -> %x\n", paddr, r);
-        return r;
+        apu_dsp_execution_leave(); return r;
     }
 
     switch (addr) {
@@ -305,11 +325,12 @@ static uint64_t gp_read(void *opaque, hwaddr addr, unsigned int size)
     }
     DPRINTF("mcpx apu GP: read [0x%" HWADDR_PRIx "] -> 0x%lx\n", addr, r);
 
-    return r;
+    apu_dsp_execution_leave(); return r;
 }
 
 static void gp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 {
+    apu_dsp_execution_enter();
     MCPXAPUState *d = opaque;
 
     qemu_mutex_lock(&d->lock);
@@ -323,25 +344,25 @@ static void gp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
         uint32_t xaddr = (addr - NV_PAPU_GPXMEM) / 4;
         // fprintf(stderr, "gp write xmem %x = %x\n", xaddr, val);
         dsp_write_memory(d->gp.dsp, 'X', xaddr, val);
-        qemu_mutex_unlock(&d->lock); return;
+        qemu_mutex_unlock(&d->lock); apu_dsp_execution_leave(); return;
     }
     if (addr >= NV_PAPU_GPMIXBUF && addr <= NV_PAPU_GPMIXBUF + 0x400 * 4 - 1) {
         uint32_t xaddr = (addr - NV_PAPU_GPMIXBUF) / 4;
         // fprintf(stderr, "gp write xmixbuf %x = %x\n", xaddr, val);
         dsp_write_memory(d->gp.dsp, 'X', GP_DSP_MIXBUF_BASE + xaddr, val);
-        qemu_mutex_unlock(&d->lock); return;
+        qemu_mutex_unlock(&d->lock); apu_dsp_execution_leave(); return;
     }
     if (addr >= NV_PAPU_GPYMEM && addr <= NV_PAPU_GPYMEM + 0x800 * 4 - 1) {
         uint32_t yaddr = (addr - NV_PAPU_GPYMEM) / 4;
         // fprintf(stderr, "gp write ymem %x = %x\n", yaddr, val);
         dsp_write_memory(d->gp.dsp, 'Y', yaddr, val);
-        qemu_mutex_unlock(&d->lock); return;
+        qemu_mutex_unlock(&d->lock); apu_dsp_execution_leave(); return;
     }
     if (addr >= NV_PAPU_GPPMEM && addr <= NV_PAPU_GPPMEM + 0x1000 * 4 - 1) {
         uint32_t paddr = (addr - NV_PAPU_GPPMEM) / 4;
         // fprintf(stderr, "gp write pmem %x = %x\n", paddr, val);
         dsp_write_memory(d->gp.dsp, 'P', paddr, val);
-        qemu_mutex_unlock(&d->lock); return;
+        qemu_mutex_unlock(&d->lock); apu_dsp_execution_leave(); return;
     }
 
     switch (addr) {
@@ -359,6 +380,7 @@ static void gp_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     }
 
     qemu_mutex_unlock(&d->lock);
+    apu_dsp_execution_leave();
 }
 
 const MemoryRegionOps gp_ops = {
@@ -369,6 +391,7 @@ const MemoryRegionOps gp_ops = {
 /* Encode Processor - encoding DSP */
 static uint64_t ep_read(void *opaque, hwaddr addr, unsigned int size)
 {
+    apu_dsp_execution_enter();
     MCPXAPUState *d = opaque;
 
     assert(size == 4);
@@ -379,19 +402,19 @@ static uint64_t ep_read(void *opaque, hwaddr addr, unsigned int size)
         uint32_t xaddr = (addr - NV_PAPU_EPXMEM) / 4;
         r = dsp_read_memory(d->ep.dsp, 'X', xaddr);
         // fprintf(stderr, "read EP  NV_PAPU_EPXMEM [%x] -> %x\n", xaddr, r);
-        return r;
+        apu_dsp_execution_leave(); return r;
     }
     if (addr >= NV_PAPU_EPYMEM && addr <= NV_PAPU_EPYMEM + 0x100 * 4 - 1) {
         uint32_t yaddr = (addr - NV_PAPU_EPYMEM) / 4;
         r = dsp_read_memory(d->ep.dsp, 'Y', yaddr);
         // fprintf(stderr, "read EP  NV_PAPU_EPYMEM [%x] -> %x\n", yaddr, r);
-        return r;
+        apu_dsp_execution_leave(); return r;
     }
     if (addr >= NV_PAPU_EPPMEM && addr <= NV_PAPU_EPPMEM + 0x1000 * 4 - 1) {
         uint32_t paddr = (addr - NV_PAPU_EPPMEM) / 4;
         r = dsp_read_memory(d->ep.dsp, 'P', paddr);
         // fprintf(stderr, "read EP  NV_PAPU_EPPMEM [%x] -> %x\n", paddr, r);
-        return r;
+        apu_dsp_execution_leave(); return r;
     }
 
     switch (addr) {
@@ -404,11 +427,12 @@ static uint64_t ep_read(void *opaque, hwaddr addr, unsigned int size)
     }
     DPRINTF("mcpx apu EP: read [0x%" HWADDR_PRIx "] -> 0x%lx\n", addr, r);
 
-    return r;
+    apu_dsp_execution_leave(); return r;
 }
 
 static void ep_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 {
+    apu_dsp_execution_enter();
     MCPXAPUState *d = opaque;
 
     qemu_mutex_lock(&d->lock);
@@ -422,19 +446,19 @@ static void ep_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
         uint32_t xaddr = (addr - NV_PAPU_EPXMEM) / 4;
         dsp_write_memory(d->ep.dsp, 'X', xaddr, val);
         // fprintf(stderr, "ep write xmem %x = %x\n", xaddr, val);
-        qemu_mutex_unlock(&d->lock); return;
+        qemu_mutex_unlock(&d->lock); apu_dsp_execution_leave(); return;
     }
     if (addr >= NV_PAPU_EPYMEM && addr <= NV_PAPU_EPYMEM + 0x100 * 4 - 1) {
         uint32_t yaddr = (addr - NV_PAPU_EPYMEM) / 4;
         dsp_write_memory(d->ep.dsp, 'Y', yaddr, val);
         // fprintf(stderr, "ep write ymem %x = %x\n", yaddr, val);
-        qemu_mutex_unlock(&d->lock); return;
+        qemu_mutex_unlock(&d->lock); apu_dsp_execution_leave(); return;
     }
     if (addr >= NV_PAPU_EPPMEM && addr <= NV_PAPU_EPPMEM + 0x1000 * 4 - 1) {
         uint32_t paddr = (addr - NV_PAPU_EPPMEM) / 4;
         // fprintf(stderr, "ep write pmem %x = %x\n", paddr, val);
         dsp_write_memory(d->ep.dsp, 'P', paddr, val);
-        qemu_mutex_unlock(&d->lock); return;
+        qemu_mutex_unlock(&d->lock); apu_dsp_execution_leave(); return;
     }
 
     switch (addr) {
@@ -452,6 +476,7 @@ static void ep_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     }
 
     qemu_mutex_unlock(&d->lock);
+    apu_dsp_execution_leave();
 }
 
 const MemoryRegionOps ep_ops = {
@@ -461,7 +486,8 @@ const MemoryRegionOps ep_ops = {
 
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
-    /* Write VP results to the GP DSP MIXBUF. */
+    /* The DSP execution lock owns MIXBUF. Let VP methods use the device mutex
+     * while this frame converts its private mix bins. */
     _Static_assert(NUM_MIXBINS * NUM_SAMPLES_PER_FRAME == DSP_MIXBUFFER_SIZE,
                    "VP mixbins must cover GP MIXBUF");
     uint32_t *const mixbuffer = dsp_jit_gp_mixbuffer(d->gp.dsp);
@@ -480,6 +506,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
 #endif
     }
 
+    qemu_mutex_lock(&d->lock);
     bool ep_enabled = (d->ep.regs[NV_PAPU_EPRST] & NV_PAPU_GPRST_GPRST) &&
                       (d->ep.regs[NV_PAPU_EPRST] & NV_PAPU_GPRST_GPDSPRST);
 
@@ -490,7 +517,9 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
         dsp_set_halt_requested(d->gp.dsp, false);
         dsp_set_cycle_count(d->gp.dsp, 0);
         do {
+            qemu_mutex_unlock(&d->lock);
             dsp_run(d->gp.dsp, 1000);
+            qemu_mutex_lock(&d->lock);
         } while (!dsp_get_halt_requested(d->gp.dsp) && d->gp.realtime);
         g_dbg.gp.cycles = dsp_get_cycle_count(d->gp.dsp);
 
@@ -512,7 +541,9 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
             dsp_set_halt_requested(d->ep.dsp, false);
             dsp_set_cycle_count(d->ep.dsp, 0);
             do {
-                dsp_run(d->ep.dsp, 1000);
+                qemu_mutex_unlock(&d->lock);
+            dsp_run(d->ep.dsp, 1000);
+            qemu_mutex_lock(&d->lock);
             } while (!dsp_get_halt_requested(d->ep.dsp) && d->ep.realtime);
             g_dbg.ep.cycles = dsp_get_cycle_count(d->ep.dsp);
         }

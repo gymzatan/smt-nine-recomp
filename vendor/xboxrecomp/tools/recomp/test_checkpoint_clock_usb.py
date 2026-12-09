@@ -56,6 +56,30 @@ static void memory_objects(void) {
     memset(XBOX_TO_NATIVE(0x91000),0,32);BRIDGE_MEM32(0x9100c)=0x11000;BRIDGE_MEM32(0x91010)=0x55;
     memset(XBOX_TO_NATIVE(0x93000),0,44);BRIDGE_MEM32(0x93000)=0x11004;BRIDGE_MEM32(0x93008)=7;BRIDGE_MEM32(0x9300c)=20;
 }
+/* No consumer runs in this mode. Only the queue producer can signal the event. */
+static void check_dpc_queue_wake(void) {
+    HANDLE wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    assert(wake && !g_timer_irq_event);
+    g_timer_irq_event = wake;
+    memcpy(XBOX_TO_NATIVE(0x95000), XBOX_TO_NATIVE(0x91000), 32);
+    BRIDGE_MEM32(g_esp + 4) = 1;
+    BRIDGE_MEM32(g_esp + 8) = 2;
+    BRIDGE_MEM32(g_esp) = 0x91000;
+    bridge_KeInsertQueueDpc();
+    assert(g_eax == 1 && WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    bridge_KeInsertQueueDpc();
+    assert(g_eax == 0 && WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    BRIDGE_MEM32(g_esp) = 0x95000;
+    bridge_KeInsertQueueDpc();
+    assert(g_eax == 1 && WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+    assert(kernel_remove_dpc(0x91000) && kernel_remove_dpc(0x95000));
+    kernel_drain_dpcs(); /* The worker retires cancelled queue slots. */
+    bridge_KeInsertQueueDpc();
+    assert(g_eax == 1 && WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    assert(kernel_remove_dpc(0x95000));
+    g_timer_irq_event = NULL;
+    CloseHandle(wake);
+}
 static void transfer(void) {
     wr32(0x50000,TD_DP_IN<<19);wr32(0x50004,0x51008);wr32(0x5000c,0x5100f);
     assert(ohci_do_td(&s_hc[0],3,0x50000)==TD_CC_NOERROR);
@@ -126,6 +150,7 @@ int main(int argc,char **argv) {
     *(uint32_t *)((char *)xbe+0x12c)=0x11020;memset((char *)xbe+0x1020,0,24);
     *(uint32_t *)((char *)xbe+0x1030)=16;
     assert(xbox_MemoryLayoutInit(xbe,bytes));free(xbe);memory_objects();
+    if (!strcmp(argv[1], "dpc-wake")) { check_dpc_queue_wake(); return 0; }
     xbox_CheckpointStartKernelDevices();xbox_OhciInit();(void)xbox_ReadTimeStampCounter();Sleep(20);
     assert(xbox_CheckpointBootstrapBegin());uint64_t expected[8],later[8];clock_values(expected);Sleep(80);clock_values(later);
     assert(!memcmp(expected,later,sizeof expected));
@@ -185,3 +210,10 @@ def test_periodic_timer_signals_before_callback_and_cancels_from_callback(native
     result=subprocess.run([str(executable),'periodic',str(xbe),str(tmp_path/'periodic')],
                           capture_output=True,text=True,errors='replace',timeout=20)
     assert result.returncode==0,result.stdout+result.stderr
+
+
+def test_new_dpc_queue_work_signals_worker(native_clock_usb, tmp_path):
+    executable, xbe = native_clock_usb
+    result = subprocess.run([str(executable), 'dpc-wake', str(xbe), str(tmp_path/'queue')],
+                            capture_output=True, text=True, errors='replace', timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr

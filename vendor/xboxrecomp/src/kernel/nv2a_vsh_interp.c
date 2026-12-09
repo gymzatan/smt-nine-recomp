@@ -91,38 +91,18 @@ static uint32_t instruction_inputs(const Nv2aVshInstruction *ins)
             return 1u << ins->input;
     return 0;
 }
-void nv2a_vsh_decode_instruction(const uint32_t ins[4], Nv2aVshInstruction *d)
+static inline void decode_program_fields(const uint32_t ins[4], Nv2aVshInstruction *d)
 {
     d->mac = (uint8_t)field(ins, 1, 21, 4);
     d->ilu = (uint8_t)field(ins, 1, 25, 3);
-    d->constant = (uint8_t)field(ins, 1, 13, 8);
     d->input = (uint8_t)field(ins, 1, 9, 4);
-    d->relative = (uint8_t)field(ins, 3, 1, 1);
-    d->mac_mask = (uint8_t)field(ins, 3, 24, 4);
-    d->ilu_mask = (uint8_t)field(ins, 3, 16, 4);
-    d->temp = (uint8_t)field(ins, 3, 20, 4);
     d->out_mask = (uint8_t)field(ins, 3, 12, 4);
     d->out_address = (uint8_t)field(ins, 3, 3, 8);
     d->out_to_register = (uint8_t)field(ins, 3, 11, 1);
-    d->out_from_ilu = (uint8_t)field(ins, 3, 2, 1);
     d->final = (uint8_t)field(ins, 3, 0, 1);
-    for (int which = 0; which < 3; ++which) {
-        Nv2aVshSource *src = &d->source[which];
-        uint32_t swz;
-        if (which == 0) {
-            src->neg = (uint8_t)field(ins, 1, 8, 1); swz = field(ins, 1, 0, 8);
-            src->mux = (uint8_t)field(ins, 2, 26, 2); src->reg = (uint8_t)field(ins, 2, 28, 4);
-        } else if (which == 1) {
-            src->neg = (uint8_t)field(ins, 2, 25, 1); swz = field(ins, 2, 17, 8);
-            src->mux = (uint8_t)field(ins, 2, 11, 2); src->reg = (uint8_t)field(ins, 2, 13, 4);
-        } else {
-            src->neg = (uint8_t)field(ins, 2, 10, 1); swz = field(ins, 2, 2, 8);
-            src->mux = (uint8_t)field(ins, 3, 28, 2);
-            src->reg = (uint8_t)((field(ins, 2, 0, 2) << 2) | field(ins, 3, 30, 2));
-        }
-        for (int i = 0; i < 4; ++i)
-            src->swizzle[i] = (uint8_t)((swz >> (6 - 2 * i)) & 3);
-    }
+    d->source[0].mux = (uint8_t)field(ins, 2, 26, 2);
+    d->source[1].mux = (uint8_t)field(ins, 2, 11, 2);
+    d->source[2].mux = (uint8_t)field(ins, 3, 28, 2);
     /* Operands consumed by run_mac/run_ilu; reserved MACs retain A. */
     d->sources_used = d->mac ? 1 : 0;
     if (d->mac == 2 || (d->mac >= 4 && d->mac <= 12)) d->sources_used |= 2;
@@ -130,13 +110,38 @@ void nv2a_vsh_decode_instruction(const uint32_t ins[4], Nv2aVshInstruction *d)
     d->inputs_read = instruction_inputs(d);
 }
 
-/* Uploads can change several words of the same instruction. Refresh the
- * existing decoded array once before a consumer observes the current words,
- * including a consumer in the middle of a partial upload. */
+void nv2a_vsh_decode_instruction(const uint32_t ins[4], Nv2aVshInstruction *d)
+{
+    decode_program_fields(ins,d);
+    d->constant = (uint8_t)field(ins, 1, 13, 8);
+    d->relative = (uint8_t)field(ins, 3, 1, 1);
+    d->mac_mask = (uint8_t)field(ins, 3, 24, 4);
+    d->ilu_mask = (uint8_t)field(ins, 3, 16, 4);
+    d->temp = (uint8_t)field(ins, 3, 20, 4);
+    d->out_from_ilu = (uint8_t)field(ins, 3, 2, 1);
+    for (int which = 0; which < 3; ++which) {
+        Nv2aVshSource *src = &d->source[which];
+        uint32_t swz;
+        if (which == 0) {
+            src->neg = (uint8_t)field(ins, 1, 8, 1); swz = field(ins, 1, 0, 8);
+            src->reg = (uint8_t)field(ins, 2, 28, 4);
+        } else if (which == 1) {
+            src->neg = (uint8_t)field(ins, 2, 25, 1); swz = field(ins, 2, 17, 8);
+            src->reg = (uint8_t)field(ins, 2, 13, 4);
+        } else {
+            src->neg = (uint8_t)field(ins, 2, 10, 1); swz = field(ins, 2, 2, 8);
+            src->reg = (uint8_t)((field(ins, 2, 0, 2) << 2) | field(ins, 3, 30, 2));
+        }
+        for (int i = 0; i < 4; ++i)
+            src->swizzle[i] = (uint8_t)((swz >> (6 - 2 * i)) & 3);
+    }
+}
+
+/* The interpreter and disassembler need fully decoded instructions.
+ * Coalesce word uploads until one of them observes the program. */
 static void update_decoded(void)
 {
     if(s_decoded_first>=s_decoded_limit)return;
-    s_program_info.valid=0;
     for (uint32_t slot=s_decoded_first;slot<s_decoded_limit;slot++) {
         if (!s_decoded_dirty[slot]) continue;
         nv2a_vsh_decode_instruction(s_program[slot],&s_decoded[slot]);
@@ -148,15 +153,17 @@ static void update_decoded(void)
 
 static void update_program_info(void)
 {
-    update_decoded();
     if(s_program_info.valid && s_program_info.start==s_start_slot)return;
     uint32_t inputs=0;
     int length=0,writes_constants=0;
     for(uint32_t slot=s_start_slot;slot<NV2A_VSH_SLOTS;++slot) {
-        const Nv2aVshInstruction *ins=&s_decoded[slot];
-        inputs|=ins->inputs_read;
-        writes_constants|=ins->out_mask && !ins->out_to_register && ins->out_address<NV2A_VSH_CONSTANTS;
-        if(ins->final) {
+        /* The hardware path consumes the original words. Only extract the
+         * fields needed to describe that program to the renderer. */
+        Nv2aVshInstruction fields;
+        decode_program_fields(s_program[slot],&fields);
+        inputs|=fields.inputs_read;
+        writes_constants|=fields.out_mask && !fields.out_to_register && fields.out_address<NV2A_VSH_CONSTANTS;
+        if(fields.final) {
             length=(int)(slot-s_start_slot+1);
             break;
         }
@@ -193,14 +200,20 @@ void nv2a_vsh_set_load_slot(uint32_t slot)
     s_load_word = 0;
 }
 
+static inline void mark_program_slot_dirty(uint32_t slot)
+{
+    s_decoded_dirty[slot] = 1;
+    s_program_info.valid = 0;
+    if (slot < s_decoded_first) s_decoded_first = slot;
+    if (slot >= s_decoded_limit) s_decoded_limit = slot + 1;
+}
+
 void nv2a_vsh_program_word(uint32_t word)
 {
     if (s_load_slot < NV2A_VSH_SLOTS &&
         s_program[s_load_slot][s_load_word] != word) {
         s_program[s_load_slot][s_load_word] = word;
-        s_decoded_dirty[s_load_slot]=1;
-        if (s_load_slot<s_decoded_first) s_decoded_first=s_load_slot;
-        if (s_load_slot>=s_decoded_limit) s_decoded_limit=s_load_slot+1;
+        mark_program_slot_dirty(s_load_slot);
     }
     if (++s_load_word == 4) {
         s_load_word = 0;
@@ -211,7 +224,38 @@ void nv2a_vsh_program_word(uint32_t word)
 /* Native resources share the exact scalar storage, dirty tracking and cursor. */
 void nv2a_vsh_program_words(const uint32_t *words, uint32_t count)
 {
-    for (uint32_t i=0;i<count;++i) nv2a_vsh_program_word(words[i]);
+    while (count && s_load_word) {
+        nv2a_vsh_program_word(*words++);
+        --count;
+    }
+    /* Equal complete words need no stores or dirty work, but consume the cursor. */
+    if (s_load_slot < NV2A_VSH_SLOTS) {
+        uint32_t equal_words = count & ~3u;
+        uint32_t available_words = (NV2A_VSH_SLOTS - s_load_slot) * 4;
+        if (equal_words > available_words) equal_words = available_words;
+        if (equal_words >= 8 &&
+            !memcmp(s_program[s_load_slot], words, (size_t)equal_words * sizeof *words)) {
+            s_load_slot += equal_words / 4;
+            words += equal_words;
+            count -= equal_words;
+        }
+    }
+    while (count >= 4 && s_load_slot < NV2A_VSH_SLOTS) {
+        uint32_t *instruction = s_program[s_load_slot];
+        int changed = 0;
+        /* Preserve ordered reads and writes for overlapping internal input. */
+        for (unsigned i = 0; i < 4; i++) {
+            if (instruction[i] != words[i]) {
+                instruction[i] = words[i];
+                changed = 1;
+            }
+        }
+        if (changed) mark_program_slot_dirty(s_load_slot);
+        ++s_load_slot;
+        words += 4;
+        count -= 4;
+    }
+    for (uint32_t i = 0; i < count; ++i) nv2a_vsh_program_word(words[i]);
 }
 
 void nv2a_vsh_set_start_slot(uint32_t slot) { s_start_slot = slot; }
@@ -234,11 +278,13 @@ void nv2a_vsh_constant_word(uint32_t word)
     }
 }
 
-/* Use the same raw storage and cursor operation as scalar uploads. */
-void nv2a_vsh_constant_words(const uint32_t *words, uint32_t count)
+/* The load method aligns the cursor before a complete native packet. */
+void nv2a_vsh_constant_vectors(const uint32_t *words, uint32_t vectors)
 {
-    for (uint32_t i = 0; i < count; ++i)
-        nv2a_vsh_constant_word(words[i]);
+    for (; vectors; --vectors, words += 4, ++s_const_load) {
+        if (s_const_load < NV2A_VSH_CONSTANTS)
+            memcpy(s_const[s_const_load], words, sizeof s_const[0]);
+    }
 }
 
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])

@@ -37,6 +37,9 @@ extern "C" {
 /* Base address of all XBE files in Xbox memory */
 #define XBOX_BASE_ADDRESS       0x00010000
 
+/* The first device aperture excluded from direct host string transfers. */
+#define XBOX_NV2A_BASE 0xFD000000u
+
 /* Observe existing fatal endpoints before they bypass CRT exit handlers.
  * The observer writes diagnostics; callers retain their original termination. */
 typedef void (*XboxFatalErrorReporter)(const char *reason,unsigned code);
@@ -133,7 +136,13 @@ void xbox_SetTotalRam(size_t bytes);
  * @param xbe_size  Size of the XBE file.
  * @return TRUE on success, FALSE on failure.
  */
+#if defined(_WIN64)
+/* Called before the title initializes any window, file service or GPU device. */
+BOOL xbox_ReserveNativeIdentityRam(void);
+#endif
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size);
+uint32_t xbox_GuestFaultAddress(uintptr_t address);
+BOOL xbox_ProtectGuestMemory(void *address, size_t bytes, DWORD protection, DWORD *previous);
 
 /**
  * Release the reserved Xbox memory layout.
@@ -348,11 +357,18 @@ typedef struct XboxGuestRegisters {
     uint8_t fp_raw[8][10];
     uint32_t interrupt_state, irql, eflags;
 } XboxGuestRegisters;
+/* A native caller may keep the float image through a kernel service. The
+ * first reader publishes it, and a context restore supersedes it. */
+void xbox_DeferGuestFp(void (*publish)(void *), void *context);
+int xbox_EndDeferredGuestFp(void);
+void xbox_MaterializeGuestFp(void);
 void xbox_CaptureGuestRegisters(XboxGuestRegisters *);
 int xbox_ValidateGuestRegisters(const XboxGuestRegisters *);
 int xbox_RestoreGuestRegisters(const XboxGuestRegisters *);
 int xbox_SavePhysicalMemory(FILE *);
 int xbox_LoadPhysicalMemory(FILE *);
+/* Called only after validation, just before replacing the frozen guest RAM. */
+void xbox_SetPhysicalRestoreObserver(void (*before_restore)(void));
 void xbox_CaptureWorkerStackUsage(uint32_t *);
 int xbox_RestoreWorkerStackUsage(const uint32_t *);
 
@@ -473,15 +489,67 @@ extern RECOMP_TLS uint32_t g_fs_base;
  * surface through the tiled address and reads it back through the normal one. */
 #define XBOX_TILED_BASE     0xF0000000u
 
-/* Describe the existing section and all guest CPU views of its same bytes.
- * A consumer can map a host-only view without creating another RAM store. */
+typedef struct XboxSharedMemoryView {
+    void *base;
+    size_t section_offset;
+    size_t size;
+} XboxSharedMemoryView;
+
+/* CPU views share one section. The first view covers the entire section;
+ * each additional view may cover only part of it. */
 typedef struct XboxSharedMemoryViews {
     void *section;
-    void *cpu_views[XBOX_NUM_MIRRORS+1];
-    size_t view_size, offset;
+    size_t section_size;
+    XboxSharedMemoryView cpu_views[2 * (XBOX_NUM_MIRRORS + 1)];
     unsigned view_count;
 } XboxSharedMemoryViews;
-BOOL xbox_GetSharedMemoryViews(const void *native_address, size_t bytes, XboxSharedMemoryViews *views);
+
+typedef struct XboxSharedMemoryRange {
+    const XboxSharedMemoryViews *memory;
+    size_t offset;
+} XboxSharedMemoryRange;
+
+static inline int xbox_SharedMemoryViewOffset(const XboxSharedMemoryView *view,
+                                             uintptr_t address, size_t bytes, size_t *offset)
+{
+    uintptr_t base = (uintptr_t)view->base;
+    size_t delta = address - base;
+    if (address < base || delta >= view->size || bytes > view->size - delta)
+        return 0;
+    *offset = view->section_offset + delta;
+    return 1;
+}
+
+/* View boundaries and section offsets use page coordinates. */
+static inline int xbox_ClipSharedMemoryView(const XboxSharedMemoryView *view,
+                                           size_t *begin, size_t *end)
+{
+    if (*begin < view->section_offset)
+        *begin = view->section_offset;
+    const size_t view_end = view->section_offset + view->size;
+    if (*end > view_end)
+        *end = view_end;
+    return *begin < *end;
+}
+
+/* offset denotes a byte already resolved to this view. */
+static inline uint8_t *xbox_SharedMemoryViewAddress(const XboxSharedMemoryView *view, size_t offset)
+{
+    return (uint8_t *)view->base + (offset - view->section_offset);
+}
+
+/* The view set stays valid until memory-layout shutdown. */
+BOOL xbox_GetSharedMemoryViews(const void *native_address, size_t bytes, XboxSharedMemoryRange *range);
+/* The title supplies the device field used to read back its command-ring fence. */
+void xbox_SetNv2aCommandRingFence(uint32_t device_ptr_va, uint32_t fence_off);
+BOOL xbox_GetNv2aCommandRingFence(XboxSharedMemoryRange *range);
+void xbox_EnableNativeCodeSeals(void);
+const volatile long *xbox_NativeCodeSeal(uintptr_t guest_bias, uint32_t address, size_t bytes);
+void xbox_RetireNativeCodeRange(const void *address, size_t bytes);
+void xbox_RetireNativeCodeSharedRange(const XboxSharedMemoryViews *memory, size_t offset, size_t bytes);
+int xbox_HandleNativeCodeWrite(uintptr_t address);
+DWORD xbox_NativeCodeGuestProtection(const void *address, DWORD protection);
+SIZE_T xbox_QueryGuestMemory(const void *address, MEMORY_BASIC_INFORMATION *information);
 #if defined(_WIN32)
 /* Native APIs write without entering the guest's memory-fault handler.
  * Keep the existing GPU memory ownership locked until that write returns. */

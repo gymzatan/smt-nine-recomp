@@ -468,6 +468,8 @@ class FunctionTranslator:
         """
         self.xbe_data = xbe_data
         self.continuations = continuations
+        self.integer_leaf_frame_elision = False
+        self.integer_leaf_exclusions = frozenset()
         self.func_db = func_db
         self.icall_sites = dict(icall_sites or {})
         self.label_db = label_db or {}
@@ -2066,7 +2068,14 @@ class FunctionTranslator:
                     block.successors = []
         return instructions, blocks
 
-    def translate_function(self, func_addr, func_info):
+    @staticmethod
+    def divide_resume_addresses(instructions, blocks):
+        """Return the local instruction addresses an integer exception can resume."""
+        if any(insn.mnemonic in ("div", "idiv") for insn in instructions):
+            return {insn.address for block in blocks for insn in block.instructions}
+        return set()
+
+    def translate_function(self, func_addr, func_info, *, uncached_fpu_blocks=(), uncached_sse_leaf=False):
         """
         Translate a single function to C code.
         Returns a string of C source code, or None on failure.
@@ -2112,9 +2121,7 @@ class FunctionTranslator:
 
         # Determine which registers are used
         used_regs = self._find_used_registers(instructions)
-        self.lifter.fault_resume_addresses = (
-            {insn.address for block in blocks for insn in block.instructions}
-            if any(insn.mnemonic in ("div", "idiv") for insn in instructions) else set())
+        self.lifter.fault_resume_addresses = self.divide_resume_addresses(instructions, blocks)
         if self.lifter.fault_resume_addresses:
             used_regs.add("ebp")
         used_xmm = self._find_used_xmm(instructions)
@@ -2540,7 +2547,8 @@ class FunctionTranslator:
                             edge_sets.extend((p, var, c) for p, c in conds.items())
                             break
 
-            stmts = self._cache_fpu_block_gprs(stmts, bb, start, end)
+            if bb.start not in uncached_fpu_blocks:
+                stmts = self._cache_fpu_block_gprs(stmts, bb, start, end)
 
             first = len(lines)
             for stmt in stmts:
@@ -2637,9 +2645,15 @@ class FunctionTranslator:
         lines.append(f"}}")
         lines.append(f"")
 
-        lines, cached_sse_leaf = self._cache_straightline_sse_leaf(
+        cached_lines, cached_sse_leaf = self._cache_straightline_sse_leaf(
             lines, instructions, blocks, frame_type, used_regs, used_xmm, start)
-        if self.continuations and not cached_sse_leaf:
+        if not uncached_sse_leaf:
+            lines = cached_lines
+        omit_integer_frame = (
+            self.integer_leaf_frame_elision
+            and self.integer_leaf_eligible(instructions, blocks,
+                                           frame_type, used_regs, start))
+        if self.continuations and not cached_sse_leaf and not omit_integer_frame:
             emitted_instructions = [insn for bb in blocks for insn in bb.instructions]
             lines = self._emit_continuation(lines, emitted_instructions, start, end)
         return "\n".join(lines)
@@ -2699,14 +2713,44 @@ class FunctionTranslator:
                                  f"#define fp_stack_top {names['g_fp_top']}"])
         return [*declarations, *rewritten]
 
-    def _cache_straightline_sse_leaf(self, lines, instructions, blocks,
-                                   frame_type, used_regs, used_xmm, start):
-        """Retain architectural inputs and publish outputs at a leaf's return."""
+    @staticmethod
+    def integer_leaf_instructions(instructions, used_regs):
+        """The register-only instruction class shared by both emitters."""
+        arithmetic = {"add", "sub", "and", "or", "xor", "inc", "dec",
+                      "neg", "not", "cmp", "test"}
+        allowed = arithmetic | {"mov", "nop", "ret", "retn"}
+        registers = {"eax", "ecx", "edx", "ebx", "esp", "esi", "edi"}
+        operand_registers = registers | {"ax", "al", "ah", "cx", "cl", "ch",
+                                        "dx", "dl", "dh", "bx", "bl", "bh",
+                                        "sp", "si", "di"}
+        if (not instructions or instructions[-1].mnemonic not in {"ret", "retn"}
+                or any(i.is_call or i.is_branch or i.is_ret
+                       for i in instructions[:-1])
+                or any(i.mnemonic not in allowed for i in instructions)
+                or not used_regs <= registers
+                or any(op.type not in {"reg", "imm"}
+                       or getattr(op, "mem_seg", None)
+                       or (op.type == "reg" and op.reg not in operand_registers)
+                       for i in instructions for op in i.operands)):
+            return False
+        return True
+
+    def integer_leaf_eligible(self, instructions, blocks, frame_type, used_regs, start):
+        """A register-only leaf has no guest fault, callback, or savable site before RET."""
+        return (frame_type == "fpo_leaf" and len(blocks) == 1
+                and not self.lifter.fault_resume_addresses
+                and start not in ENTRY_HOOKS and start not in self.trace_functions
+                and start not in self.force_returns and start not in self.integer_leaf_exclusions
+                and self.integer_leaf_instructions(instructions, used_regs))
+
+    @staticmethod
+    def sse_leaf_instructions(instructions, used_regs, used_xmm):
+        """The straight-line SSE instruction class shared by both emitters."""
         allowed = {"mov", "movaps", "movups", "movss", "movlps", "movhps",
                    "movlhps", "movhlps", "shufps", "unpcklps", "unpckhps",
                    "addps", "subps", "mulps", "divps", "andps", "orps",
                    "xorps", "andnps", "nop", "ret", "retn"}
-        if (frame_type != "fpo_leaf" or len(blocks) != 1 or not instructions
+        if (not instructions
                 or instructions[-1].mnemonic not in {"ret", "retn"}
                 or any(i.mnemonic not in allowed for i in instructions)
                 or not used_xmm or not used_xmm <= {f"xmm{i}" for i in range(8)}
@@ -2717,9 +2761,17 @@ class FunctionTranslator:
                        {"eax", "ax", "al", "ah", "ecx", "cx", "cl", "ch",
                         "edx", "dx", "dl", "dh", "esp", "sp"}
                        | {f"xmm{i}" for i in range(8)}
-                       for i in instructions for op in i.operands)
+                       for i in instructions for op in i.operands)):
+            return False
+        return True
+
+    def _cache_straightline_sse_leaf(self, lines, instructions, blocks,
+                                   frame_type, used_regs, used_xmm, start):
+        """Retain architectural inputs and publish outputs at a leaf's return."""
+        if (frame_type != "fpo_leaf" or len(blocks) != 1
                 or start in ENTRY_HOOKS or start in self.trace_functions
-                or start in self.force_returns):
+                or start in self.force_returns
+                or not self.sse_leaf_instructions(instructions, used_regs, used_xmm)):
             return lines, False
         # This existing successful class has no guest call, branch, wait or
         # callback. Publish the same registers at RET; it needs no continuation

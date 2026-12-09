@@ -5,6 +5,7 @@
 #include <math.h>
 #include "nv2a_vsh_interp.h"
 #include "xbox_memory_layout.h"
+#include "smt9_scan_stage.h"
 #include "../../vendor/xboxrecomp/src/d3d/d3d8_internal.h"
 #include "../../vendor/xboxrecomp/src/d3d/d3d8_vsh.h"
 #include <d3dcompiler.h>
@@ -26,8 +27,41 @@ static void check_compiled_signed_mmio(NV2AState *gpu) {
     assert(ctx.R9==0xFFFFFFFFFFFFFF91ULL && ctx.Rip==(DWORD64)(uintptr_t)wide+sizeof wide);
     fprintf(stderr,"[MMIO] original NV2A signed byte, SIB, destination width and flags passed\n");
 }
+
+static void check_compiled_immediate_mmio(NV2AState *gpu)
+{
+    const uint8_t test_byte[] = {0x43, 0xF6, 0x04, 0x17, 0x10};
+    const uint8_t cmp_zero[] = {0x43, 0x83, 0x3C, 0x17, 0x00};
+    const uint8_t cmp_negative[] = {0x66, 0x83, 0x3C, 0x25, 0, 0, 0, 0, 0xFF};
+    CONTEXT context = {0};
+    const DWORD initial = 0xAD7;
+    const uint32_t register_offset = 0x3214;
+    const uint64_t saved = nv2a_mmio_read(gpu, register_offset, 4);
+
+    context.Rip = (DWORD64)(uintptr_t)test_byte;
+    context.EFlags = initial;
+    assert(xbox_mmio_decode(&context, register_offset, 0, gpu, decoder_nv_read, decoder_nv_write));
+    assert(context.Rip == (DWORD64)(uintptr_t)test_byte + sizeof test_byte);
+    assert(context.EFlags == ((initial & ~0x8C5u) | ((saved & 0x10) ? 0 : 0x44)));
+
+    nv2a_mmio_write(gpu, register_offset, 0x80000000u, 4);
+    context.Rip = (DWORD64)(uintptr_t)cmp_zero;
+    context.EFlags = initial;
+    assert(xbox_mmio_decode(&context, register_offset, 0, gpu, decoder_nv_read, decoder_nv_write));
+    assert(context.Rip == (DWORD64)(uintptr_t)cmp_zero + sizeof cmp_zero);
+    assert(context.EFlags == ((initial & ~0x8D5u) | 0x84));
+
+    nv2a_mmio_write(gpu, register_offset, 0x7FFF, 4);
+    context.Rip = (DWORD64)(uintptr_t)cmp_negative;
+    context.EFlags = initial;
+    assert(xbox_mmio_decode(&context, register_offset, 0, gpu, decoder_nv_read, decoder_nv_write));
+    assert(context.Rip == (DWORD64)(uintptr_t)cmp_negative + sizeof cmp_negative);
+    assert(context.EFlags == ((initial & ~0x8D5u) | 0x885));
+    nv2a_mmio_write(gpu, register_offset, saved, 4);
+    fprintf(stderr, "[MMIO] native immediate TEST and CMP widths, flags and continuation passed\n");
+}
 static uint8_t *s_fixture_ram,*s_fixture_tiled;
-static size_t s_fixture_size;
+static XboxSharedMemoryViews s_fixture_views;
 extern int nv2a_pb_handle_memory_fault(uintptr_t,int);
 extern void nv2a_pb_release_memory_views(void);
 static LONG CALLBACK fixture_memory_fault(PEXCEPTION_POINTERS exception)
@@ -35,22 +69,43 @@ static LONG CALLBACK fixture_memory_fault(PEXCEPTION_POINTERS exception)
     if(exception->ExceptionRecord->ExceptionCode==EXCEPTION_ACCESS_VIOLATION && exception->ExceptionRecord->ExceptionInformation[0]<=1 && nv2a_pb_handle_memory_fault(exception->ExceptionRecord->ExceptionInformation[1],(int)exception->ExceptionRecord->ExceptionInformation[0])) return EXCEPTION_CONTINUE_EXECUTION;
     return EXCEPTION_CONTINUE_SEARCH;
 }
-BOOL xbox_GetSharedMemoryViews(const void *address,size_t bytes,XboxSharedMemoryViews *views)
+BOOL xbox_GetSharedMemoryViews(const void *address,size_t bytes,XboxSharedMemoryRange *range)
 {
-    uintptr_t p=(uintptr_t)address,b=(uintptr_t)s_fixture_ram;
-    if(!s_fixture_section || p<b || p-b>s_fixture_size || bytes>s_fixture_size-(p-b)) return FALSE;
-    memset(views,0,sizeof *views);views->section=s_fixture_section;views->view_size=s_fixture_size;views->offset=p-b;
-    views->cpu_views[0]=s_fixture_ram;views->cpu_views[1]=s_fixture_tiled;views->view_count=2;return TRUE;
+    if(!s_fixture_section || !xbox_SharedMemoryViewOffset(&s_fixture_views.cpu_views[0],
+                                                        (uintptr_t)address,bytes,&range->offset))
+        return FALSE;
+    range->memory=&s_fixture_views;
+    return TRUE;
+}
+/* This graphics-only fixture does not create a title D3D device. */
+BOOL xbox_GetNv2aCommandRingFence(XboxSharedMemoryRange *range)
+{
+    (void)range;
+    return FALSE;
+}
+/* No executable image is loaded by this graphics-only fixture. */
+void xbox_RetireNativeCodeSharedRange(const XboxSharedMemoryViews *memory, size_t offset, size_t bytes)
+{
+    (void)memory;
+    (void)offset;
+    (void)bytes;
 }
 static uint8_t *fixture_shared_ram(size_t bytes)
 {
     s_fixture_section=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,(DWORD)bytes,NULL);assert(s_fixture_section);
     s_fixture_ram=MapViewOfFile(s_fixture_section,FILE_MAP_ALL_ACCESS,0,0,bytes);
     s_fixture_tiled=MapViewOfFile(s_fixture_section,FILE_MAP_ALL_ACCESS,0,0,bytes);
-    assert(s_fixture_ram && s_fixture_tiled);s_fixture_size=bytes;
+    assert(s_fixture_ram && s_fixture_tiled);
+    s_fixture_views=(XboxSharedMemoryViews){
+        .section=s_fixture_section,
+        .section_size=bytes,
+        .cpu_views={{s_fixture_ram,0,bytes},{s_fixture_tiled,0,bytes}},
+        .view_count=2,
+    };
     assert(AddVectoredExceptionHandler(1,fixture_memory_fault));return s_fixture_ram;
 }
 ptrdiff_t g_xbox_mem_offset;
+__declspec(align(8)) volatile LONG64 g_smt9_scan_requests;
 int xbox_CheckpointFrozen(void) { return 0; }
 #ifdef NINE_FIFO_NOTIFICATION_PROBE
 static DWORD s_fifo_fixture_producer;
@@ -1397,6 +1452,11 @@ int main(int argc, char **argv)
     NV2AState *gpu = nv2a_init_standalone(ram, sizeof(ram), ramin, sizeof(ramin));
     assert(gpu && gpu->vram_ptr == ram && gpu->ramin_ptr == ramin);
     check_direct_guest_mmio(gpu);
+    if (argc == 2 && !strcmp(argv[1], "--mmio-conditions")) {
+        check_compiled_signed_mmio(gpu);
+        check_compiled_immediate_mmio(gpu);
+        return 0;
+    }
     if(argc==2 && !strcmp(argv[1],"--fifo-worker")) return check_fifo_worker(gpu,ram,ramin);
     if(argc==2 && !strcmp(argv[1],"--fifo-packet-benchmark")) return benchmark_fifo_packets(gpu,ram,ramin);
     if(argc==2 && !strcmp(argv[1],"--fifo-packets")) return check_fifo_packets(gpu,ram,ramin);
@@ -2365,6 +2425,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "[DITHER] original bit, RGB8 clear and both pixel paths passed\n");
     check_screen_program_w();
     check_compiled_signed_mmio(gpu);
+    check_compiled_immediate_mmio(gpu);
     return 0;
 }
 #if defined(_WIN32)

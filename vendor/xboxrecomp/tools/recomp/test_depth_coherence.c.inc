@@ -28,6 +28,25 @@ static uint32_t depth_raw_for_test(HwDepth *d,unsigned x,unsigned y) {
     return d->format==1?*(const uint16_t *)p:*(const uint32_t *)p;
 }
 static void verify_depth_ram_coherence(void) {
+    /* Adjacent physical samples differ from the top-left sample at scale two.
+     * Move the first exceptional exponent through each lane and the row tail. */
+    for(unsigned first_low=0;first_low<=11;first_low++) {
+        uint32_t depth[22],actual[12],expected[12];
+        uint8_t stencil[22];
+        for(unsigned x=0;x<11;x++) {
+            unsigned raw=x==first_low?0x400000u:0x800000u+x*0x12345u;
+            float z=(float)raw/16777216.0f;
+            memcpy(&depth[x*2],&z,4);depth[x*2+1]=0x7fc00000;
+            stencil[x*2]=(uint8_t)(x*19);stencil[x*2+1]=0xfd;
+            expected[x]=(raw<<8)|stencil[x*2];
+        }
+        actual[11]=expected[11]=0xa5a5a5a5;
+        HwMemory ram={0};ram.host_view=(uint8_t *)actual;
+        HwDepth image={0};image.memory=&ram;image.width=11;image.height=1;
+        image.pitch=sizeof actual;image.format=2;image.surface_format=0x100;
+        hw_publish_depth_pixels(&image,(const uint8_t *)depth,stencil,sizeof depth,sizeof stencil,8,2);
+        assert(!memcmp(actual,expected,sizeof actual));
+    }
     seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();
     struct PGRAPHState *pg=&nv2a_get_state()->pgraph;
     for(unsigned swizzled=0;swizzled<2;swizzled++)for(unsigned format=1;format<=2;format++) {
@@ -63,7 +82,7 @@ static void verify_depth_ram_coherence(void) {
         }
         if(!swizzled)for(unsigned y=0;y<8;y++)for(unsigned k=8*bpp;k<pitch;k++)assert(mem[y*pitch+k]==0xa5);
         /* CPU alias writes invalidate this same image; masked clear consumes them. */
-        uint8_t *alias=(uint8_t *)d->memory->views.cpu_views[d->memory->views.view_count-1]+d->memory_offset;
+        uint8_t *alias=(uint8_t *)d->memory->views.cpu_views[d->memory->views.view_count-1].base+d->memory_offset;
         if(format==1)*(volatile uint16_t *)alias=0x4321;else *(volatile uint32_t *)alias=0x76543219;
         MemoryBarrier();assert(d->upload_needed);d=hw_depth();assert(!d->upload_needed);
         uint32_t *pixels=malloc((size_t)8*8*d3d8_RenderScale()*d3d8_RenderScale()*8);assert(pixels && hw_depth_transfer(d,pixels,0,1));
@@ -149,7 +168,7 @@ static void verify_depth_write_guards(void) {
     HwDepth *d=hw_depth();assert(!d->dirty);uint32_t original=depth_raw_for_test(d,0,0);
     /* A distinct colour surface occupies the same physical page. */
     method(NV097_SET_SURFACE_COLOR_OFFSET,0x30400);hw_color(0);method(NV097_SET_SURFACE_COLOR_OFFSET,0x20000);
-    depth_guard_watch=(uintptr_t)d->memory->views.cpu_views[0]+d->memory_offset;
+    depth_guard_watch=(uintptr_t)d->memory->views.cpu_views[0].base+d->memory_offset;
     method(NV097_SET_DEPTH_FUNC,0x207);method(NV097_SET_DEPTH_MASK,0);
     method(NV097_SET_STENCIL_FUNC,0x207);method(NV097_SET_STENCIL_OP_FAIL,0x1e00);method(NV097_SET_STENCIL_OP_ZFAIL,0x1e00);
     for(unsigned mode=0;mode<4;mode++) {
@@ -168,7 +187,7 @@ static void verify_depth_write_guards(void) {
     method(NV097_SET_SURFACE_COLOR_OFFSET,0x30400);
     method(NV097_SET_BEGIN_END,5);method(NV097_DRAW_ARRAYS,2u<<24);method(NV097_SET_BEGIN_END,0);
     assert(d->dirty && !depth_guard_test_calls && reads==depth_transfer_test_reads);
-    for(unsigned i=0;i<d->memory->views.view_count;i++){MEMORY_BASIC_INFORMATION page;assert(VirtualQuery((uint8_t *)d->memory->views.cpu_views[i]+d->memory_offset,&page,sizeof page) && page.Protect==PAGE_NOACCESS);}
+    for(unsigned i=0;i<d->memory->views.view_count;i++){MEMORY_BASIC_INFORMATION page;assert(VirtualQuery((uint8_t *)d->memory->views.cpu_views[i].base+d->memory_offset,&page,sizeof page) && page.Protect==PAGE_NOACCESS);}
     /* Use the same owner-publication boundary as NtProtectVirtualMemory and
      * MmSetAddressProtect, before the real host permission change. */
     int host_write=nv2a_pb_host_write_begin((void *)depth_guard_watch,hw_depth_bytes(d));

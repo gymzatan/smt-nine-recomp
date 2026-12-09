@@ -33,6 +33,7 @@ static CONT_TLS uint32_t recovery_count, recovery_next;
 static CONT_TLS uint32_t returned_jump_buffer;
 
 int recomp_cont_active(void) { return recomp_cont_head != 0; }
+int recomp_cont_restore_pending(void) { return recovery != 0; }
 int recomp_cont_recovering(uint32_t function) {
     return recovery && recovery_next<recovery_count && recovery[recovery_next].function==function;
 }
@@ -246,9 +247,8 @@ RecompContFrame *recomp_cont_transfer_owner(uint32_t frame_ebp) {
                    (owner->site>>32)!=7)) recomp_cont_invalid();
     return owner;
 }
-void recomp_cont_prepare_transfer(uint32_t frame_ebp, uint32_t target) {
-    if (!target) recomp_cont_invalid();
-    RecompContFrame *owner=recomp_cont_transfer_owner(frame_ebp);
+static void prepare_transfer(RecompContFrame *owner, uint64_t site, uint32_t jump_buffer) {
+    if (recovery || !(site || jump_buffer)) recomp_cont_invalid();
     uint32_t count=0;
     for (RecompContFrame *f=owner;f;f=f->parent) {
         if (count==UINT32_MAX || f->local_count>UINT32_MAX) recomp_cont_invalid();
@@ -256,12 +256,14 @@ void recomp_cont_prepare_transfer(uint32_t frame_ebp, uint32_t target) {
     }
     SavedFrame *frames=calloc(count,sizeof *frames);
     if (!frames) recomp_cont_invalid();
-    recomp_cont_unwind(owner,0);
+    recomp_cont_unwind(owner,jump_buffer);
+    if (jump_buffer)
+        site=recomp_cont_jump_restore(owner,jump_buffer);
     uint32_t index=count;
     for (RecompContFrame *f=owner;f;f=f->parent) {
         SavedFrame *saved=&frames[--index];
         saved->function=f->function;
-        saved->site=f==owner ? (7ULL<<32)|target : f->site;
+        saved->site=f==owner ? site : f->site;
         saved->count=(uint32_t)f->local_count;
         saved->locals=calloc(saved->count,sizeof *saved->locals);
         if (saved->count && !saved->locals) recomp_cont_invalid();
@@ -279,6 +281,16 @@ void recomp_cont_prepare_transfer(uint32_t frame_ebp, uint32_t target) {
     recovery=frames;recovery_count=count;recovery_next=0;
 }
 
+void recomp_cont_prepare_transfer(uint32_t frame_ebp, uint32_t target) {
+    if (!target) recomp_cont_invalid();
+    prepare_transfer(recomp_cont_transfer_owner(frame_ebp), (7ULL<<32)|target,0);
+}
+
+void recomp_cont_prepare_jump_transfer(RecompContFrame *owner, uint32_t buffer) {
+    if (!buffer) recomp_cont_invalid();
+    prepare_transfer(owner,0,buffer);
+}
+
 void recomp_cont_site(RecompContFrame *f, uint64_t site) {
     recomp_cont_site_inline(f, site);
 }
@@ -294,16 +306,28 @@ static int write_u64(FILE *out, uint64_t v) {
 static int read_u64(FILE *in, uint64_t *v) {
     return fread(v,sizeof *v,1,in)==1;
 }
+static int snapshot_site_valid(uint32_t function, uint64_t site, int leaf)
+{
+    const uint64_t kind = site >> 32;
+    const uint32_t address = (uint32_t)site;
+    if (leaf)
+        return kind == 2 || (kind == 5 && address == function);
+    if (kind == 4) {
+        /* The movie background uses two existing C call tags in the
+         * low-address range otherwise reserved for a setjmp continuation. */
+        return function == 0x0015d698u && (address == 0x0015d72fu || address == 0x0015d730u);
+    }
+    return kind == 1 || kind == 3 || ((kind == 7 || kind == 10) && address) ||
+           ((kind == 6 || kind == 8 || kind == 9 || kind == 11) && address == function);
+}
+
 static size_t snapshot_depth(void) {
     /* A call site records its suspended caller, not the native callee's
      * execution. The leaf must be a loop or described kernel-wait boundary. */
-    if (!recomp_cont_head || ((recomp_cont_head->site >> 32) != 2 &&
-                  !((recomp_cont_head->site >> 32) == 5 && (uint32_t)recomp_cont_head->site == recomp_cont_head->function))) return 0;
     size_t depth=0;
     for (RecompContFrame *f=recomp_cont_head; f; f=f->parent) {
-        if (!f->site || depth==UINT32_MAX || f->local_count>UINT32_MAX) return 0;
-        if (f!=recomp_cont_head && (f->site>>32)!=1 && (f->site>>32)!=10 && (f->site>>32)!=3 && (f->site>>32)!=7 &&
-            !(((f->site>>32)==6 || (f->site>>32)==8 || (f->site>>32)==9 || (f->site>>32)==11) && (uint32_t)f->site==f->function)) return 0;
+        if (!snapshot_site_valid(f->function, f->site, f == recomp_cont_head) ||
+            depth==UINT32_MAX || f->local_count>UINT32_MAX) return 0;
         ++depth;
     }
     if (depth>SIZE_MAX/sizeof(RecompContFrame *)) return 0;
@@ -360,11 +384,7 @@ static int read_recovery(FILE *in,SavedFrame **result,uint32_t *result_count) {
         SavedFrame *f=&frames[i];
         ok=read_u32(in,&f->function) && read_u64(in,&f->site) && f->site &&
            read_u32(in,&f->count) && (size_t)f->count<=SIZE_MAX/sizeof(SavedLocal);
-        if (ok) {
-            uint64_t kind=f->site>>32;
-            ok=i+1<count ? (kind==1 || kind==3 || ((kind==7 || kind==10) && (uint32_t)f->site) || ((kind==6 || kind==8 || kind==9 || kind==11) && (uint32_t)f->site==f->function)) :
-                           (kind==2 || (kind==5 && (uint32_t)f->site==f->function));
-        }
+        if (ok) ok=snapshot_site_valid(f->function, f->site, i+1 == count);
         if (!ok) break;
         f->locals=calloc(f->count,sizeof *f->locals);
         if (f->count && !f->locals) { ok=0; break; }

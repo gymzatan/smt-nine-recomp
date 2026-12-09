@@ -302,6 +302,15 @@ void dsp56300_set_cycle_count(Dsp56300Jit *dsp, uint32_t count);
 void dsp56300_invalidate_cache(Dsp56300Jit *dsp);
 
 /**
+ * Whether the program has remained unmodified since full invalidation.
+ * The caller must also compare the entire externally owned program buffer.
+ *
+ * # Safety
+ * `dsp` must be valid and exclusively owned, with the same memory mapping.
+ */
+bool dsp56300_program_cache_clean(const Dsp56300Jit *dsp);
+
+/**
  * Read a word from DSP memory.
  *
  * # Safety

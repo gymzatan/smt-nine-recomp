@@ -227,6 +227,7 @@ def native_waits(tmp_path_factory,request):
         lifecycle+=bytes.fromhex('8b4d0cc7411000000000c741140000000031d2ff152800020031c0c9c20800')
         program[0x11400]=bytes(lifecycle)
     prefix=r'''
+#define SMT9_CHECKPOINT_TEST_HOOK 1
 #include "kernel/kernel_bridge.c"
 #define RECOMP_GENERATED_CODE
 #include "recomp_types.h"
@@ -286,8 +287,8 @@ static DWORD WINAPI complete_pending(void *unused) {
 }
 static void checkpoint(void) {
     if(saving && GetTickCount64()-began>=400) {
-        if(FILE_EXIT || FILE_JUMP || FILE_CREATE_EXIT)assert(t_kernel_wait && t_dispatch_depth>=(FILE_CREATE_EXIT?2:1));
-        else assert(t_kernel_wait && t_dispatch_depth==APC_DEPTH);
+        if(FILE_EXIT || FILE_JUMP || FILE_CREATE_EXIT)assert(t_kernel_wait && t_guest_cpu.dispatch_depth>=(FILE_CREATE_EXIT?2:1));
+        else assert(t_kernel_wait && t_guest_cpu.dispatch_depth==APC_DEPTH);
         if(NATURAL_EXIT)assert(recomp_cont_root_function()==KERNEL_CONT_THREAD_EXIT);
         if(FILE_DEVICE) {
             HANDLE retired=bridge_resolve_handle(MEM32(0x2009c));
@@ -320,7 +321,10 @@ static void checkpoint(void) {
         /* This single-thread fixture is stopped inside the wait boundary. Use
          * the real RAM/allocator and object serializers along with the frame. */
         t_checkpoint_controller=1;
-        assert(xbox_SavePhysicalMemory(f) && recomp_cont_save(f) && xbox_CheckpointWriteObjects(f));
+        assert(xbox_SavePhysicalMemory(f) && recomp_cont_save(f));
+        char object_path[4096];snprintf(object_path,sizeof object_path,"%s.objects",snapshot);
+        FILE *objects=fopen(object_path,"wb");assert(objects && xbox_CheckpointWriteObjects(objects));
+        assert(fclose(objects)==0);
         if(QUEUE_WAIT){xbox_RuntimeClockPause();assert(xbox_SaveRuntimeClock(f));xbox_RuntimeClockResume();}
         t_checkpoint_controller=0;
         assert(fclose(f)==0);saving=0;if(cold)exit(23);
@@ -332,7 +336,9 @@ static void load(void) {
     assert(fread(&state,sizeof state,1,f)==1);
     t_checkpoint_controller=1;assert(checkpoint_clear_objects());
     assert(xbox_LoadPhysicalMemory(f) && xbox_RestoreGuestRegisters(&state) && recomp_cont_load(f));
-    assert(xbox_CheckpointLoadObjects(f,NULL,0));t_checkpoint_controller=0;
+    char object_path[4096];snprintf(object_path,sizeof object_path,"%s.objects",snapshot);
+    FILE *objects=fopen(object_path,"rb");assert(objects && xbox_CheckpointLoadObjects(objects,NULL,0));
+    assert(fclose(objects)==0);t_checkpoint_controller=0;
     if(QUEUE_WAIT) {
         t_checkpoint_controller=1;xbox_RuntimeClockPause();void *clock=xbox_PrepareRuntimeClock(f);assert(clock);
         xbox_ApplyRuntimeClock(clock);free(clock);xbox_RuntimeClockResume();t_checkpoint_controller=0;
@@ -396,7 +402,7 @@ static void check(void) {
     assert(MEM32(0x20000)==1);
     if(TERMINATE || FILE_EXIT || FILE_CREATE_EXIT)assert(!MEM32(0x20008) && t_guest_terminated && g_eax==0x456 && MEM32(ke_current_thread()+0x120)==0x456);
     else assert(g_esp==TEST_STACK_TOP && MEM32(0x20008)==1 && MEM32(0x20004)==EXPECTED_STATUS);
-    assert(!recomp_cont_active() && !t_kernel_wait && t_dispatch_depth==0);
+    assert(!recomp_cont_active() && !t_kernel_wait && t_guest_cpu.dispatch_depth==0);
     if(APC_WAIT || IRP_CALLBACK || SYNC_REQUEST || TERMINATE || DEVICE_DELETE || CONTROL_REQUEST || FILE_DEVICE || FILE_CREATE)assert(MEM32(0x2000c)==1 && MEM32(0x20010)==1);
     if(DEVICE_DELETE)assert(!ke_object_slot(MEM32(0x20098)));
     if(FILE_DEVICE) {

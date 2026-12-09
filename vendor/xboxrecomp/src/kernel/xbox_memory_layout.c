@@ -98,7 +98,6 @@ static void *g_contig_memory = NULL;
 
 /* NV2A GPU register aperture (see MemoryLayoutInit). Backed as plain RAM so
  * that D3D8 code linked into the title can poke it without faulting. */
-#define XBOX_NV2A_BASE 0xFD000000u
 #define XBOX_NV2A_SIZE (16u * 1024u * 1024u)
 static void *g_nv2a_memory = NULL;
 
@@ -131,6 +130,129 @@ static void *g_flash_memory = NULL;
  * twice. See the tiled aperture below for why that matters.
  */
 static HANDLE g_contig_mapping = NULL;
+#if defined(_WIN64)
+typedef PVOID (WINAPI *NativeReserveFn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
+                                       MEM_EXTENDED_PARAMETER *, ULONG);
+typedef PVOID (WINAPI *NativeMapFn)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T,
+                                    ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
+
+static const size_t native_identity_begin = XBOX_BASE_ADDRESS;
+static NativeReserveFn native_reserve;
+static NativeMapFn native_map_view;
+static void *g_identity_ram;
+static void *g_native_lower_guard, *g_native_upper_guard, *g_native_wrap_ram;
+static BOOL g_identity_reserved;
+
+BOOL xbox_ReserveNativeIdentityRam(void)
+{
+    if (g_identity_reserved || g_memory_base) {
+        SetLastError(ERROR_INVALID_STATE);
+        return FALSE;
+    }
+    HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+    native_reserve = (NativeReserveFn)(void *)GetProcAddress(kernelbase, "VirtualAlloc2");
+    native_map_view = (NativeMapFn)(void *)GetProcAddress(kernelbase, "MapViewOfFile3");
+    if (!native_reserve || !native_map_view) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return FALSE;
+    }
+
+    void *address = (void *)(uintptr_t)native_identity_begin;
+    g_identity_reserved = native_reserve(GetCurrentProcess(), address, XBOX_TOTAL_RAM - native_identity_begin,
+                                          MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0) == address;
+    return g_identity_reserved;
+}
+
+static void release_native_identity(void)
+{
+    if (g_identity_ram)
+        UnmapViewOfFile(g_identity_ram);
+    else if (g_identity_reserved)
+        VirtualFree((void *)(uintptr_t)native_identity_begin, 0, MEM_RELEASE);
+    if (g_native_wrap_ram)
+        UnmapViewOfFile(g_native_wrap_ram);
+    if (g_native_lower_guard)
+        VirtualFree(g_native_lower_guard, 0, MEM_RELEASE);
+    if (g_native_upper_guard)
+        VirtualFree(g_native_upper_guard, 0, MEM_RELEASE);
+    g_identity_ram = NULL;
+    g_identity_reserved = FALSE;
+    g_native_lower_guard = g_native_upper_guard = g_native_wrap_ram = NULL;
+}
+
+static void *map_native_ram_above_4g(void)
+{
+    const size_t guest_space = UINT64_C(0x100000000);
+    const size_t edge = native_identity_begin;
+    HANDLE process = GetCurrentProcess();
+    MEM_ADDRESS_REQUIREMENTS range = {0};
+    range.LowestStartingAddress = (void *)(uintptr_t)guest_space;
+    MEM_EXTENDED_PARAMETER option = {0};
+    option.Type = MemExtendedParameterAddressRequirements;
+    option.Pointer = &range;
+
+    /* A single zero-extended guest register plus a small signed displacement
+     * can cross either end. At the upper wrap, alias the same initial RAM
+     * bytes, including the TIB. The wrapped high guest end is unmapped. */
+    uint8_t *reservation = native_reserve(process, NULL, guest_space + 2 * edge,
+                                          MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+                                          &option, 1);
+    if (!reservation)
+        return NULL;
+    uint8_t *base = reservation + edge;
+    uint8_t *const parts[] = {
+        reservation, base, base + g_memory_size, base + guest_space - edge, base + guest_space
+    };
+    unsigned part_count = sizeof parts / sizeof parts[0];
+    unsigned created = 1;
+    void *primary = NULL, *wrap = NULL;
+    while (created < part_count) {
+        if (!VirtualFree(parts[created - 1], parts[created] - parts[created - 1],
+                         MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER))
+            goto failed;
+        ++created;
+    }
+    primary = native_map_view(g_mapping_handle, process, base, 0, g_memory_size,
+                              MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
+    if (!primary)
+        goto failed;
+    wrap = native_map_view(g_mapping_handle, process, parts[4], 0, edge,
+                           MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
+    if (!wrap || !VirtualFree(parts[2], 0, MEM_RELEASE))
+        goto failed;
+    g_native_lower_guard = parts[0];
+    g_native_upper_guard = parts[3];
+    g_native_wrap_ram = wrap;
+    return primary;
+
+failed:
+    {
+        DWORD error = GetLastError();
+        if (primary)
+            UnmapViewOfFile(primary);
+        if (wrap)
+            UnmapViewOfFile(wrap);
+        for (unsigned part = 0; part < created; ++part)
+            if (!(part == 1 && primary) && !(part == 4 && wrap))
+                VirtualFree(parts[part], 0, MEM_RELEASE);
+        SetLastError(error);
+        return NULL;
+    }
+}
+
+static int is_native_identity_address(uintptr_t address)
+{
+    return g_identity_ram && address >= native_identity_begin && address < XBOX_TOTAL_RAM;
+}
+#endif
+
+static XboxSharedMemoryViews s_shared_ram, s_shared_contig;
+static uint32_t s_command_ring_device_ptr, s_command_ring_fence_off;
+/* Index of each regular (equally spaced) mapping in s_shared_ram, plus one.
+ * Missing mirrors leave zero entries. Other views follow the regular set. */
+static unsigned char s_ram_regular_slot[XBOX_NUM_MIRRORS + 1];
+static unsigned s_ram_regular_view_count;
+static void shared_memory_views_init(void);
 /* How much of the tiled aperture can exist.
  *
  * Two ceilings, both below the mapped RAM size once that is large:
@@ -981,6 +1103,9 @@ uint32_t g_xbox_image_hi = 0;
 uint32_t g_xbox_code_lo = 0;
 uint32_t g_xbox_code_hi = 0;
 
+static uint32_t native_text_begin, native_text_end;
+static void native_code_shutdown(void);
+
 /* Global registers for recompiled code (via recomp_types.h) */
 /* Each guest thread's TIB. The first thread uses the one the loader built;
  * a spawned thread gets its own from xbox_AllocThreadTib(). */
@@ -1068,7 +1193,8 @@ int g_force_return = 0;
 RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
 RECOMP_TLS int g_fp_cmp = 0;
 RECOMP_TLS uint16_t g_fp_cc = 0x4000;
-RECOMP_TLS uint16_t g_fp_status_word, g_fp_tag_word = 0xffffu;
+RECOMP_TLS uint16_t g_fp_status_word;
+RECOMP_TLS uint8_t recomp_fp_live_tags[8] = {3,3,3,3,3,3,3,3};
 RECOMP_TLS RecompFpMetadata g_fp_metadata;
 RECOMP_TLS uint32_t g_mxcsr = 0x1f80u;
 RECOMP_TLS uint8_t g_fp_raw[8][10];
@@ -1093,26 +1219,42 @@ typedef struct {
     uint32_t buf_va;
     jmp_buf  native;
     RecompContFrame *owner;
+    int resume_via_root;
 } recomp_jmp_slot;
 
 static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
 static RECOMP_TLS int             s_jmp_used;
 void recomp_discard_native_jumps(void) { memset(s_jmp,0,sizeof s_jmp);s_jmp_used=0; }
 
-jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
+static recomp_jmp_slot *bind_jump_slot(uint32_t buf_va, int resume_via_root)
 {
     int i;
-
     for (i = 0; i < s_jmp_used; i++)
-        if (s_jmp[i].buf_va == buf_va) {
-            s_jmp[i].owner=recomp_cont_current();
-            return &s_jmp[i].native;      /* the same buffer, re-armed */
-        }
-    if (s_jmp_used >= RECOMP_JMPBUF_SLOTS)
-        s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
-    s_jmp[s_jmp_used].buf_va = buf_va;
-    s_jmp[s_jmp_used].owner = recomp_cont_current();
-    return &s_jmp[s_jmp_used++].native;
+        if (s_jmp[i].buf_va == buf_va)
+            break;
+    if (i == s_jmp_used) {
+        if (i == RECOMP_JMPBUF_SLOTS)
+            --i;
+        else
+            ++s_jmp_used;
+    }
+    recomp_jmp_slot *slot = &s_jmp[i];
+    slot->buf_va = buf_va;
+    slot->owner = recomp_cont_current();
+    slot->resume_via_root = resume_via_root;
+    return slot;
+}
+
+jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
+{
+    return &bind_jump_slot(buf_va, 0)->native;
+}
+
+void recomp_bind_native_jump(uint32_t buf_va)
+{
+    if (!recomp_cont_jump_known(recomp_cont_current(), buf_va))
+        recomp_cont_invalid();
+    bind_jump_slot(buf_va, 1);
 }
 
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
@@ -1142,6 +1284,11 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
         g_seh_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
         g_ebp     = g_seh_ebp;
 
+        if (s_jmp[i].resume_via_root) {
+            g_eax = value ? value : 1;
+            xbox_ContinueGuestJump(s_jmp[i].owner, buf_va);
+            recomp_cont_invalid();
+        }
         s_jmp_used = i + 1;   /* the inner buffers died with their frames */
         if (s_jmp[i].owner) recomp_cont_unwind(s_jmp[i].owner,buf_va);
         longjmp(s_jmp[i].native, value ? (int)value : 1);
@@ -1291,7 +1438,7 @@ static LONG CALLBACK watch_veh(PEXCEPTION_POINTERS ep)
     if (code == EXCEPTION_SINGLE_STEP && s_watch_stepping) {
         s_watch_stepping = 0;
         watch_report();
-        VirtualProtect(g_watch_page, 4096, PAGE_READONLY, &old);
+        xbox_ProtectGuestMemory(g_watch_page, 4096, PAGE_READONLY, &old);
         ep->ContextRecord->EFlags &= ~0x100u;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -1299,10 +1446,16 @@ static LONG CALLBACK watch_veh(PEXCEPTION_POINTERS ep)
     if (code == EXCEPTION_ACCESS_VIOLATION
             && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
         uintptr_t fault = ep->ExceptionRecord->ExceptionInformation[1];
+#if defined(_WIN64)
+        if (is_native_identity_address(fault))
+            fault += (uintptr_t)g_memory_offset;
+        else if (g_native_wrap_ram && fault - (uintptr_t)g_native_wrap_ram < native_identity_begin)
+            fault -= UINT64_C(0x100000000);
+#endif
 
         if (fault >= (uintptr_t)g_watch_page
                 && fault < (uintptr_t)g_watch_page + 4096) {
-            if (!VirtualProtect(g_watch_page, 4096, PAGE_READWRITE, &old))
+            if (!xbox_ProtectGuestMemory(g_watch_page, 4096, PAGE_READWRITE, &old))
                 return EXCEPTION_CONTINUE_SEARCH;
             s_watch_stepping = 1;
             ep->ContextRecord->EFlags |= 0x100u;
@@ -1408,7 +1561,7 @@ static int watch_arm(uint32_t va)
                                          + g_watch_va)) & ~(uintptr_t)4095);
     g_watch_veh = AddVectoredExceptionHandler(1, watch_veh);
     if (!g_watch_veh
-            || !VirtualProtect(g_watch_page, 4096, PAGE_READONLY, &old)) {
+            || !xbox_ProtectGuestMemory(g_watch_page, 4096, PAGE_READONLY, &old)) {
         if (g_watch_veh) {
             RemoveVectoredExceptionHandler(g_watch_veh);
             g_watch_veh = NULL;
@@ -1595,8 +1748,34 @@ RECOMP_TLS uint32_t g_ebp = 0;
  * in different lifted bodies of the same guest routine. */
 
 
+static RECOMP_TLS void (*pending_guest_fp)(void *);
+static RECOMP_TLS void *pending_guest_fp_context;
+
+void xbox_DeferGuestFp(void (*publish)(void *), void *context)
+{
+    pending_guest_fp_context = context;
+    pending_guest_fp = publish;
+}
+
+int xbox_EndDeferredGuestFp(void)
+{
+    const int pending = pending_guest_fp != NULL;
+    pending_guest_fp = NULL;
+    return pending;
+}
+
+void xbox_MaterializeGuestFp(void)
+{
+    void (*publish)(void *) = pending_guest_fp;
+    if (publish) {
+        pending_guest_fp = NULL;
+        publish(pending_guest_fp_context);
+    }
+}
+
 void xbox_CaptureGuestRegisters(XboxGuestRegisters *state)
 {
+    xbox_MaterializeGuestFp();
     RecompMmx *mm[] = {&g_mm0,&g_mm1,&g_mm2,&g_mm3,&g_mm4,&g_mm5,&g_mm6,&g_mm7};
     RecompXmm *xmm[] = {&g_xmm0,&g_xmm1,&g_xmm2,&g_xmm3,&g_xmm4,&g_xmm5,&g_xmm6,&g_xmm7};
     if(g_fp_alias_dirty) {
@@ -1616,7 +1795,7 @@ void xbox_CaptureGuestRegisters(XboxGuestRegisters *state)
     state->eflags=g_eflags;
     state->fp_control_word=g_fp_control_word; state->fp_cc=g_fp_cc;
     state->fp_status_word=g_fp_status_word;
-    state->fp_tag_word=g_fp_tag_word;
+    state->fp_tag_word=recomp_fp_tags_get_word();
     state->fp_opcode=g_fp_opcode;
     state->fp_code_selector=g_fp_code_selector;
     state->fp_data_selector=g_fp_data_selector;
@@ -1638,6 +1817,7 @@ int xbox_ValidateGuestRegisters(const XboxGuestRegisters *state)
 int xbox_RestoreGuestRegisters(const XboxGuestRegisters *state)
 {
     if (!xbox_ValidateGuestRegisters(state)) return 0;
+    pending_guest_fp = NULL;
     RecompMmx *mm[] = {&g_mm0,&g_mm1,&g_mm2,&g_mm3,&g_mm4,&g_mm5,&g_mm6,&g_mm7};
     RecompXmm *xmm[] = {&g_xmm0,&g_xmm1,&g_xmm2,&g_xmm3,&g_xmm4,&g_xmm5,&g_xmm6,&g_xmm7};
     g_eax=state->eax; g_ecx=state->ecx; g_edx=state->edx; g_esp=state->esp;
@@ -1652,7 +1832,7 @@ int xbox_RestoreGuestRegisters(const XboxGuestRegisters *state)
     g_eflags=state->eflags;
     g_fp_control_word=state->fp_control_word; g_fp_cc=state->fp_cc;
     g_fp_status_word=state->fp_status_word;
-    g_fp_tag_word=state->fp_tag_word;
+    recomp_fp_tags_set_word(state->fp_tag_word);
     g_fp_opcode=state->fp_opcode;
     g_fp_code_selector=state->fp_code_selector;
     g_fp_data_selector=state->fp_data_selector;
@@ -1696,6 +1876,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * above-RAM allocations from aliasing low memory. */
     g_memory_size = g_xbox_map_size ? g_xbox_map_size : g_xbox_total_ram;
 
+#if defined(_WIN64)
+    if (g_identity_reserved && g_memory_size != XBOX_TOTAL_RAM) {
+        fprintf(stderr, "xbox_MemoryLayoutInit: identity RAM requires the retail layout\n");
+        release_native_identity();
+        return FALSE;
+    }
+#endif
+
     /*
      * Create a file mapping backed by the page file.
      *
@@ -1718,6 +1906,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     if (!g_mapping_handle) {
         fprintf(stderr, "xbox_MemoryLayoutInit: CreateFileMapping failed (error %lu)\n",
                 GetLastError());
+#if defined(_WIN64)
+        release_native_identity();
+#endif
         return FALSE;
     }
 
@@ -1727,6 +1918,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * Windows 11 where low addresses are often reserved), try page-aligned
      * addresses upward until we find a free region.
      */
+#if defined(_WIN64)
+    if (g_identity_reserved)
+        g_memory_base = map_native_ram_above_4g();
+    else
+#endif
     {
         static const uintptr_t try_bases[] = {
             XBOX_BASE_ADDRESS,      /* 0x00010000 - original Xbox address */
@@ -1799,8 +1995,29 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 g_memory_size / 1024);
         CloseHandle(g_mapping_handle);
         g_mapping_handle = NULL;
+#if defined(_WIN64)
+        release_native_identity();
+#endif
         return FALSE;
     }
+
+#if defined(_WIN64)
+    if (g_identity_reserved) {
+        void *identity = (void *)(uintptr_t)native_identity_begin;
+        g_identity_ram = native_map_view(g_mapping_handle, GetCurrentProcess(), identity,
+                                         native_identity_begin, g_memory_size - native_identity_begin,
+                                         MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
+        if (g_identity_ram != identity) {
+            fprintf(stderr, "xbox_MemoryLayoutInit: identity RAM mapping failed (%lu)\n", GetLastError());
+            release_native_identity();
+            UnmapViewOfFile(g_memory_base);
+            g_memory_base = NULL;
+            CloseHandle(g_mapping_handle);
+            g_mapping_handle = NULL;
+            return FALSE;
+        }
+    }
+#endif
 
     g_memory_offset = (uintptr_t)g_memory_base - XBOX_MAP_START;
 
@@ -1857,7 +2074,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                     "is %ld bytes, so trapping guest page zero would also trap "
                     "the TIB at 0x%08X\n", host_page, XBOX_TIB_MAIN);
         } else {
-            if (VirtualProtect(g_memory_base, 0x1000, PAGE_NOACCESS, &old_protect)) {
+            if (xbox_ProtectGuestMemory(g_memory_base, 0x1000, PAGE_NOACCESS, &old_protect)) {
                 fprintf(stderr, "  guest page 0 is PAGE_NOACCESS"
                                 " (null dereferences fault)\n");
             }
@@ -1993,6 +2210,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 g_xbox_image_lo = sec_va;
             if (sec_va + sec_vsize > g_xbox_image_hi)
                 g_xbox_image_hi = sec_va + sec_vsize;
+
+            DWORD section_flags = *(const DWORD *)(sh + SECTHDR_FLAGS);
+            if (have_data && (section_flags & 5u) == 4u && !strcmp(sec_name, ".text")) {
+                native_text_begin = (sec_va + 4095u) & ~4095u;
+                native_text_end = (sec_va + copy_size) & ~4095u;
+            }
 
             /* Executable sections define the range indirect calls may target.
              * XBE section flag 0x04 is EXECUTABLE. */
@@ -2589,6 +2812,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         }
     }
 
+    shared_memory_views_init();
     xbox_WatchInit();
     fprintf(stderr, "xbox_MemoryLayoutInit: complete\n");
     return TRUE;
@@ -2625,6 +2849,13 @@ void xbox_ProtectMirrorsForDebug(void)
 
 void xbox_MemoryLayoutShutdown(void)
 {
+    native_code_shutdown();
+#if defined(_WIN64)
+    release_native_identity();
+#endif
+    s_shared_ram = (XboxSharedMemoryViews){0};
+    s_shared_contig = (XboxSharedMemoryViews){0};
+    s_command_ring_device_ptr = s_command_ring_fence_off = 0;
     if (g_kernel_memory) {
         VirtualFree(g_kernel_memory, 0, MEM_RELEASE);
         g_kernel_memory = NULL;
@@ -2789,32 +3020,417 @@ BOOL xbox_ConnectApu(void)
     return TRUE;
 }
 
-static int shared_view_contains(const void *address, size_t bytes, const void *base, size_t size)
+static void shared_memory_views_init(void)
 {
-    uintptr_t p=(uintptr_t)address,b=(uintptr_t)base;
-    return base && p>=b && p-b<=size && bytes<=size-(p-b);
-}
-BOOL xbox_GetSharedMemoryViews(const void *address, size_t bytes, XboxSharedMemoryViews *views)
-{
-    if(!views || !bytes) return FALSE;
-    memset(views,0,sizeof *views);
-    size_t tiled_size=xbox_TiledApertureSize();
-    if(tiled_size>XBOX_CONTIG_SIZE) tiled_size=XBOX_CONTIG_SIZE;
-    if(shared_view_contains(address,bytes,g_contig_memory,XBOX_CONTIG_SIZE) || shared_view_contains(address,bytes,g_tiled_view,tiled_size)) {
-        if(!g_contig_mapping || !g_contig_memory || !g_tiled_view || tiled_size!=XBOX_CONTIG_SIZE) return FALSE;
-        views->section=g_contig_mapping;views->view_size=XBOX_CONTIG_SIZE;
-        views->cpu_views[0]=g_contig_memory;views->cpu_views[1]=g_tiled_view;views->view_count=2;
-        views->offset=shared_view_contains(address,bytes,g_contig_memory,XBOX_CONTIG_SIZE)?(size_t)((uintptr_t)address-(uintptr_t)g_contig_memory):(size_t)((uintptr_t)address-(uintptr_t)g_tiled_view);
-        return TRUE;
+    s_shared_ram = (XboxSharedMemoryViews){
+        .section = g_mapping_handle,
+        .section_size = g_memory_size,
+        .cpu_views = {{g_memory_base, 0, g_memory_size}},
+        .view_count = 1,
+    };
+    memset(s_ram_regular_slot, 0, sizeof s_ram_regular_slot);
+    s_ram_regular_slot[0] = 1;
+    for (unsigned i = 0; i < XBOX_NUM_MIRRORS; ++i) {
+        if (g_mirror_views[i]) {
+            s_ram_regular_slot[i + 1] = (unsigned char)(s_shared_ram.view_count + 1);
+            s_shared_ram.cpu_views[s_shared_ram.view_count++] =
+                (XboxSharedMemoryView){g_mirror_views[i], 0, g_memory_size};
+        }
     }
-    if(!g_mapping_handle || !g_memory_base) return FALSE;
-    void *matched=shared_view_contains(address,bytes,g_memory_base,g_memory_size)?g_memory_base:NULL;
-    for(unsigned i=0;!matched && i<XBOX_NUM_MIRRORS;i++) if(shared_view_contains(address,bytes,g_mirror_views[i],g_memory_size)) matched=g_mirror_views[i];
-    if(!matched) return FALSE;
-    views->section=g_mapping_handle;views->view_size=g_memory_size;views->offset=(size_t)((uintptr_t)address-(uintptr_t)matched);
-    views->cpu_views[views->view_count++]=g_memory_base;
-    for(unsigned i=0;i<XBOX_NUM_MIRRORS;i++) if(g_mirror_views[i]) views->cpu_views[views->view_count++]=g_mirror_views[i];
+    s_ram_regular_view_count = s_shared_ram.view_count;
+#if defined(_WIN64)
+    if (g_identity_ram)
+        s_shared_ram.cpu_views[s_shared_ram.view_count++] =
+            (XboxSharedMemoryView){g_identity_ram, native_identity_begin, g_memory_size - native_identity_begin};
+    if (g_native_wrap_ram)
+        s_shared_ram.cpu_views[s_shared_ram.view_count++] =
+            (XboxSharedMemoryView){g_native_wrap_ram, 0, native_identity_begin};
+#endif
+
+    if (g_contig_mapping && g_contig_memory && g_tiled_view &&
+        xbox_TiledApertureSize() >= XBOX_CONTIG_SIZE) {
+        s_shared_contig = (XboxSharedMemoryViews){
+            .section = g_contig_mapping,
+            .section_size = XBOX_CONTIG_SIZE,
+            .cpu_views = {
+                {g_contig_memory, 0, XBOX_CONTIG_SIZE},
+                {g_tiled_view, 0, XBOX_CONTIG_SIZE},
+            },
+            .view_count = 2,
+        };
+    }
+}
+
+BOOL xbox_GetSharedMemoryViews(const void *address, size_t bytes, XboxSharedMemoryRange *range)
+{
+    if (!range || !bytes)
+        return FALSE;
+
+    const XboxSharedMemoryViews *const sets[] = {&s_shared_contig, &s_shared_ram};
+    for (unsigned set = 0; set < sizeof sets / sizeof *sets; ++set) {
+        const XboxSharedMemoryViews *memory = sets[set];
+        for (unsigned i = 0; i < memory->view_count; ++i) {
+            if (xbox_SharedMemoryViewOffset(&memory->cpu_views[i], (uintptr_t)address, bytes,
+                                           &range->offset)) {
+                range->memory = memory;
+                return TRUE;
+            }
+        }
+    }
+
+    *range = (XboxSharedMemoryRange){0};
+    return FALSE;
+}
+
+void xbox_SetNv2aCommandRingFence(uint32_t device_ptr_va, uint32_t fence_off)
+{
+    s_command_ring_device_ptr = device_ptr_va;
+    s_command_ring_fence_off = fence_off;
+}
+
+BOOL xbox_GetNv2aCommandRingFence(XboxSharedMemoryRange *range)
+{
+    if (!fence_readable(s_command_ring_device_ptr, sizeof(uint32_t)))
+        return FALSE;
+    uint32_t dev = *(const volatile uint32_t *)((uintptr_t)s_command_ring_device_ptr + g_memory_offset);
+    if (!dev || dev > UINT32_MAX - s_command_ring_fence_off)
+        return FALSE;
+    uint32_t field = dev + s_command_ring_fence_off;
+    if (!fence_readable(field, sizeof(uint32_t)))
+        return FALSE;
+    uint32_t fence = *(const volatile uint32_t *)((uintptr_t)field + g_memory_offset);
+    if (fence < XBOX_CONTIG_BASE || (fence & 3) || !fence_readable(fence, sizeof(uint32_t)))
+        return FALSE;
+    return xbox_GetSharedMemoryViews((const void *)((uintptr_t)fence + g_memory_offset),
+                                    sizeof(uint32_t), range) && range->memory == &s_shared_contig;
+}
+
+uint32_t xbox_GuestFaultAddress(uintptr_t address)
+{
+#if defined(_WIN64)
+    if (is_native_identity_address(address))
+        return (uint32_t)address;
+#endif
+    return (uint32_t)(address - (uintptr_t)g_memory_offset);
+}
+
+BOOL xbox_ProtectGuestMemory(void *address, size_t bytes, DWORD protection, DWORD *previous)
+{
+    if (!VirtualProtect(address, bytes, protection, previous))
+        return FALSE;
+#if defined(_WIN64)
+    /* Kernel and watchpoint requests address the original virtual view.
+     * Apply its permission to the corresponding identity view of that VA. */
+    const uintptr_t base = (uintptr_t)g_memory_base, start = (uintptr_t)address;
+    if (g_identity_ram && start >= base && start - base < g_memory_size) {
+        const size_t begin = start - base;
+        const size_t limit = bytes < g_memory_size - begin ? begin + bytes : g_memory_size;
+        const size_t clipped = begin > native_identity_begin ? begin : native_identity_begin;
+        const size_t wrap_end = limit < native_identity_begin ? limit : native_identity_begin;
+        DWORD old;
+        if (clipped < limit && !VirtualProtect((void *)(uintptr_t)clipped, limit - clipped, protection, &old))
+            recomp_cont_invalid();
+        if (begin < wrap_end && !VirtualProtect((uint8_t *)g_native_wrap_ram + begin,
+                                               wrap_end - begin, protection, &old))
+            recomp_cont_invalid();
+    }
+#endif
     return TRUE;
+}
+
+/* A native block can reuse bytes from the original .text only while all
+ * writable aliases of the physical page are sealed. Guest writes retire
+ * the seal before they retry. Host writers that bypass the page fault
+ * path retire it explicitly. A retired page stays retired for this run. */
+enum {
+    CODE_PAGE_BYTES = 4096,
+    CODE_PAGE_SEALED = 1,
+    CODE_PAGE_RETIRING,
+    CODE_PAGE_RETIRED
+};
+static volatile LONG native_code_seals[XBOX_DEVKIT_RAM / CODE_PAGE_BYTES];
+static SRWLOCK native_code_seal_lock = SRWLOCK_INIT;
+static unsigned native_code_seals_enabled;
+static unsigned native_code_seals_initialized;
+
+static const XboxSharedMemoryView *native_code_view_at(uintptr_t address, size_t *offset)
+{
+    if (!native_code_seals_enabled)
+        return NULL;
+
+    const XboxSharedMemoryView *primary = &s_shared_ram.cpu_views[0];
+    const uintptr_t base = (uintptr_t)primary->base;
+    const size_t delta = address - base;
+    if (address >= base && delta < primary->size) {
+        *offset = delta;
+        return primary;
+    }
+
+    if (address >= base && delta < primary->size * (XBOX_NUM_MIRRORS + 1)) {
+        const size_t slot = delta / primary->size;
+        const unsigned index = s_ram_regular_slot[slot];
+        if (index) {
+            *offset = delta - slot * primary->size;
+            return &s_shared_ram.cpu_views[index - 1];
+        }
+    }
+    for (unsigned i = s_ram_regular_view_count; i < s_shared_ram.view_count; ++i) {
+        const XboxSharedMemoryView *view = &s_shared_ram.cpu_views[i];
+        if (xbox_SharedMemoryViewOffset(view, address, 1, offset))
+            return view;
+    }
+    return NULL;
+}
+
+static int native_code_protect_view(const XboxSharedMemoryView *view, size_t begin,
+                                   size_t end, DWORD protection)
+{
+    if (!xbox_ClipSharedMemoryView(view, &begin, &end))
+        return 1;
+
+    DWORD old;
+    return VirtualProtect(xbox_SharedMemoryViewAddress(view, begin), end - begin, protection, &old);
+}
+
+void xbox_EnableNativeCodeSeals(void)
+{
+    if (native_code_seals_initialized || native_text_begin >= native_text_end ||
+        native_text_end > s_shared_ram.section_size ||
+        native_text_end > sizeof native_code_seals / sizeof *native_code_seals * CODE_PAGE_BYTES ||
+        guest_vmem_active() || g_watch_page)
+        return;
+
+    for (unsigned i = 0; i < s_shared_ram.view_count; ++i) {
+        const XboxSharedMemoryView *view = &s_shared_ram.cpu_views[i];
+        size_t begin = native_text_begin, end = native_text_end;
+        if (!xbox_ClipSharedMemoryView(view, &begin, &end))
+            continue;
+        uint8_t *address = xbox_SharedMemoryViewAddress(view, begin);
+        MEMORY_BASIC_INFORMATION info;
+        if (!VirtualQuery(address, &info, sizeof info) ||
+            info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE ||
+            (uintptr_t)info.BaseAddress + info.RegionSize < (uintptr_t)address + end - begin)
+            return;
+    }
+    for (unsigned i = 0; i < s_shared_ram.view_count; ++i) {
+        if (!native_code_protect_view(&s_shared_ram.cpu_views[i], native_text_begin,
+                                      native_text_end, PAGE_READONLY)) {
+            for (unsigned j = 0; j < i; ++j) {
+                if (!native_code_protect_view(&s_shared_ram.cpu_views[j], native_text_begin,
+                                              native_text_end, PAGE_READWRITE))
+                    recomp_cont_invalid();
+            }
+            return;
+        }
+    }
+    for (uint32_t at = native_text_begin; at < native_text_end; at += CODE_PAGE_BYTES)
+        native_code_seals[at / CODE_PAGE_BYTES] = CODE_PAGE_SEALED;
+    native_code_seals_initialized = 1;
+    native_code_seals_enabled = 1;
+}
+
+static void native_code_shutdown(void)
+{
+    if (native_code_seals_enabled) {
+        native_code_seals_enabled = 0;
+        for (uint32_t at = native_text_begin; at < native_text_end; at += CODE_PAGE_BYTES)
+            WriteRelease(&native_code_seals[at / CODE_PAGE_BYTES], CODE_PAGE_RETIRED);
+    }
+    native_text_begin = 0;
+    native_text_end = 0;
+}
+
+const volatile long *xbox_NativeCodeSeal(uintptr_t guest_bias, uint32_t address, size_t bytes)
+{
+    if (!native_code_seals_enabled || address < native_text_begin ||
+        address >= native_text_end || !bytes || bytes > CODE_PAGE_BYTES - address % CODE_PAGE_BYTES)
+        return NULL;
+    if (guest_bias != (uintptr_t)g_memory_offset) {
+        /* An identity operand must resolve to the same bytes of this section.
+         * A host allocation at a low address alone does not prove that. */
+        size_t offset;
+        if (guest_bias || !native_code_view_at(address, &offset) || offset != address)
+            return NULL;
+    }
+    const volatile LONG *seal = &native_code_seals[address / CODE_PAGE_BYTES];
+    return ReadAcquire(seal) == CODE_PAGE_SEALED ? seal : NULL;
+}
+
+static void native_code_retire_page(size_t page)
+{
+    AcquireSRWLockExclusive(&native_code_seal_lock);
+    if (ReadAcquire(&native_code_seals[page]) == CODE_PAGE_SEALED) {
+        WriteRelease(&native_code_seals[page], CODE_PAGE_RETIRING);
+        const size_t begin = page * CODE_PAGE_BYTES;
+        for (unsigned i = 0; i < s_shared_ram.view_count; ++i) {
+            if (!native_code_protect_view(&s_shared_ram.cpu_views[i], begin,
+                                          begin + CODE_PAGE_BYTES, PAGE_READWRITE))
+                recomp_cont_invalid();
+        }
+        WriteRelease(&native_code_seals[page], CODE_PAGE_RETIRED);
+    }
+    ReleaseSRWLockExclusive(&native_code_seal_lock);
+}
+
+static void native_code_retire_section_range(size_t offset, size_t bytes)
+{
+    if (offset >= native_text_end || offset + bytes <= native_text_begin)
+        return;
+
+    const size_t begin = offset > native_text_begin ? offset : native_text_begin;
+    const size_t limit = offset + bytes;
+    const size_t end = limit < native_text_end ? limit : native_text_end;
+    for (size_t page = begin / CODE_PAGE_BYTES; page <= (end - 1) / CODE_PAGE_BYTES; ++page) {
+        const LONG state = ReadAcquire(&native_code_seals[page]);
+        if (state == CODE_PAGE_SEALED || state == CODE_PAGE_RETIRING)
+            native_code_retire_page(page);
+    }
+}
+
+void xbox_RetireNativeCodeSharedRange(const XboxSharedMemoryViews *memory, size_t offset, size_t bytes)
+{
+    if (bytes && native_code_seals_enabled && memory->section == s_shared_ram.section)
+        native_code_retire_section_range(offset, bytes);
+}
+
+void xbox_RetireNativeCodeRange(const void *address, size_t bytes)
+{
+    if (!bytes || !native_code_seals_enabled)
+        return;
+    const uintptr_t start = (uintptr_t)address;
+    const XboxSharedMemoryView *primary = &s_shared_ram.cpu_views[0];
+    const uintptr_t base = (uintptr_t)primary->base;
+    const size_t regular_bytes = primary->size * (XBOX_NUM_MIRRORS + 1);
+    size_t delta = start - base;
+    size_t length = bytes;
+    if (start < base) {
+        const size_t before = base - start;
+        length = bytes > before ? bytes - before : 0;
+        delta = 0;
+    }
+    if (length && delta < regular_bytes) {
+        size_t slot = delta < primary->size ? 0 : delta / primary->size;
+        size_t relative = delta - slot * primary->size;
+        for (; length && slot <= XBOX_NUM_MIRRORS; ++slot) {
+            const size_t available = primary->size - relative;
+            const size_t span = length < available ? length : available;
+            if (s_ram_regular_slot[slot])
+                native_code_retire_section_range(relative, span);
+            relative = 0;
+            length -= span;
+        }
+    }
+
+    for (unsigned i = s_ram_regular_view_count; i < s_shared_ram.view_count; ++i) {
+        const XboxSharedMemoryView *view = &s_shared_ram.cpu_views[i];
+        uintptr_t view_base = (uintptr_t)view->base;
+        size_t relative = start - view_base;
+        size_t length_in_view = bytes;
+        if (start < view_base) {
+            const size_t before = view_base - start;
+            if (before >= bytes)
+                continue;
+            length_in_view -= before;
+            relative = 0;
+        }
+        if (relative < view->size) {
+            const size_t available = view->size - relative;
+            native_code_retire_section_range(view->section_offset + relative,
+                                            length_in_view < available ? length_in_view : available);
+        }
+    }
+}
+
+static size_t native_code_page_for_address(uintptr_t address)
+{
+    size_t offset;
+    if (!native_code_view_at(address, &offset) || offset < native_text_begin || offset >= native_text_end)
+        return 0;
+    return offset / CODE_PAGE_BYTES;
+}
+
+int xbox_HandleNativeCodeWrite(uintptr_t address)
+{
+    size_t page = native_code_page_for_address(address);
+    if (!page || !ReadAcquire(&native_code_seals[page]))
+        return 0;
+    native_code_retire_page(page);
+    /* Another thread may have retired the seal before this fault arrived. */
+    MEMORY_BASIC_INFORMATION info;
+    return VirtualQuery((const void *)address, &info, sizeof info) && info.Protect == PAGE_READWRITE;
+}
+
+static int native_code_page_sealed(uintptr_t address)
+{
+    const size_t page = native_code_page_for_address(address);
+    return page && ReadAcquire(&native_code_seals[page]) == CODE_PAGE_SEALED;
+}
+
+static int native_code_section_page_sealed(size_t offset)
+{
+    return offset >= native_text_begin && offset < native_text_end &&
+        ReadAcquire(&native_code_seals[offset / CODE_PAGE_BYTES]) == CODE_PAGE_SEALED;
+}
+
+static void native_code_guest_region(const XboxSharedMemoryView *view, uintptr_t address,
+                                     MEMORY_BASIC_INFORMATION *region)
+{
+    if (region->Protect != PAGE_READONLY)
+        return;
+    const uintptr_t begin = (uintptr_t)region->BaseAddress, end = begin + region->RegionSize;
+    const uintptr_t view_base = (uintptr_t)view->base;
+    uintptr_t page = address & ~(uintptr_t)(CODE_PAGE_BYTES - 1);
+    const int sealed = native_code_section_page_sealed(view->section_offset + page - view_base);
+    uintptr_t upper = page + CODE_PAGE_BYTES;
+    while (upper < end &&
+           native_code_section_page_sealed(view->section_offset + upper - view_base) == sealed)
+        upper += CODE_PAGE_BYTES;
+    region->RegionSize = upper - begin;
+    if (sealed)
+        region->Protect = PAGE_READWRITE;
+}
+
+DWORD xbox_NativeCodeGuestProtection(const void *address, DWORD protection)
+{
+    return protection == PAGE_READONLY && native_code_page_sealed((uintptr_t)address)
+        ? PAGE_READWRITE : protection;
+}
+
+SIZE_T xbox_QueryGuestMemory(const void *address, MEMORY_BASIC_INFORMATION *information)
+{
+    size_t offset;
+    const XboxSharedMemoryView *view = native_code_view_at((uintptr_t)address, &offset);
+    size_t text_begin = native_text_begin, text_end = native_text_end;
+    if (!view || !xbox_ClipSharedMemoryView(view, &text_begin, &text_end))
+        return VirtualQuery(address, information, sizeof *information);
+
+    /* A protection query describes the guest region, including adjacent
+     * pages split into separate Win32 regions solely by a code seal. */
+    AcquireSRWLockShared(&native_code_seal_lock);
+    const SIZE_T result = VirtualQuery(address, information, sizeof *information);
+    if (result && information->State == MEM_COMMIT) {
+        uintptr_t begin = (uintptr_t)information->BaseAddress, end = begin + information->RegionSize;
+        if (information->AllocationBase == view->base &&
+            end >= (uintptr_t)xbox_SharedMemoryViewAddress(view, text_begin) &&
+            begin <= (uintptr_t)xbox_SharedMemoryViewAddress(view, text_end)) {
+            native_code_guest_region(view, (uintptr_t)address, information);
+            end = begin + information->RegionSize;
+            while (end < (uintptr_t)view->base + view->size) {
+                MEMORY_BASIC_INFORMATION neighbor;
+                if (!VirtualQuery((const void *)end, &neighbor, sizeof neighbor) ||
+                    neighbor.AllocationBase != information->AllocationBase ||
+                    neighbor.State != information->State || neighbor.Type != information->Type)
+                    break;
+                native_code_guest_region(view, end, &neighbor);
+                if (neighbor.Protect != information->Protect)
+                    break;
+                end = (uintptr_t)neighbor.BaseAddress + neighbor.RegionSize;
+            }
+            information->RegionSize = end - begin;
+        }
+    }
+    ReleaseSRWLockShared(&native_code_seal_lock);
+    return result;
 }
 
 ptrdiff_t xbox_GetMemoryOffset(void)
@@ -3523,6 +4139,13 @@ int xbox_SavePhysicalMemory(FILE *out)
     UnmapViewOfFile(ram);UnmapViewOfFile(contiguous);return ok;
 }
 
+static void (*physical_restore_observer)(void);
+
+void xbox_SetPhysicalRestoreObserver(void (*before_restore)(void))
+{
+    physical_restore_observer = before_restore;
+}
+
 int xbox_LoadPhysicalMemory(FILE *in)
 {
     if (!xbox_CheckpointFrozen() || guest_vmem_active() || !g_mapping_handle ||
@@ -3554,6 +4177,8 @@ int xbox_LoadPhysicalMemory(FILE *in)
         ok=ram && contiguous;
     }
     if (ok) {
+        if (physical_restore_observer)
+            physical_restore_observer();
         memcpy(ram,physical,(size_t)state.ram_bytes);
         memcpy(contiguous,physical+state.ram_bytes,(size_t)state.contiguous_bytes);
         memcpy((uint8_t *)g_nv2a_memory+0x700000,physical+state.ram_bytes+state.contiguous_bytes,(size_t)state.ramin_bytes);

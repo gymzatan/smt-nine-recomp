@@ -356,6 +356,28 @@ static void test_convert_linear(void)
         CHECK("has_conversion L6V5U5", d3d8_format_has_conversion(D3DFMT_L6V5U5));
     }
 
+    /* Distinct luma and chroma exercise all eight packed lanes and the final pair. */
+    {
+        const BYTE yuy2[] = { 16, 128, 235, 128, 81, 90, 145, 240, 0, 255, 255, 0, 44, 0, 212, 255, 95, 178, 174, 81 };
+        const BYTE expected[] = {
+            0, 0, 0, 255, 255, 255, 255, 255,
+            0, 0, 255, 255, 74, 74, 255, 255,
+            237, 36, 0, 255, 255, 255, 74, 255,
+            0, 0, 235, 255, 0, 175, 255, 255,
+            193, 111, 17, 255, 255, 203, 109, 255
+        };
+        BYTE uyvy[sizeof(yuy2)];
+        for (UINT i = 0; i < sizeof(yuy2); i += 2) {
+            uyvy[i] = yuy2[i + 1];
+            uyvy[i + 1] = yuy2[i];
+        }
+        d3d8_convert_linear_pixels(D3DFMT_YUY2, 10, 1, yuy2, dst, 0);
+        CHECK("YUY2 packed channels and tail", memcmp(dst, expected, sizeof(expected)) == 0);
+        memset(dst, 0, sizeof(expected));
+        d3d8_convert_linear_pixels(D3DFMT_UYVY, 10, 1, uyvy, dst, 0);
+        CHECK("UYVY packed channels and tail", memcmp(dst, expected, sizeof(expected)) == 0);
+    }
+
     /* A2B10G10R10 is a direct map (no conversion). */
     CHECK("no conv A2B10G10R10", !d3d8_format_has_conversion(D3DFMT_A2B10G10R10));
 

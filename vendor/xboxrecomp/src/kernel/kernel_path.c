@@ -339,8 +339,13 @@ static void translate_matched_path(const path_rule *rule, const char *remainder,
 
         WCHAR dir_path[MAX_PATH];
         swprintf_s(dir_path, MAX_PATH, L"%s%s", base_dir, sub_dir);
-        CreateDirectoryW(s_save_dir, NULL);
-        CreateDirectoryW(dir_path, NULL);
+        /* An existing save subdirectory also proves its own parent exists.
+         * A redirected user directory can have a different parent. */
+        DWORD attributes = base_dir == s_save_dir ? GetFileAttributesW(dir_path) : INVALID_FILE_ATTRIBUTES;
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            CreateDirectoryW(s_save_dir, NULL);
+            CreateDirectoryW(dir_path, NULL);
+        }
     } else {
         path_length = swprintf_s(host_path_buf, buf_size, L"%s\\%s", base_dir, remainder_wide);
     }
@@ -423,6 +428,24 @@ BOOL xbox_translate_device_path(unsigned rule,const char *rest,xbox_host_char *o
 }
 
 /* ======================================================================== */
+/* Checkpoints save normalized host paths. Resolve the active language's
+ * scratch mount by the same rules before authorizing cache metadata changes. */
+int xbox_CheckpointIsCachePath(const WCHAR *path)
+{
+    WCHAR root[MAX_PATH], normalized[MAX_PATH];
+    if (!xbox_translate_path_impl("\\Device\\Harddisk0\\Partition5", root, MAX_PATH, 0))
+        return 0;
+    HANDLE directory = CreateFileW(root, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (directory == INVALID_HANDLE_VALUE) return 0;
+    DWORD length = GetFinalPathNameByHandleW(directory, normalized, MAX_PATH,
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(directory);
+    return length && length < MAX_PATH && !wcsncmp(path, normalized, length) &&
+        path[length] == L'\\';
+}
+
 BOOL xbox_translate_path(const char *path,xbox_host_char *output,DWORD capacity) {
     if(!xbox_translate_path_impl(path,output,capacity,0))return FALSE;
     if(g_xbox_path_hook)g_xbox_path_hook(path);

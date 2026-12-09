@@ -154,6 +154,12 @@ static void publish_idle_event(MCPXAPUState *d,uint8_t *ram)
     /* A zero status acknowledgement applies the original IRQ calculator. */
     mcpx_apu_mmio_write(d,NV_PAPU_ISTS,0,4);
 }
+static void count_ac97_wake(void *opaque, int level)
+{
+    assert(level==1 && mcpx_ac97_irq_pending());
+    ++*(unsigned *)opaque;
+}
+
 static uint64_t read_ac97(void *d, uint32_t a, unsigned n) { return mcpx_ac97_read(d,a,n); }
 static void write_ac97(void *d, uint32_t a, uint64_t v, unsigned n) { mcpx_ac97_write(d,a,v,n); }
 
@@ -264,12 +270,20 @@ int main(int argc, char **argv)
     mcpx_ac97_write(d,0x18,0,2);
     mcpx_ac97_write(d,0x110,0x1000,4);
     mcpx_ac97_write(d,0x11b,0x1d,1);
+    unsigned ac97_wakes=0;
+    mcpx_apu_set_irq_wake(count_ac97_wake,&ac97_wakes);
+    assert(ac97_wakes==0);
     mcpx_ac97_frame();
+    assert(ac97_wakes==1);
     assert(d->monitor.frame_buf[0][0]==10000 && d->monitor.frame_buf[0][1]==-10000);
     assert(d->monitor.frame_buf[1][0]==1234 && d->monitor.frame_buf[1][1]==-4321);
     assert(mcpx_ac97_read(d,0x118,2)==0);
     assert((mcpx_ac97_read(d,0x116,1)&31)==15 && mcpx_ac97_irq_pending());
     assert(mcpx_apu_irqs_pending());
+    mcpx_ac97_frame();
+    assert(ac97_wakes==1);
+    mcpx_apu_set_irq_wake(count_ac97_wake,&ac97_wakes);
+    assert(ac97_wakes==2);
     mcpx_ac97_write(d,0x116,0xff,1);
     assert((mcpx_ac97_read(d,0x116,1)&31)==3 && !mcpx_ac97_irq_pending());
     assert(!mcpx_apu_irqs_pending());
@@ -277,6 +291,8 @@ int main(int argc, char **argv)
     assert(mcpx_ac97_read(d,0x114,1)==1);
     assert(mcpx_ac97_read(d,0x118,2)==64);
     mcpx_ac97_frame();
+    assert(ac97_wakes==3);
+    mcpx_apu_set_irq_wake(NULL,NULL);
     assert((mcpx_ac97_read(d,0x116,1)&31)==15);
     mcpx_ac97_write(d,0x11b,2,1);
     assert(!mcpx_ac97_irq_pending());

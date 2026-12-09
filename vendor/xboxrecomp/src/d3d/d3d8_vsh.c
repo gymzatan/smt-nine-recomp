@@ -1093,6 +1093,16 @@ static HRESULT vsh_upload_constants(ID3D11DeviceContext *ctx)
 
 const char *d3d8_vsh_geometry_source(void) { return nv2a_geometry_source; }
 const char *d3d8_vsh_smooth_triangle_source(void) { return nv2a_smooth_triangle_source; }
+char *d3d8_vsh_program_strip_source(void)
+{
+    const size_t base_bytes=sizeof nv2a_geometry_source-1;
+    char *source=malloc(base_bytes+sizeof nv2a_program_strip_entry);
+    if(source) {
+        memcpy(source,nv2a_geometry_source,base_bytes);
+        memcpy(source+base_bytes,nv2a_program_strip_entry,sizeof nv2a_program_strip_entry);
+    }
+    return source;
+}
 char *d3d8_vsh_depth_guard_source(void)
 {
     const size_t base_bytes=sizeof nv2a_geometry_source-1;

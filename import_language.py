@@ -46,10 +46,8 @@ def register_imported_helpers(batch, dispatch, additions):
     dispatch.write_text(emitted,encoding='utf-8')
 
 
-def generate(package, generated=None):
-    """Retain accepted native bodies; lift only changed code and reachable caves."""
-    image = package / 'native_game.xbe'
-    original = ROOT / 'runtime/native_game_jp.xbe'
+def prepare_imported_code(image, original):
+    """Resolve translated functions and reachable code caves with the existing CFG."""
     source, baseline = image.read_bytes(), original.read_bytes()
     parsed, retail = XBEParser(str(image)).parse(), XBEParser(str(original)).parse()
     layout = lambda x: [(s.name, s.virtual_addr, s.raw_addr, s.raw_size) for s in x.sections]
@@ -71,9 +69,6 @@ def generate(package, generated=None):
             if lo < len(offsets) and section.virtual_addr+offsets[lo] < end:
                 changed.add(start)
         changed_addresses.extend(section.virtual_addr+offset for offset in offsets)
-    if generated is None:
-        generated = package / 'generated'
-    shutil.copytree(ROOT / 'build/generated', generated)
     metadata = ROOT / 'config'
     config.configure_from_xbe(str(image))
     batch = BatchTranslator(str(image), str(metadata / 'functions.json'),
@@ -125,6 +120,36 @@ def generate(package, generated=None):
                     'name':f'sub_{target:08X}', 'size':helper_end-target}
                 batch.func_db[target] = additions[target]
                 batch.translator._recovered_cfg[target] = {'end':helper_end,'instructions':body,'jump_tables':{}}
+    return batch, changed, additions, uncovered
+
+
+def generate(package, generated=None):
+    """Retain accepted native bodies; lift only changed code and reachable caves."""
+    image = package / 'native_game.xbe'
+    original = ROOT / 'runtime/native_game_jp.xbe'
+    imported_code = prepare_imported_code(image, original)
+    batch, changed, additions, uncovered = imported_code
+    if generated is None:
+        generated = package / 'generated'
+    shared = ROOT / 'build/generated'
+    receipt = json.loads((shared / 'receipt.json').read_text(encoding='utf-8'))
+    if plan := receipt.get('native_plan'):
+        images = json.loads((ROOT / 'build/localization/images.json').read_text(encoding='utf-8'))
+        shared_image = ROOT / ('runtime/native_game.xbe' if images['with_chinese']
+                               else 'build/localization/native_codegen.xbe')
+        if digest(shared_image) != receipt['image_sha256']:
+            raise ValueError('Imported build uses a different shared code-generation image.')
+        sys.path.insert(0, str(ROOT / 'tools'))
+        from generate import generate as generate_title
+        generate_title(shared_image, generated, emit_native_group=True, native_roots=plan['roots'],
+                       native_runtime_dispatch=plan['runtime_dispatch'],
+                       native_indirect={int(site): targets for site, targets in plan['indirect'].items()},
+                       native_indirect_cells={int(cell): targets for cell, targets in plan['indirect_cells'].items()},
+                       imported_code=imported_code)
+        return {'changed_functions':[f'{pc:08X}' for pc in sorted(changed)],
+                'new_helpers':[f'{pc:08X}' for pc in sorted(additions)],
+                'changed_bytes_without_existing_function':[f'{pc:08X}' for pc in uncovered]}
+    shutil.copytree(shared, generated)
     texts = {path: path.read_text(encoding='utf-8') for path in generated.glob('recomp_*.c')}
     records = []
     for address in sorted(changed):
@@ -170,14 +195,28 @@ def refresh_generated(package):
         destination.mkdir(exist_ok=True)
         # A failed translation leaves the installed sources and program intact.
         # Only generator-owned files are replaced after successful generation.
-        files = [path for path in incoming.iterdir() if path.is_file()]
-        names = {path.name for path in files}
-        for source in files:
-            os.replace(source, destination / source.name)
+        files = {path.relative_to(incoming): path for path in incoming.rglob('*') if path.is_file()}
+        output_root = destination.resolve()
+        for relative, source in files.items():
+            target = destination / relative
+            target.resolve().relative_to(output_root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, target)
         for stale in destination.glob('recomp_*.c'):
-            if stale.name not in names:
+            if stale.relative_to(destination) not in files:
                 stale.unlink()
     return generation
+
+
+def imported_build_configuration(package, language, cmake, ninja):
+    generated = package/'generated'
+    receipt = json.loads((generated/'receipt.json').read_text(encoding='utf-8'))
+    native = 'ON' if receipt.get('native_plan') else 'OFF'
+    return [cmake,'-S',ROOT/'game','-B',package/'build','-G','Ninja','-DCMAKE_MAKE_PROGRAM='+str(ninja),
+            '-DCMAKE_BUILD_TYPE=Release','-DSMT9_MACHINE_CHECKPOINT=ON','-DSMT9_NATIVE_EXECUTION='+native,
+            '-DSMT9_RECOMP_GEN_DIR='+str(generated),
+            '-DSMT9_IMPORTED_LANGUAGE_ROOT='+package.as_posix(),'-DSMT9_IMPORTED_LANGUAGE_ID='+language,
+            '-DCMAKE_RUNTIME_OUTPUT_DIRECTORY='+str(package/'bin')]
 
 
 def build_package(args,package,generation,fonts):
@@ -187,10 +226,7 @@ def build_package(args,package,generation,fonts):
     cmake,ninja,environment=visual_studio()
     build=package/'build'; binary=package/'bin'
     print('Building imported native executable.',flush=True)
-    build_run([cmake,'-S',ROOT/'game','-B',build,'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+str(ninja),
-        '-DCMAKE_BUILD_TYPE=Release','-DSMT9_MACHINE_CHECKPOINT=ON','-DSMT9_RECOMP_GEN_DIR='+str(package/'generated'),
-        '-DSMT9_IMPORTED_LANGUAGE_ROOT='+package.as_posix(),'-DSMT9_IMPORTED_LANGUAGE_ID='+args.id,
-        '-DCMAKE_RUNTIME_OUTPUT_DIRECTORY='+str(binary)],env=environment)
+    build_run(imported_build_configuration(package,args.id,cmake,ninja),env=environment)
     build_run([cmake,'--build',build,'--target','smt9_recomp','--parallel','4'],env=environment)
     receipt={'language':args.id,'name':args.name,'iso':str(args.iso.resolve()),'iso_sha256':digest(args.iso),
         'source_xbe_sha256':digest(package/'default.xbe'),'native_xbe_sha256':digest(package/'native_game.xbe'),

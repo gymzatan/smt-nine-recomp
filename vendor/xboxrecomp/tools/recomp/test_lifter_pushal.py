@@ -58,7 +58,7 @@ def test_popal_preserves_a_preceding_comparison():
     code = translate('39c8 60 61 7401 c3 c3')
     assert 'CMP_EQ' in code
 
-def _build_and_run(source):
+def _build_and_run(source, *, msvc_x64_asm=None):
     import shutil
     import subprocess
     import tempfile
@@ -75,6 +75,16 @@ def _build_and_run(source):
                 else [cc, "-w", "-O2", str(c), "-o", str(exe)])
         include=Path(__file__).resolve().parents[2]/'src'
         args.insert(1, ('/I' if Path(cc).stem.lower()=='cl' else '-I')+str(include))
+        if msvc_x64_asm is not None:
+            # The host Python and the selected C compiler can target different architectures.
+            target = Path(tmp) / "target.c"
+            target.write_text("#if defined(_MSC_VER) && defined(_M_X64)\nneed_masm\n#endif\n")
+            macros = subprocess.run([cc, "-E", str(target)], cwd=tmp, check=True, capture_output=True)
+            if b"need_masm" in macros.stdout.split():
+                obj = Path(tmp) / "native.obj"
+                subprocess.run(["ml64", "/nologo", "/c", "/Fo" + str(obj), str(msvc_x64_asm)],
+                               cwd=tmp, check=True, capture_output=True)
+                args.append(str(obj))
         built = subprocess.run(args, cwd=tmp, capture_output=True, text=True)
         assert built.returncode == 0, built.stdout + built.stderr + source
         return subprocess.run([str(exe)], cwd=tmp, capture_output=True, text=True)

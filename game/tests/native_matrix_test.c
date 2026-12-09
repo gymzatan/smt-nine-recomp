@@ -11,6 +11,40 @@ typedef struct Input { uint32_t mode,xmm[8][4],matrix[2][16]; } Input;
 typedef struct Expected { uint32_t regs[8],xmm[8][4],matrix[3][16],mxcsr; } Expected;
 typedef struct Record { Input input; Expected expected; } Record;
 extern void smt9_matrix_transpose_rows(const void *, void *);
+extern void smt9_dot4_ordered(void *, void *, const void *);
+extern void smt9_dot3_ordered(void *, void *, const void *);
+
+static void check_dot_lane_order(void) {
+    /* Addition around 2^24 rounds in a different order in each lane. */
+    float xmm0[4] = {0}, xmm1[4] = {16777216, 1, -16777216, 1};
+    const float xmm2[4] = {1, 1, 1, 1};
+    const float rotated[4] = {1, -16777216, 1, 16777216};
+    const float summed[4] = {1, 0, 2, 2};
+    unsigned saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    smt9_dot4_ordered(xmm0, xmm1, xmm2);
+    unsigned actual = _mm_getcsr();
+    _mm_setcsr(saved);
+    assert(!memcmp(xmm0, rotated, sizeof rotated));
+    assert(!memcmp(xmm1, summed, sizeof summed));
+    assert(actual == 0x1fa0);
+}
+
+static void check_dot3_lane_order(void) {
+    float xmm0[4] = {0}, xmm1[4] = {1, 2, 3, 4};
+    const float xmm2[4] = {1, 3, 5, 7};
+    const float rotated[4] = {28, 15, 1, 15};
+    const float summed[4] = {44, 22, 44, 44};
+    unsigned saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    smt9_dot3_ordered(xmm0, xmm1, xmm2);
+    unsigned actual = _mm_getcsr();
+    _mm_setcsr(saved);
+    assert(!memcmp(xmm0, rotated, sizeof rotated));
+    assert(!memcmp(xmm1, summed, sizeof summed));
+    assert(actual == 0x1f80);
+}
+
 static void check_transpose(void) {
     /* Original final XMM lane identities after the four UNPCK operations. */
     static const unsigned lanes[6][4]={{0,4,1,5},{2,6,3,7},{4,5,6,7},
@@ -33,6 +67,8 @@ static void check_transpose(void) {
     printf("%u transpose bit permutations, unaligned addresses and aliases matched.\n",cases);
 }
 int main(int argc,char **argv) {
+    check_dot_lane_order();
+    check_dot3_lane_order();
     check_transpose();
     assert(argc==2 && sizeof(Record)==616);
     FILE *stream=fopen(argv[1],"rb");assert(stream);

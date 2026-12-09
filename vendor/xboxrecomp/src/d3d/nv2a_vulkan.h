@@ -18,6 +18,8 @@ typedef struct NvkQuery NvkQuery;
 int nvk_initialize(const wchar_t *compiler_path);
 const char *nvk_error(void);
 void nvk_shutdown(void);
+/* Best-effort normal-exit snapshot; never waits for the renderer or GPU. */
+void nvk_save_pipeline_cache(void);
 uint64_t nvk_submit(void);
 uint64_t nvk_fence(void);
 int nvk_wait(uint64_t serial);
@@ -30,6 +32,9 @@ NvkImage *nvk_image_create(unsigned width,unsigned height,unsigned layers,
 NvkImage *nvk_image_create_volume(unsigned width,unsigned height,unsigned depth,VkFormat format);
 VkFormat nvk_image_format(const NvkImage *image);
 void nvk_image_destroy(NvkImage *image);
+/* Depth reconstruction only: consumes previous after its original release wait.
+ * Returned allocation has no valid guest content and requires the original upload/clear. */
+NvkImage *nvk_depth_image_replace(NvkImage *previous,unsigned width,unsigned height);
 int nvk_image_upload(NvkImage *image,const void *pixels,size_t pitch);
 /* Fill packed rows immediately. The writer must not call into this device. */
 typedef void (*NvkTextureWriter)(void *destination,size_t pitch,const void *source);
@@ -51,6 +56,21 @@ int nvk_images_read(const NvkImageRead *reads,unsigned count);
 /* Reads return tightly packed float/stencil tuples at (x*read_step,y*read_step).
  * Image dimensions must be divisible by read_step; uploads require step 1. */
 int nvk_depth_transfer(NvkImage *image,void *pixels,int upload,unsigned read_step);
+/* Publish the mapped float-depth and byte-stencil planes after the original wait.
+ * Rows contain physical_width pixels; consume synchronously without device calls. */
+typedef void (*NvkDepthPublisher)(void *destination,const void *depth,const void *stencil,size_t physical_width,unsigned read_step);
+int nvk_depth_read_published(NvkImage *image,void *destination,unsigned read_step,NvkDepthPublisher publish);
+/* Read logical rectangles of one image using one transfer and one wait.
+ * Unrequested planes are passed to the publisher as NULL. */
+enum { NVK_DEPTH_READ_COUNT = 3 };
+typedef struct NvkDepthRead {
+    unsigned x,y,width,height;
+    VkImageAspectFlags aspects;
+    void *destination;
+    NvkDepthPublisher publish;
+} NvkDepthRead;
+int nvk_depth_read_regions(NvkImage *image,const NvkDepthRead *reads,unsigned count,unsigned read_step);
+int nvk_depth_stencil_upload_written(NvkImage *image,NvkTextureWriter write,const void *source);
 int nvk_image_clear(NvkImage *image,const float rgba[4]);
 int nvk_depth_clear(NvkImage *image,VkImageAspectFlags aspects,float depth,
                     unsigned stencil,const int32_t bounds[4]);
@@ -67,6 +87,8 @@ void nvk_shader_destroy(NvkShader *shader);
 /* Packed NV2A vertex rows follow the decoded input mask in ascending order. */
 unsigned nvk_shader_vertex_attributes(NvkShader *shader,uint32_t input_mask,
                                       VkVertexInputAttributeDescription attributes[16]);
+/* Same device's support for float4 position, BGRA UNORM and float2 UV. */
+int nvk_packed28_vertex_input_supported(void);
 
 typedef struct NvkUniform {
     const void *data;
@@ -87,6 +109,9 @@ typedef struct NvkDraw {
     unsigned stride,count;
     unsigned draw_first,draw_count;
     const uint32_t *indices;
+    /* Called synchronously only when this draw must upload index bytes. */
+    void (*prepare_indices)(void *context);
+    void *indices_context;
     /* Existing converted-vertex cache owns these range identities. */
     uint64_t *upload_generation;
     uint32_t *upload_offset;
@@ -106,11 +131,22 @@ typedef struct NvkDraw {
     VkLogicOp logic_op;
     VkColorComponentFlags color_mask;
     NvkQuery *query;
+    /* Appended float4 current attributes share the original vertex upload. */
+    uint32_t current_bytes;
 } NvkDraw;
 /* For a filled strip whose vertices snap to one guest X column, check the
  * actual viewport and raster sample positions before omitting the draw. */
 int nvk_fill_column_misses_samples(const NvkImage *color,unsigned guest_width,unsigned column_x16);
 int nvk_draw(NvkDraw *draw);
+/* The FIFO builds one non-indexed strip directly in the upload arena. Keep
+ * its range live from the guest snapshot through command recording. */
+typedef struct NvkVertexSnapshot {
+    void *mapped;
+    uint64_t generation;
+    uint32_t offset;
+} NvkVertexSnapshot;
+int nvk_begin_vertex_snapshot(NvkVertexSnapshot *snapshot,size_t bytes);
+void nvk_end_vertex_snapshot(NvkVertexSnapshot *snapshot);
 /* Read the actual host-visible upload selected by its existing range identity. */
 int nvk_read_upload(uint64_t generation,uint32_t offset,void *output,size_t bytes);
 NvkQuery *nvk_query_create(void);

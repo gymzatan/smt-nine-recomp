@@ -8,6 +8,7 @@ static void hw_free_colors(HwColor *colors)
 {
     while(colors) {
         HwColor *next=colors->next;
+        hw_preserve_vk_front(colors);
         if(colors->native_host)nvk_image_destroy(colors->native_host);
         if(colors->native_surface)nvk_image_destroy(colors->native_surface);
         if(colors->host_surface)colors->host_surface->lpVtbl->Release(colors->host_surface);
@@ -55,12 +56,12 @@ static int hw_prepare_scaled_colors(FILE *in,HwColor **result)
             bytes=malloc((size_t)header.bytes);if(!bytes)return 0;
             if(fread(bytes,(size_t)header.bytes,1,in)!=1){free(bytes);return 0;}
         }
-        XboxSharedMemoryViews views;
+        XboxSharedMemoryRange views;
         if(!xbox_GetSharedMemoryViews((uint8_t *)xbox_GetMemoryOffset()+header.address,(size_t)header.pitch*header.height,&views)){free(bytes);return 0;}
         HwColor *color=calloc(1,sizeof *color);if(!color){free(bytes);return 0;}
         *next=color;next=&color->next;
         color->address=header.address;color->pitch=header.pitch;color->width=header.width;color->height=header.height;
-        color->bpp=header.bpp;color->format=header.format;color->memory=hw_memory(&views);color->memory_offset=views.offset;
+        color->bpp=header.bpp;color->format=header.format;color->memory=hw_memory(views.memory);color->memory_offset=views.offset;
         if(d3d8_IsNativeVulkan()) {
             color->native_surface=nvk_image_create(color->width,color->height,1,VK_FORMAT_B8G8R8A8_UNORM,0);
             if(header.scale>1)color->native_host=nvk_image_create(color->width*header.scale,color->height*header.scale,1,VK_FORMAT_B8G8R8A8_UNORM,0);

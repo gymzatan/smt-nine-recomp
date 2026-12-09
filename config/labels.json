@@ -59045,13 +59045,6 @@
     "confidence": 0.9
   },
   {
-    "address": "0x000E5EDE",
-    "name": "sub_000E5EDE",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
-  },
-  {
     "address": "0x000E5F10",
     "name": "sub_000E5F10",
     "type": "function",
@@ -62496,13 +62489,6 @@
     "confidence": 0.9
   },
   {
-    "address": "0x000FCA62",
-    "name": "sub_000FCA62",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
-  },
-  {
     "address": "0x000FCA80",
     "name": "sub_000FCA80",
     "type": "function",
@@ -64358,13 +64344,6 @@
     "confidence": 0.88
   },
   {
-    "address": "0x00104626",
-    "name": "sub_00104626",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
-  },
-  {
     "address": "0x001046A0",
     "name": "sub_001046A0",
     "type": "function",
@@ -64468,13 +64447,6 @@
     "type": "function",
     "section": ".text",
     "confidence": 0.88
-  },
-  {
-    "address": "0x00104CD2",
-    "name": "sub_00104CD2",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
   },
   {
     "address": "0x00104D10",
@@ -64636,13 +64608,6 @@
     "type": "function",
     "section": ".text",
     "confidence": 0.88
-  },
-  {
-    "address": "0x00106B1E",
-    "name": "sub_00106B1E",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
   },
   {
     "address": "0x00106B40",
@@ -77873,13 +77838,6 @@
     "type": "function",
     "section": ".text",
     "confidence": 0.88
-  },
-  {
-    "address": "0x00170030",
-    "name": "sub_00170030",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.86
   },
   {
     "address": "0x00170032",
@@ -96250,13 +96208,6 @@
     "confidence": 0.88
   },
   {
-    "address": "0x0020F3C6",
-    "name": "sub_0020F3C6",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
-  },
-  {
     "address": "0x0020F3F0",
     "name": "sub_0020F3F0",
     "type": "function",
@@ -96285,8 +96236,8 @@
     "confidence": 0.88
   },
   {
-    "address": "0x0020FA2E",
-    "name": "sub_0020FA2E",
+    "address": "0x0020FA60",
+    "name": "sub_0020FA60",
     "type": "function",
     "section": ".text",
     "confidence": 0.85
@@ -96465,13 +96416,6 @@
     "type": "function",
     "section": ".text",
     "confidence": 0.9
-  },
-  {
-    "address": "0x002121EE",
-    "name": "sub_002121EE",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
   },
   {
     "address": "0x00212210",
@@ -99344,13 +99288,6 @@
     "confidence": 0.9
   },
   {
-    "address": "0x00222ED2",
-    "name": "sub_00222ED2",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
-  },
-  {
     "address": "0x00223020",
     "name": "sub_00223020",
     "type": "function",
@@ -99426,13 +99363,6 @@
     "type": "function",
     "section": ".text",
     "confidence": 0.9
-  },
-  {
-    "address": "0x002241FE",
-    "name": "sub_002241FE",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
   },
   {
     "address": "0x00224240",
@@ -100196,13 +100126,6 @@
     "type": "function",
     "section": ".text",
     "confidence": 0.9
-  },
-  {
-    "address": "0x0022DF56",
-    "name": "sub_0022DF56",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
   },
   {
     "address": "0x0022DFF0",
@@ -104767,13 +104690,6 @@
     "type": "function",
     "section": ".text",
     "confidence": 0.95
-  },
-  {
-    "address": "0x0024205C",
-    "name": "sub_0024205C",
-    "type": "function",
-    "section": ".text",
-    "confidence": 0.85
   },
   {
     "address": "0x00242064",
@@ -140532,13 +140448,6 @@
     "confidence": 0.95
   },
   {
-    "address": "0x0027A250",
-    "name": "sub_0027A250",
-    "type": "function",
-    "section": "D3DX",
-    "confidence": 0.85
-  },
-  {
     "address": "0x0027CF20",
     "name": "sub_0027CF20",
     "type": "function",
@@ -146004,13 +145913,6 @@
     "type": "function",
     "section": "XGRPH",
     "confidence": 0.88
-  },
-  {
-    "address": "0x0029BB32",
-    "name": "sub_0029BB32",
-    "type": "function",
-    "section": "XGRPH",
-    "confidence": 0.9
   },
   {
     "address": "0x0029D72D",
@@ -151592,62 +151494,6 @@
     "confidence": 0.88
   },
   {
-    "address": "0x002DFFFF",
-    "name": "sub_002DFFFF",
-    "type": "function",
-    "section": "XMV",
-    "confidence": 0.88
-  },
-  {
-    "address": "0x002E0001",
-    "name": "sub_002E0001",
-    "type": "function",
-    "section": "XMV",
-    "confidence": 0.88
-  },
-  {
-    "address": "0x002E0003",
-    "name": "sub_002E0003",
-    "type": "function",
-    "section": "XMV",
-    "confidence": 0.88
-  },
-  {
-    "address": "0x002E0013",
-    "name": "sub_002E0013",
-    "type": "function",
-    "section": "XMV",
-    "confidence": 0.88
-  },
-  {
-    "address": "0x002E001D",
-    "name": "sub_002E001D",
-    "type": "function",
-    "section": "XMV",
-    "confidence": 0.88
-  },
-  {
-    "address": "0x002E0023",
-    "name": "sub_002E0023",
-    "type": "function",
-    "section": "XMV",
-    "confidence": 0.88
-  },
-  {
-    "address": "0x002E0027",
-    "name": "sub_002E0027",
-    "type": "function",
-    "section": "XMV",
-    "confidence": 0.88
-  },
-  {
-    "address": "0x002E002D",
-    "name": "sub_002E002D",
-    "type": "function",
-    "section": "XMV",
-    "confidence": 0.88
-  },
-  {
     "address": "0x002E0053",
     "name": "sub_002E0053",
     "type": "function",
@@ -152983,13 +152829,6 @@
     "type": "function",
     "section": "D3D",
     "confidence": 0.9
-  },
-  {
-    "address": "0x002F589A",
-    "name": "sub_002F589A",
-    "type": "function",
-    "section": "D3D",
-    "confidence": 0.85
   },
   {
     "address": "0x002F58C0",

@@ -38,3 +38,19 @@ def test_no_misaligned_instruction_survives_inside_the_arm():
     assert [i.address - BASE for i in insns if 2 <= i.address - BASE < 10] == [2, 6]
     mnemonics = {i.mnemonic for i in insns if BASE + 2 <= i.address < BASE + 10}
     assert "inc" not in mnemonics and "pop" not in mnemonics
+
+
+def test_ending_a_call_stream_retains_independent_branch_targets():
+    terminal_call = bytes.fromhex("ff1500763100")
+    disasm = Disassembler()
+    stops = lambda insn: insn.is_call and insn.memory_refs == [0x317600]
+
+    straight = terminal_call + bytes.fromhex("cc")
+    ordinary = disasm.disassemble_cfg(straight, BASE, BASE + len(straight), [BASE])
+    assert [insn.mnemonic for insn in ordinary] == ["call", "int3"]
+    terminal = disasm.disassemble_cfg(straight, BASE, BASE + len(straight), [BASE], stop_after=stops)
+    assert [insn.mnemonic for insn in terminal] == ["call"]
+
+    split = bytes.fromhex("7406") + terminal_call + bytes.fromhex("c3")
+    decoded = disasm.disassemble_cfg(split, BASE, BASE + len(split), [BASE], stop_after=stops)
+    assert [(insn.address - BASE, insn.mnemonic) for insn in decoded] == [(0, "je"), (2, "call"), (8, "ret")]

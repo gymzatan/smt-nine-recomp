@@ -31,6 +31,7 @@ void *fixture_memory_init(void) {
 }
 '''
     prefix=r'''
+#define SMT9_CHECKPOINT_TEST_HOOK 1
 #include "kernel/kernel_bridge.c"
 #define RECOMP_GENERATED_CODE
 #include "recomp_types.h"
@@ -46,7 +47,7 @@ static const char *snapshot;
 static int saving,cold;
 static void checkpoint(void) {
     if(saving && MEM32(0x2000c)==2) {
-        assert(t_dispatch_depth==0 && t_guest_held && t_kernel_wait);
+        assert(t_guest_cpu.dispatch_depth==0 && t_guest_cpu.held && t_kernel_wait);
         assert((t_kernel_wait->frame.site>>32)==6 && g_thread_call_count==1);
         XboxGuestRegisters registers;xbox_CaptureGuestRegisters(&registers);
         XboxThreadCreationState creation;xbox_CaptureThreadCreationState(&creation);
@@ -72,7 +73,7 @@ static void check(void) {
     assert(g_esp==0x80000 && MEM32(0x20004)==0 && MEM32(0x20018)==0x444444cc);
     assert(MEM32(0x20000)==1 && MEM32(0x20008)==1 && MEM32(0x2000c)==4 && MEM32(0x20014)==1);
     assert(MEM32(0x20010)==0xbeef0001 && g_thread_call_count==1 && g_thread_mode==0);
-    assert(!recomp_cont_active() && !t_kernel_wait && t_dispatch_depth==0 && t_guest_held);
+    assert(!recomp_cont_active() && !t_kernel_wait && t_guest_cpu.dispatch_depth==0 && t_guest_cpu.held);
 }
 int main(int argc,char **argv) {
     assert(argc==3);snapshot=argv[2];ram=fixture_memory_init();
@@ -113,12 +114,12 @@ int main(int argc,char **argv) {
 def test_original_inline_bootstrap_not_replayed(native_inline,resume):
     snapshot=native_inline/(resume+'.state')
     expected=subprocess.run([str(native_inline/'original.exe'),'run',str(snapshot)],
-                            capture_output=True,text=True,check=True,timeout=12)
+                            capture_output=True,check=True,timeout=12)
     if resume=='load':
         saved=subprocess.run([str(native_inline/'continuation.exe'),'save',str(snapshot)],
-                             capture_output=True,text=True,timeout=12)
+                             capture_output=True,timeout=12)
         assert saved.returncode==23,saved.stdout+saved.stderr
     restored=subprocess.run([str(native_inline/'continuation.exe'),resume,str(snapshot)],
-                            capture_output=True,text=True,timeout=12)
+                            capture_output=True,timeout=12)
     assert restored.returncode==0,restored.stdout+restored.stderr
-    assert restored.stdout==expected.stdout
+    assert expected.stdout.strip() and restored.stdout==expected.stdout

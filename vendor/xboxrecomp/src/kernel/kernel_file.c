@@ -105,10 +105,25 @@ static void file_policy_drop(HANDLE handle) {
     ReleaseSRWLockExclusive(&s_file_policy_lock);
 }
 void xbox_FileHandleClosed(HANDLE handle) { file_policy_drop(handle); }
-uint32_t xbox_FileHandleDevice(HANDLE handle) {
-    uint32_t device=0;AcquireSRWLockShared(&s_file_policy_lock);
-    for(unsigned i=0;i<s_file_policy_end;i++)if(s_file_open_policy[i].handle==handle){device=s_file_open_policy[i].device;break;}
-    ReleaseSRWLockShared(&s_file_policy_lock);return device;
+int xbox_QueryFileHandleDevice(HANDLE handle, uint32_t *device)
+{
+    int found=0;
+    uint32_t value=0;
+    AcquireSRWLockShared(&s_file_policy_lock);
+    for(unsigned i=0;i<s_file_policy_end;i++)if(s_file_open_policy[i].handle==handle) {
+        value=s_file_open_policy[i].device;
+        found=1;
+        break;
+    }
+    ReleaseSRWLockShared(&s_file_policy_lock);
+    if(device)*device=value;
+    return found;
+}
+uint32_t xbox_FileHandleDevice(HANDLE handle)
+{
+    uint32_t device;
+    (void)xbox_QueryFileHandleDevice(handle,&device);
+    return device;
 }
 void xbox_FileHandleDuplicated(HANDLE source,HANDLE target,int close_source) {
     FileOpenPolicy policy={0};AcquireSRWLockShared(&s_file_policy_lock);
@@ -302,6 +317,7 @@ NTSTATUS xbox_kernel_read_file(
     if (release_guest_cpu)
         xbox_kernel_wait_release_cpu();
     int gpu_write = nv2a_pb_host_write_begin(Buffer, Length);
+    xbox_RetireNativeCodeRange(Buffer, Length);
     const LONGLONG offset = ByteOffset ? ByteOffset->QuadPart : -1;
     if (offset >= 0) {
         memset(&ov, 0, sizeof(ov));
@@ -396,6 +412,27 @@ NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
     xbox_kernel_release_file_device(device);return status;
 }
 
+/* Native FileAllInformation starts with two fixed records. The Xbox caller
+ * only uses fields in this prefix; the trailing Windows name may truncate. */
+typedef struct Win32FileAllInfo {
+    FILE_BASIC_INFO basic;
+    FILE_STANDARD_INFO standard;
+    LARGE_INTEGER index_number;
+    ULONG ea_size;
+    ACCESS_MASK access;
+    LARGE_INTEGER position;
+    ULONG mode, alignment, name_length;
+    WCHAR name[14];
+} Win32FileAllInfo;
+typedef char Win32FileAllInfoLayout[
+               offsetof(Win32FileAllInfo, standard) == 40 &&
+               offsetof(Win32FileAllInfo, name) == 100 &&
+               sizeof(Win32FileAllInfo) == 128 ? 1 : -1];
+typedef char Win32IoStatusLayout[
+               offsetof(XBOX_IO_STATUS_BLOCK, Information) == sizeof(ULONG_PTR) &&
+               sizeof(XBOX_IO_STATUS_BLOCK) == 2 * sizeof(ULONG_PTR) ? 1 : -1];
+extern NTSTATUS NTAPI NtQueryInformationFile(HANDLE, PXBOX_IO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+
 NTSTATUS __stdcall xbox_NtQueryInformationFile(
     HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
     PVOID FileInformation, ULONG Length, XBOX_FILE_INFORMATION_CLASS FileInformationClass)
@@ -455,22 +492,25 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         }
         case XboxFileNetworkOpenInformation: {
             PXBOX_FILE_NETWORK_OPEN_INFORMATION info = (PXBOX_FILE_NETWORK_OPEN_INFORMATION)FileInformation;
-            BY_HANDLE_FILE_INFORMATION fi;
-            if (!GetFileInformationByHandle(FileHandle, &fi))
+            Win32FileAllInfo fi;
+            XBOX_IO_STATUS_BLOCK native_status = {0};
+            const ULONG file_all_information = 18;
+            NTSTATUS status = NtQueryInformationFile(
+                FileHandle, &native_status, &fi, sizeof fi, file_all_information);
+            if (status != STATUS_SUCCESS &&
+                (status != STATUS_BUFFER_OVERFLOW ||
+                 native_status.Information < offsetof(Win32FileAllInfo, index_number)))
                 return STATUS_UNSUCCESSFUL;
-            info->CreationTime.LowPart    = fi.ftCreationTime.dwLowDateTime;
-            info->CreationTime.HighPart   = fi.ftCreationTime.dwHighDateTime;
-            info->LastAccessTime.LowPart  = fi.ftLastAccessTime.dwLowDateTime;
-            info->LastAccessTime.HighPart = fi.ftLastAccessTime.dwHighDateTime;
-            info->LastWriteTime.LowPart   = fi.ftLastWriteTime.dwLowDateTime;
-            info->LastWriteTime.HighPart  = fi.ftLastWriteTime.dwHighDateTime;
-            info->ChangeTime = info->LastWriteTime;
-            info->EndOfFile.QuadPart = ((LONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
-            info->AllocationSize.QuadPart = (info->EndOfFile.QuadPart + 4095) & ~4095LL;
+            info->CreationTime = fi.basic.CreationTime;
+            info->LastAccessTime = fi.basic.LastAccessTime;
+            info->LastWriteTime = fi.basic.LastWriteTime;
+            info->ChangeTime = fi.basic.LastWriteTime;
+            info->EndOfFile = fi.standard.EndOfFile;
+            info->AllocationSize.QuadPart = (fi.standard.EndOfFile.QuadPart + 4095) & ~4095LL;
             /* The Xbox optical driver reports readonly files and directories. */
             info->FileAttributes = device_type == 2
-                ? XBOX_FILE_ATTRIBUTE_READONLY | (fi.dwFileAttributes & XBOX_FILE_ATTRIBUTE_DIRECTORY)
-                : fi.dwFileAttributes;
+                ? XBOX_FILE_ATTRIBUTE_READONLY | (fi.basic.FileAttributes & XBOX_FILE_ATTRIBUTE_DIRECTORY)
+                : fi.basic.FileAttributes;
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_NETWORK_OPEN_INFORMATION);
             return STATUS_SUCCESS;
@@ -558,15 +598,22 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
             return STATUS_SUCCESS;
         }
         case XboxFileBasicInformation: {
+            IoStatusBlock->Information = 0;
+            if (Length < sizeof(XBOX_FILE_BASIC_INFORMATION)) {
+                IoStatusBlock->Status = STATUS_INVALID_PARAMETER;
+                return IoStatusBlock->Status;
+            }
             PXBOX_FILE_BASIC_INFORMATION info = (PXBOX_FILE_BASIC_INFORMATION)FileInformation;
-            FILETIME ct, at, wt;
-            ct.dwLowDateTime = info->CreationTime.LowPart;
-            ct.dwHighDateTime = info->CreationTime.HighPart;
-            at.dwLowDateTime = info->LastAccessTime.LowPart;
-            at.dwHighDateTime = info->LastAccessTime.HighPart;
-            wt.dwLowDateTime = info->LastWriteTime.LowPart;
-            wt.dwHighDateTime = info->LastWriteTime.HighPart;
-            SetFileTime(FileHandle, &ct, &at, &wt);
+            FILE_BASIC_INFO basic = {0};
+            basic.CreationTime = info->CreationTime;
+            basic.LastAccessTime = info->LastAccessTime;
+            basic.LastWriteTime = info->LastWriteTime;
+            basic.ChangeTime = info->ChangeTime;
+            basic.FileAttributes = info->FileAttributes;
+            if (!SetFileInformationByHandle(FileHandle, FileBasicInfo, &basic, sizeof(basic))) {
+                IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+                return IoStatusBlock->Status;
+            }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -683,14 +730,18 @@ static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
 static CRITICAL_SECTION s_dir_cs;
 static BOOL s_dir_cs_init = FALSE;
 
-int xbox_CaptureFileOpenState(HANDLE handle,XboxFileOpenState *state) {
+static int checkpoint_data_writer(const XboxFileOpenState *state) {
+    return !(state->flags & FILE_FLAG_BACKUP_SEMANTICS) &&
+        (state->access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA));
+}
+
+int xbox_QueryFileObjectState(HANDLE handle,XboxFileOpenState *state) {
     FileOpenPolicy policy={0};AcquireSRWLockShared(&s_file_policy_lock);
     for (unsigned i=0;i<s_file_policy_end;i++) if (s_file_open_policy[i].handle==handle) { policy=s_file_open_policy[i];break; }
     ReleaseSRWLockShared(&s_file_policy_lock);
     if (!policy.handle) return 0;
-    memset(state,0,sizeof *state);state->access=policy.access;state->share=policy.share;state->flags=policy.flags;state->options=policy.options;state->device=policy.device;
-    DWORD count=GetFinalPathNameByHandleW(handle,state->path,MAX_PATH,FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
-    if (!count || count>=MAX_PATH) return 0;
+    state->access=policy.access;state->share=policy.share;state->flags=policy.flags;state->options=policy.options;state->device=policy.device;
+    state->position=0;
     if (!(policy.flags & FILE_FLAG_BACKUP_SEMANTICS)) {
         LARGE_INTEGER zero={0},position;
         if (!SetFilePointerEx(handle,zero,&position,FILE_CURRENT)) return 0;
@@ -698,13 +749,103 @@ int xbox_CaptureFileOpenState(HANDLE handle,XboxFileOpenState *state) {
     }
     return 1;
 }
+
+int xbox_CaptureFileOpenState(HANDLE handle,XboxFileOpenState *state) {
+    memset(state,0,sizeof *state);
+    if (!xbox_QueryFileObjectState(handle,state)) return 0;
+    DWORD count=GetFinalPathNameByHandleW(handle,state->path,MAX_PATH,FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
+    if (!count || count>=MAX_PATH) return 0;
+    if (checkpoint_data_writer(state) && xbox_CheckpointIsCachePath(state->path)) {
+        FILE_BASIC_INFO basic;
+        HANDLE metadata = ReOpenFile(handle, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+        if (metadata == INVALID_HANDLE_VALUE) return 0;
+        BOOL read = GetFileInformationByHandleEx(metadata, FileBasicInfo, &basic, sizeof basic);
+        CloseHandle(metadata);
+        if (!read) return 0;
+        state->cache_mark = basic.FileAttributes & FILE_ATTRIBUTE_READONLY ? 2 : 1;
+    }
+    return 1;
+}
 int xbox_ValidateFileOpenState(const XboxFileOpenState *state) {
     return state && state->path[0] && !state->path[MAX_PATH-1] && state->position>=0 && state->share<=7 &&
+           state->cache_mark<=2 && (!state->cache_mark || checkpoint_data_writer(state)) &&
            !(state->flags & ~(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_NO_BUFFERING|FILE_ATTRIBUTE_NORMAL|FILE_ATTRIBUTE_READONLY));
 }
-HANDLE xbox_RestoreFileOpenState(const XboxFileOpenState *state) {
+/* A writer retains its granted access after the title marks a finished copy
+ * read-only. Reopening it from a checkpoint needs those same rights. Prepare
+ * a metadata handle while the old machine is still intact and use ReOpenFile
+ * on that object so path replacement cannot redirect any writes. */
+int xbox_PrepareCheckpointCacheFile(const XboxFileOpenState *state, XboxCheckpointCacheFile *file) {
+    memset(file, 0, sizeof *file);
+    if (!xbox_ValidateFileOpenState(state)) return 0;
+    if (!checkpoint_data_writer(state) || !xbox_CheckpointIsCachePath(state->path))
+        return state->cache_mark == 0;
+    DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE observer = CreateFileW(state->path, FILE_READ_ATTRIBUTES, sharing, NULL, OPEN_EXISTING, 0, NULL);
+    if (observer == INVALID_HANDLE_VALUE) return 0;
+    WCHAR resolved[MAX_PATH];
+    DWORD length = GetFinalPathNameByHandleW(observer, resolved, MAX_PATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    BOOL valid = length && length < MAX_PATH && !wcscmp(resolved, state->path) &&
+        GetFileInformationByHandleEx(observer, FileBasicInfo, &file->original, sizeof file->original) &&
+        !(file->original.FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    if (valid) {
+        /* Legacy captures were zero-filled. Their creation flags describe
+         * whether the original cache writer created a read-only file. */
+        file->saved_mark = state->cache_mark ? state->cache_mark :
+            (state->flags & FILE_ATTRIBUTE_READONLY ? 2 : 1);
+        if (file->saved_mark == 2 || (file->original.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
+            BY_HANDLE_FILE_INFORMATION identity;
+            valid = GetFileInformationByHandle(observer, &identity) && identity.nNumberOfLinks == 1;
+            if (valid) {
+                HANDLE metadata = ReOpenFile(observer, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, sharing, 0);
+                valid = metadata != INVALID_HANDLE_VALUE;
+                if (valid) file->metadata = metadata;
+            }
+        }
+    }
+    CloseHandle(observer);
+    return valid;
+}
+
+int xbox_UndoCheckpointCacheFile(XboxCheckpointCacheFile *file) {
+    if (!file->changed) return 1;
+    if (!SetFileInformationByHandle(file->metadata, FileBasicInfo, &file->original, sizeof file->original)) return 0;
+    file->changed = 0;
+    return 1;
+}
+
+static int checkpoint_set_cache_mark(XboxCheckpointCacheFile *file, int readonly) {
+    FILE_BASIC_INFO basic = file->original;
+    if (readonly) basic.FileAttributes = (basic.FileAttributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_READONLY;
+    else {
+        basic.FileAttributes &= ~FILE_ATTRIBUTE_READONLY;
+        if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    }
+    if (!SetFileInformationByHandle(file->metadata, FileBasicInfo, &basic, sizeof basic)) return 0;
+    file->changed = 1;
+    return 1;
+}
+
+int xbox_CommitCheckpointCacheFile(XboxCheckpointCacheFile *file) {
+    if (!file->metadata || !!(file->original.FileAttributes & FILE_ATTRIBUTE_READONLY) == (file->saved_mark == 2))
+        return 1;
+    return checkpoint_set_cache_mark(file, file->saved_mark == 2);
+}
+
+HANDLE xbox_RestoreFileOpenState(const XboxFileOpenState *state, XboxCheckpointCacheFile *file) {
     if (!xbox_ValidateFileOpenState(state)) return NULL;
-    HANDLE handle=CreateFileW(state->path,state->access,state->share,NULL,OPEN_EXISTING,state->flags,NULL);
+    HANDLE handle;
+    if (file && file->metadata) {
+        if ((file->original.FileAttributes & FILE_ATTRIBUTE_READONLY) && !checkpoint_set_cache_mark(file, 0))
+            return NULL;
+        handle = ReOpenFile(file->metadata, state->access, state->share, state->flags & FILE_FLAG_NO_BUFFERING);
+        if (!xbox_UndoCheckpointCacheFile(file)) {
+            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+            return NULL;
+        }
+    } else
+        handle=CreateFileW(state->path,state->access,state->share,NULL,OPEN_EXISTING,state->flags,NULL);
     if (handle==INVALID_HANDLE_VALUE) return NULL;
     LARGE_INTEGER position;position.QuadPart=state->position;
     if ((!(state->flags & FILE_FLAG_BACKUP_SEMANTICS) && !SetFilePointerEx(handle,position,NULL,FILE_BEGIN)) ||

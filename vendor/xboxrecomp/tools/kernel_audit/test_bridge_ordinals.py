@@ -22,6 +22,8 @@ import sys
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
+from tools.kernel_audit.coverage import bound_service_rows
+
 BRIDGE_C = os.path.join(ROOT, "src", "kernel", "kernel_bridge.c")
 PARSER_PY = os.path.join(ROOT, "tools", "xbe_parser", "xbe_parser.py")
 
@@ -43,7 +45,7 @@ def load_routes():
     routes = re.findall(
         r"case\s+(\d+):\s*return\s+bridge_([A-Za-z_][A-Za-z0-9_]*)\s*;", src)
     assert routes, "no bridge routes found"
-    return [(int(o), n) for o, n in routes]
+    return [(int(o), n) for o, n in routes] + [(o, n) for o, n, _ in bound_service_rows(src)]
 
 
 def test_every_route_matches_its_ordinal():
@@ -82,11 +84,12 @@ def test_no_duplicate_arg_sizes():
     """
     with open(BRIDGE_C, encoding="utf-8", errors="replace") as fh:
         src = fh.read()
-    match = re.search(r"stdcall_args_for_ordinal.*?\n\}", src, re.S)
+    match = re.search(r"static int stdcall_args_for_ordinal.*?\n\}", src, re.S)
     assert match, "could not locate stdcall_args_for_ordinal"
     seen, dupes = set(), []
-    for ordinal in re.findall(r"case\s+(\d+):\s*return\s+-?\d+;", match.group(0)):
-        ordinal = int(ordinal)
+    ordinals = [int(o) for o in re.findall(r"case\s+(\d+):\s*return\s+-?\d+;", match.group(0))]
+    ordinals.extend(ordinal for ordinal, _, _ in bound_service_rows(src))
+    for ordinal in ordinals:
         if ordinal in seen:
             dupes.append("ordinal %d has two arg-size entries" % ordinal)
         seen.add(ordinal)
@@ -112,10 +115,14 @@ def test_arg_size_comments_match_their_ordinal():
     assert m, "could not locate stdcall_args_for_ordinal"
 
     bad = []
-    for ordinal, _bytes, named in re.findall(
+    entries = [
+        (int(o), name)
+        for o, _, name in re.findall(
             r"case\s+(\d+):\s*return\s+(\d+);\s*/\*\s*([A-Za-z_][A-Za-z0-9_]*)",
-            m.group(0)):
-        ordinal = int(ordinal)
+            m.group(0))
+    ]
+    entries.extend((ordinal, name) for ordinal, name, _ in bound_service_rows(src))
+    for ordinal, named in entries:
         expected = exports.get(ordinal)
         if expected and expected != named:
             bad.append(f"ordinal {ordinal} arg entry is commented {named}, "
@@ -148,8 +155,8 @@ def test_every_routed_ordinal_has_an_arg_size():
         src = fh.read()
     m = re.search(r"static int stdcall_args_for_ordinal.*?\n\}", src, re.S)
     assert m, "could not locate stdcall_args_for_ordinal"
-    sized = {int(o) for o in
-             re.findall(r"case\s+(\d+):\s*return\s+\d+;", m.group(0))}
+    sized = {int(o) for o in re.findall(r"case\s+(\d+):\s*return\s+\d+;", m.group(0))}
+    sized.update(ordinal for ordinal, _, _ in bound_service_rows(src))
 
     missing = [
         f"ordinal {o} routes to bridge_{n} but has no arg-size entry "
@@ -167,11 +174,10 @@ def test_arg_sizes_are_dword_multiples():
         src = fh.read()
     m = re.search(r"static int stdcall_args_for_ordinal.*?\n\}", src, re.S)
     assert m, "could not locate stdcall_args_for_ordinal"
-    bad = [
-        f"ordinal {o} pops {b} bytes"
-        for o, b in re.findall(r"case\s+(\d+):\s*return\s+(\d+);", m.group(0))
-        if int(b) % 4
-    ]
+    sizes = [(int(o), int(b)) for o, b in
+             re.findall(r"case\s+(\d+):\s*return\s+(\d+);", m.group(0))]
+    sizes.extend((ordinal, size) for ordinal, _, size in bound_service_rows(src))
+    bad = [f"ordinal {o} pops {b} bytes" for o, b in sizes if b % 4]
     assert not bad, "\n  ".join(bad)
     print("ok  arg_sizes_are_dword_multiples")
 

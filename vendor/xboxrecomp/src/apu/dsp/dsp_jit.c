@@ -400,9 +400,12 @@ static void *dsp_jit_prepare_checkpoint(DSPState *dsp,FILE *in) {
 static void dsp_jit_apply_checkpoint(DSPState *dsp,const void *prepared) {
         const JitCheckpoint *saved=prepared;
         JitBackend *be=jit_be(dsp);
+        const bool same_program = !memcmp(be->pram,saved->pram,sizeof saved->pram);
+        const bool retain_program = same_program && dsp56300_program_cache_clean(be->jit);
         memcpy(be->xram,saved->xram,sizeof saved->xram);memcpy(be->yram,saved->yram,sizeof saved->yram);
-        memcpy(be->pram,saved->pram,sizeof saved->pram);
-        dsp56300_set_state(be->jit,&saved->state);dsp56300_invalidate_cache(be->jit);
+        if (!same_program) memcpy(be->pram,saved->pram,sizeof saved->pram);
+        dsp56300_set_state(be->jit,&saved->state);
+        if (!retain_program) dsp56300_invalidate_cache(be->jit);
         dsp->interrupts=saved->interrupts;dsp->save_cycles=saved->save_cycles;
         dsp->dma.configuration=saved->configuration;dsp->dma.control=saved->control;
         dsp->dma.start_block=saved->start_block;dsp->dma.next_block=saved->next_block;

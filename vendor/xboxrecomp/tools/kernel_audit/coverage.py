@@ -71,16 +71,34 @@ DATA_EXPORTS = {
 }
 
 
+def bound_service_rows(source):
+    """Read the shared declarations for directly bound kernel exports."""
+    match = re.search(
+        r"^#define KERNEL_BOUND_SERVICES\(ENTRY\) \\\n"
+        r"((?:[^\n]*\\\n)*[^\n]*)", source, re.M)
+    if match is None:
+        return []
+    return [
+        (int(ordinal), name, int(size))
+        for ordinal, name, size in re.findall(
+            r"ENTRY\(\s*(\d+)\s*,\s*(\w+)\s*,\s*(\d+)\s*\)", match[1])
+    ]
+
+
 def bridge_routes():
     src = open(BRIDGE_C, encoding="utf-8", errors="replace").read()
-    return {int(o) for o in re.findall(
+    routes = {int(o) for o in re.findall(
         r"case\s+(\d+):\s*return\s+bridge_[A-Za-z_]", src)}
+    routes.update(ordinal for ordinal, _, _ in bound_service_rows(src))
+    return routes
 
 
 def bridge_arg_sizes():
     src = open(BRIDGE_C, encoding="utf-8", errors="replace").read()
-    return {int(o) for o in re.findall(
+    sizes = {int(o) for o in re.findall(
         r"case\s+(\d+):\s*return\s+\d+;\s*/\*", src)}
+    sizes.update(ordinal for ordinal, _, _ in bound_service_rows(src))
+    return sizes
 
 
 def thunk_routes():

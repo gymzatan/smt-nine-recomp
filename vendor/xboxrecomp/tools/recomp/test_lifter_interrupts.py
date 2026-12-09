@@ -76,6 +76,7 @@ RECOMP_TLS uint32_t g_fs_base;
 ptrdiff_t g_xbox_mem_offset;
 void xbox_log(int level, const char *subsystem, const char *format, ...) { }
 void xbox_HalNotifyShutdown(void) { abort(); }
+void xbox_ReportFatalError(const char *reason, unsigned code) { abort(); }
 NV2AState *nv2a_get_state(void) { abort(); } /* PCI is outside this IF fixture. */
 int xbox_CheckpointFrozen(void) { return 0; }
 static HANDLE ready, proceed;

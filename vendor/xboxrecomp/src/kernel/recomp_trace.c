@@ -26,15 +26,21 @@ extern RECOMP_TLS RecompGprState g_gpr;
  * filling a disk, and is deliberately generous: a budget that runs out before
  * the interesting part turns "no trace here" into a false negative, which is
  * worse than a large file. Override with RECOMP_TRACE_BUDGET. */
+static long trace_remaining = -1;
+
+static long trace_budget_remaining(void)
+{
+    if (trace_remaining < 0) {
+        const char *env = getenv("RECOMP_TRACE_BUDGET");
+        trace_remaining = env ? strtol(env, NULL, 0) : 400000;
+        if (trace_remaining < 0) trace_remaining = 0;
+    }
+    return trace_remaining;
+}
+
 static long trace_budget(void)
 {
-    static long budget = -1;
-    if (budget < 0) {
-        const char *env = getenv("RECOMP_TRACE_BUDGET");
-        budget = env ? strtol(env, NULL, 0) : 400000;
-        if (budget < 0) budget = 0;
-    }
-    return budget > 0 ? budget-- : 0;
+    return trace_budget_remaining() > 0 ? trace_remaining-- : 0;
 }
 
 /* Where a title spends its calls.
@@ -116,6 +122,13 @@ static int prof_enabled(void)
             atexit(prof_report);
     }
     return on;
+}
+
+unsigned recomp_trace_mode(void)
+{
+    if (prof_enabled())
+        return 1;
+    return trace_budget_remaining() > 0 ? 3 : 0;
 }
 
 static void prof_count(const char *name, uint32_t va)

@@ -146,7 +146,7 @@ static void verify_combiner_effective_key(void) {
 }
 
 
-static void preparation_draw_check(const char *label,unsigned primitive,unsigned count,int program,int fixed,int output,uint32_t expected_pixel) {
+static void preparation_draw_check(const char *label,unsigned primitive,unsigned count,int program,int fixed,int output,uint32_t expected_pixel,int decode_expected) {
     method(NV097_SET_COLOR_CLEAR_VALUE,0xff010203);method(NV097_CLEAR_SURFACE,0xf0);
     method(NV097_CLEAR_REPORT_VALUE,0);method(NV097_SET_ZPASS_PIXEL_COUNT_ENABLE,1);
     prep_batch_calls=prep_pixel_calls=prep_geometry_calls=prep_draw_calls=prep_geometry_draws=prep_stage_unpack_calls=prep_gs_cb_calls=prep_vs_cb_calls=0;
@@ -160,7 +160,7 @@ static void preparation_draw_check(const char *label,unsigned primitive,unsigned
         if(output)assert(layout_output_draws==prep_draw_calls);
     }
     unsigned border_expected=0;
-    if(d3d8_IsNativeVulkan())for(unsigned st=0;st<4;st++)border_expected+=s_hw_vk_textures[st]!=NULL;
+    if(d3d8_IsNativeVulkan())for(unsigned st=0;st<4;st++)border_expected+=native_texture_params[st].image!=NULL;
     if(prep_border_unpack_calls!=border_expected) {
         fprintf(stderr,"[SAMPLER PREPARATION] %s border-unpack=%u expected=%u\n",label,prep_border_unpack_calls,border_expected);exit(5);
     }
@@ -174,7 +174,7 @@ static void preparation_draw_check(const char *label,unsigned primitive,unsigned
         fprintf(stderr,"[PREPARATION COST] %s actual GS/PS %u/%u expected %u/%u finaldraws=%u\n",label,prep_geometry_calls,prep_pixel_calls,geometry,pixel,prep_draw_calls);exit(5);
     }
     unsigned active=s_gpu.rc.control&255;if(active>8)active=8;if(!active)active=1;
-    combiner_parse_work(active*prep_batch_calls);
+    combiner_parse_work(decode_expected?active*prep_batch_calls:0);
     if(prep_stage_unpack_calls!=active*2*prep_batch_calls) {
         fprintf(stderr,"[PREPARATION COST] %s actual stage-unpack %u expected %u\n",label,prep_stage_unpack_calls,active*2*prep_batch_calls);exit(5);
     }
@@ -185,7 +185,7 @@ static void preparation_draw_check(const char *label,unsigned primitive,unsigned
         }
     } else assert(!prep_gs_cb_calls && !prep_vs_cb_calls);
     if(expected_pixel!=0xdeadbeefu)assert(BRIDGE_MEM32(s_gpu.color_base+9*4)==(uint32_t)expected_pixel);
-    assert(!s_hw_query_count);
+    assert(!nv2a_pb_completion_count());
     fprintf(stderr,"[PREPARATION COST] %s route=%d/%d/%d draws=%u GS/PS=%u/%u stage=%u GSCB/VSCB=%u/%u samples=%u\n",label,program,fixed,output,prep_draw_calls,prep_geometry_calls,prep_pixel_calls,prep_stage_unpack_calls,prep_gs_cb_calls,prep_vs_cb_calls,s_gpu.zpass_count);
 }
 static void verify_preparation_cost(void) {
@@ -193,7 +193,7 @@ static void verify_preparation_cost(void) {
     method(NV097_SET_DEPTH_TEST_ENABLE,0);method(NV097_SET_DEPTH_MASK,0);method(NV097_SET_ALPHA_TEST_ENABLE,0);
     method(NV097_SET_COMBINER_SPECULAR_FOG_CW0,0);method(NV097_SET_COMBINER_SPECULAR_FOG_CW1,0);
     method(NV097_SET_FRONT_POLYGON_MODE,0x1b02);method(NV097_SET_BACK_POLYGON_MODE,0x1b02);
-    preparation_draw_check("program",5,3,1,0,0,(int)0xffff0000);
+    preparation_draw_check("program",5,3,1,0,0,(int)0xffff0000,1);
     unsigned samples=s_gpu.zpass_count;assert(samples>0);
     const uint32_t colors[8]={0xffff0000,0xff00ff00,0xff0000ff,0xff00ffff,0xffff00ff,0xffffff00,0xff808080,0xffffffff};
     for(unsigned i=0;i<8;i++) {
@@ -204,27 +204,27 @@ static void verify_preparation_cost(void) {
     const unsigned stages[]={0,1,2,8,255};
     for(unsigned i=0;i<5;i++) {
         unsigned n=stages[i];method(NV097_SET_COMBINER_CONTROL,0x1000|n);
-        preparation_draw_check("material",5,3,1,0,0,(int)(n?colors[(n>8?8:n)-1]:0xff000000));assert(s_gpu.zpass_count==samples);
+        preparation_draw_check("material",5,3,1,0,0,(int)(n?colors[(n>8?8:n)-1]:0xff000000),1);assert(s_gpu.zpass_count==samples);
     }
     method(NV097_SET_COMBINER_CONTROL,0x1001);method(NV097_SET_COMBINER_FACTOR0+7*4,0xff123456);
-    preparation_draw_check("inactive-material",5,3,1,0,0,(int)colors[0]);
-    method(NV097_SET_COMBINER_CONTROL,0x1008);preparation_draw_check("enabled-material",5,3,1,0,0,(int)0xff123456);
+    preparation_draw_check("inactive-material",5,3,1,0,0,(int)colors[0],1);
+    method(NV097_SET_COMBINER_CONTROL,0x1008);preparation_draw_check("enabled-material",5,3,1,0,0,(int)0xff123456,1);
     method(NV097_SET_SPECULAR_FOG_FACTOR,0xff2468ac);method(NV097_SET_COMBINER_SPECULAR_FOG_CW0,1);method(NV097_SET_COMBINER_SPECULAR_FOG_CW1,0x1100);
-    preparation_draw_check("final-material",5,3,1,0,0,(int)0xff2468ac);
+    preparation_draw_check("final-material",5,3,1,0,0,(int)0xff2468ac,1);
     method(NV097_SET_COMBINER_CONTROL,1);method(NV097_SET_COMBINER_COLOR_ICW,0x04200000);method(NV097_SET_COMBINER_ALPHA_ICW,0x14200000);
     method(NV097_SET_COMBINER_SPECULAR_FOG_CW0,0);method(NV097_SET_COMBINER_SPECULAR_FOG_CW1,0);
     method(NV097_SET_TRANSFORM_EXECUTION_MODE,0);method(NV097_SET_VERTEX_DATA_ARRAY_FORMAT,0x1432);skin_matrix_for_test(NV097_SET_COMPOSITE_MATRIX,0,0,1);
-    preparation_draw_check("fixed",5,3,1,1,0,0xdeadbeefu);
+    preparation_draw_check("fixed",5,3,1,1,0,0xdeadbeefu,1);
     method(NV097_SET_VERTEX_DATA_ARRAY_FORMAT,0x1442);
-    preparation_draw_check("non-program",5,3,0,0,0,(int)0xffff0000);
+    preparation_draw_check("non-program",5,3,0,0,0,(int)0xffff0000,0);
     method(NV097_SET_FRONT_POLYGON_MODE,0x1b01);method(NV097_SET_BACK_POLYGON_MODE,0x1b01);method(NV097_SET_LINE_WIDTH,24);
-    preparation_draw_check("output-polygon",5,3,1,0,1,0xdeadbeefu);
+    preparation_draw_check("output-polygon",5,3,1,0,1,0xdeadbeefu,0);
     method(NV097_SET_TRANSFORM_EXECUTION_MODE,2);
-    preparation_draw_check("program-polygon",5,3,1,0,0,0xdeadbeefu);
+    preparation_draw_check("program-polygon",5,3,1,0,0,0xdeadbeefu,0);
     method(NV097_SET_FRONT_POLYGON_MODE,0x1b02);method(NV097_SET_BACK_POLYGON_MODE,0x1b02);method(NV097_SET_LINE_WIDTH,40*8);
-    preparation_draw_check("line-copy-groups",2,2,1,0,0,0xdeadbeefu);
+    preparation_draw_check("line-copy-groups",2,2,1,0,0,0xdeadbeefu,0);
     method(NV097_SET_FRONT_POLYGON_MODE,0x1b00);method(NV097_SET_BACK_POLYGON_MODE,0x1b00);method(NV097_SET_POINT_SIZE,16);
-    preparation_draw_check("polygon-points",5,3,1,0,0,0xdeadbeefu);
+    preparation_draw_check("polygon-points",5,3,1,0,0,0xdeadbeefu,0);
     method(NV097_SET_ZPASS_PIXEL_COUNT_ENABLE,0);
     fprintf(stderr,"[PREPARATION COST] routes/counts/final pixels/query passed\n");
 }
@@ -258,7 +258,7 @@ static void verify_sampler_preparation(void) {
     unsigned samples=0;
     for(unsigned test=0;test<sizeof masks/sizeof masks[0];test++) {
         unsigned mask=masks[test];sampler_preparation_mask(mask,test&1,&expected);
-        preparation_draw_check("sampler-mask",5,3,1,0,0,expected);
+        preparation_draw_check("sampler-mask",5,3,1,0,0,expected,1);
         if(!test)samples=s_gpu.zpass_count;assert(samples && s_gpu.zpass_count==samples);
         if(d3d8_IsNativeVulkan()) {
             assert(native_texture_mask==mask);
@@ -272,9 +272,9 @@ static void verify_sampler_preparation(void) {
     }
     FILE *saved=tmpfile();assert(saved && nv2a_gpu_save_checkpoint(saved));
     uint32_t restored=expected;sampler_preparation_mask(0,0,&expected);
-    preparation_draw_check("sampler-disabled",5,3,1,0,0,expected);
+    preparation_draw_check("sampler-disabled",5,3,1,0,0,expected,1);
     rewind(saved);assert(nv2a_gpu_load_checkpoint(saved));fclose(saved);
-    preparation_draw_check("sampler-restored",5,3,1,0,0,restored);
+    preparation_draw_check("sampler-restored",5,3,1,0,0,restored,1);
     assert(s_gpu.zpass_count==samples);
     if(d3d8_IsNativeVulkan())assert(native_texture_mask==8);
     method(NV097_SET_ZPASS_PIXEL_COUNT_ENABLE,0);
@@ -368,6 +368,37 @@ static HwVertexBatch *lru_append(unsigned identity,unsigned selected,unsigned vi
     memset(entry->data+6*4,0,6*4);entry->valid=1;return entry;
 }
 static void verify_original_vertex_lru_selection(void) {
+    hw_free_vertex_batches();
+    /* A hash match must still compare the selected descriptor and its register
+     * bits. Changes outside the selected inputs have no effect on identity. */
+    s_gpu.idx_count=6;s_gpu.inline_active=0;
+    for(unsigned i=0;i<6;i++)s_gpu.idx[i]=i;
+    memset(&s_gpu.attr[0],0,sizeof s_gpu.attr[0]);
+    int matched=0;
+    HwVertexBatch *constant=hw_vertex_batch_begin(1,1,&matched);
+    assert(constant && !matched);constant->valid=1;
+    s_gpu.imm_attr[1][0]=19.0f;
+    assert(hw_vertex_batch_begin(1,1,&matched)==constant && matched);
+    /* Disabled inputs ignore stale array state, keeping current bits exact. */
+    s_gpu.attr[0]=(VertexAttr){.offset=0x80030000u,.dma_offset=0x90001234u,.dma_bound=1,.type=2,.stride=16};
+    assert(hw_vertex_batch_begin(1,1,&matched)==constant && matched);
+    /* Preserve the stored hash to exercise the collision comparison itself. */
+    constant->key[constant->key_words-1]^=0x80000000u;
+    assert(hw_vertex_batch_begin(1,1,&matched)!=constant && !matched);
+    /* DMA resolution precedes caching. Keep the resolved address and layout
+     * in the key while accepting equivalent DMA encodings. */
+    s_gpu.attr[0].size=4;
+    HwVertexBatch *array=hw_vertex_batch_begin(1,1,&matched);
+    assert(array && !matched);hw_vertex_batch_end(array,1);
+    s_gpu.attr[0].dma_offset=0x12345678u;s_gpu.attr[0].dma_bound=0;
+    assert(hw_vertex_batch_begin(1,1,&matched)==array && matched);
+    s_gpu.attr[0].offset+=4096;
+    assert(hw_vertex_batch_begin(1,1,&matched)!=array && !matched);
+    s_gpu.attr[0].offset-=4096;
+    const uint32_t array_words[]={s_gpu.attr[0].offset,2,4,16};
+    memcpy(s_gpu.imm_attr[0],array_words,sizeof array_words);
+    s_gpu.attr[0].size=0;
+    assert(hw_vertex_batch_begin(1,1,&matched)!=array && !matched);
     hw_free_vertex_batches();
     lru_append(1,0,1); /* firstzero wins the original unsigned minimum tie. */
     hw_free_vertex_batches();

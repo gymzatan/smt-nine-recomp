@@ -92,7 +92,7 @@ int main(int argc,char **argv) {
         assert(!xbox_CheckpointBegin(80));
         uint32_t first_before=MEM32(0x20000),second_before=MEM32(0x20004);
         Sleep(40);assert(MEM32(0x20000)>first_before && MEM32(0x20004)>second_before);
-        assert(!g_checkpoint_requested && !g_checkpoint_busy);
+        assert(!smt9_scan_checkpoint_requested() && !g_checkpoint_busy);
     } else {
         for(unsigned repeat=0;repeat<3;repeat++) {
             assert(xbox_CheckpointBegin(3000));

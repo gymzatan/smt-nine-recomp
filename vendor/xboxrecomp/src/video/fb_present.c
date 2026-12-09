@@ -347,6 +347,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_DESTROY:
         /* Clears also call WindowStart. End the game before another clear
          * can start a second framebuffer thread while this one tears down. */
+        if(s_native_renderer && s_native_renderer->save_cache)s_native_renderer->save_cache();
         ExitProcess(0);
         return 0;
 

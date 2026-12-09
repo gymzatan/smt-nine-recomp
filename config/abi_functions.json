@@ -84350,16 +84350,6 @@
     "heuristic_notes": "ecx-read-before-write + vtable category"
   },
   {
-    "address": "0x000E5EDE",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
     "address": "0x000E5F10",
     "calling_convention": "cdecl",
     "estimated_params": 2,
@@ -89280,16 +89270,6 @@
     "heuristic_notes": "ecx-read-before-write + vtable category; ret cleaned 8 bytes"
   },
   {
-    "address": "0x000FCA62",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
     "address": "0x000FCA80",
     "calling_convention": "thiscall",
     "estimated_params": 1,
@@ -91940,16 +91920,6 @@
     "heuristic_notes": "ret cleaned 8 bytes"
   },
   {
-    "address": "0x00104626",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
     "address": "0x001046A0",
     "calling_convention": "thiscall",
     "estimated_params": 0,
@@ -92091,16 +92061,6 @@
   },
   {
     "address": "0x00104CC2",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x00104CD2",
     "calling_convention": "cdecl",
     "estimated_params": 0,
     "return_hint": "int_or_void",
@@ -92338,16 +92298,6 @@
     "stack_frame_size": 0,
     "heuristic_confidence": 0.9,
     "heuristic_notes": "ecx-read-before-write + vtable category; ret cleaned 4 bytes"
-  },
-  {
-    "address": "0x00106B1E",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
   },
   {
     "address": "0x00106B40",
@@ -111241,16 +111191,6 @@
   },
   {
     "address": "0x00170010",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x00170030",
     "calling_convention": "cdecl",
     "estimated_params": 0,
     "return_hint": "int_or_void",
@@ -137500,16 +137440,6 @@
     "heuristic_notes": "ret cleaned 8 bytes"
   },
   {
-    "address": "0x0020F3C6",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
     "address": "0x0020F3F0",
     "calling_convention": "cdecl",
     "estimated_params": 1,
@@ -137550,7 +137480,7 @@
     "heuristic_notes": "low-confidence default"
   },
   {
-    "address": "0x0020FA2E",
+    "address": "0x0020FA60",
     "calling_convention": "cdecl",
     "estimated_params": 2,
     "return_hint": "int_or_void",
@@ -137808,16 +137738,6 @@
     "stack_frame_size": 0,
     "heuristic_confidence": 0.75,
     "heuristic_notes": "ecx-read-before-write + vtable category"
-  },
-  {
-    "address": "0x002121EE",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
   },
   {
     "address": "0x00212210",
@@ -141920,16 +141840,6 @@
     "heuristic_notes": "low-confidence default"
   },
   {
-    "address": "0x00222ED2",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
     "address": "0x00223020",
     "calling_convention": "cdecl",
     "estimated_params": 0,
@@ -142031,16 +141941,6 @@
   },
   {
     "address": "0x002241C0",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x002241FE",
     "calling_convention": "cdecl",
     "estimated_params": 0,
     "return_hint": "int_or_void",
@@ -143131,16 +143031,6 @@
   },
   {
     "address": "0x0022DB20",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x0022DF56",
     "calling_convention": "cdecl",
     "estimated_params": 0,
     "return_hint": "int_or_void",
@@ -149666,16 +149556,6 @@
     "return_hint": "int_or_void",
     "frame_type": "standard_frame",
     "stack_frame_size": 24,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x0024205C",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
     "heuristic_confidence": 0.5,
     "heuristic_notes": "low-confidence default"
   },
@@ -200760,16 +200640,6 @@
     "heuristic_notes": "low-confidence default"
   },
   {
-    "address": "0x0027A250",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
     "address": "0x0027CF20",
     "calling_convention": "cdecl",
     "estimated_params": 0,
@@ -208571,16 +208441,6 @@
   },
   {
     "address": "0x0029A888",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x0029BB32",
     "calling_convention": "cdecl",
     "estimated_params": 0,
     "return_hint": "int_or_void",
@@ -216560,86 +216420,6 @@
     "heuristic_notes": "ret cleaned 49672 bytes"
   },
   {
-    "address": "0x002DFFFF",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x002E0001",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x002E0003",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x002E0013",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x002E001D",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x002E0023",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x002E0027",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x002E002D",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
     "address": "0x002E0053",
     "calling_convention": "cdecl",
     "estimated_params": 0,
@@ -218541,16 +218321,6 @@
   },
   {
     "address": "0x002F5760",
-    "calling_convention": "cdecl",
-    "estimated_params": 0,
-    "return_hint": "int_or_void",
-    "frame_type": "fpo_leaf",
-    "stack_frame_size": 0,
-    "heuristic_confidence": 0.5,
-    "heuristic_notes": "low-confidence default"
-  },
-  {
-    "address": "0x002F589A",
     "calling_convention": "cdecl",
     "estimated_params": 0,
     "return_hint": "int_or_void",

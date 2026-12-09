@@ -371,6 +371,7 @@ struct MCPXAPUState {
     QemuCond idle_cond;
     bool pause_requested;
     bool is_idle;
+    uint16_t voice_waiters; /* Runtime-only, under lock; uses existing alignment padding. */
 
     MemoryRegion *ram;
     uint8_t *ram_ptr;
@@ -429,6 +430,7 @@ SRC_STATE *mcpx_apu_vp_prepare_resampler(MCPXAPUVoiceFilter *filter, FILE *in);
 /* Original GP/EP DSP integration. */
 void mcpx_apu_dsp_init(MCPXAPUState *d);
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d);
+/* Entry owns only the DSP execution lock. Return also owns the device mutex. */
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 extern const MemoryRegionOps gp_ops;
 extern const MemoryRegionOps ep_ops;

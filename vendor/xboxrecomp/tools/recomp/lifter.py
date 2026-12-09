@@ -1408,16 +1408,9 @@ class Lifter:
         self.sti_shadow_instructions = set()
         self.sti_shadow_release_addresses = set()
 
-    def configure_interrupt_shadows(self, instructions):
-        """Place STI completion at a proven following-instruction boundary.
-
-        Straight-line instructions use their normal lift and flag tracking.
-        A missing successor or control transfer remains a strict unsupported
-        STI until its instruction-end boundary is represented explicitly.
-        """
-        self.sti_addresses.clear()
-        self.sti_shadow_instructions.clear()
-        self.sti_shadow_release_addresses.clear()
+    @staticmethod
+    def interrupt_shadow_boundaries(instructions):
+        """Find the straight-line instruction that must finish before STI releases IRQs."""
         for first, following in zip(instructions, instructions[1:]):
             if first.mnemonic != "sti" or first.address + first.size != following.address:
                 continue
@@ -1425,6 +1418,13 @@ class Lifter:
                     or following.mnemonic in ("jmp", "iret", "iretd", "hlt", "int", "int3", "ud2")
                     or following.mnemonic in LOOP_JUMPS):
                 continue
+            yield first, following
+
+    def configure_interrupt_shadows(self, instructions):
+        self.sti_addresses.clear()
+        self.sti_shadow_instructions.clear()
+        self.sti_shadow_release_addresses.clear()
+        for first, following in self.interrupt_shadow_boundaries(instructions):
             self.sti_addresses.add(first.address)
             self.sti_shadow_instructions.add(following.address)
             self.sti_shadow_release_addresses.add(following.address + following.size)
@@ -1747,12 +1747,6 @@ class Lifter:
             if len(ops) >= 2:
                 return [f"/* bt {_fmt_operand_read(ops[0])}, {_fmt_operand_read(ops[1])} - bit test */"]
             return [f"/* bt {insn.op_str} */"]
-        if m == "emms":
-            # A statement rather than a comment: emms genuinely has no
-            # effect here (mm/x87 aliasing is not modelled), and a
-            # comment-only lift is how the conformance suite reports a
-            # silently dropped instruction.
-            return ["g_fp_tag_word = 0xffffu; /* emms */"]
         if m in ("xlat", "xlatb"):
             # AL indexes the byte table at EBX. With an address-size override,
             # the effective offset is calculated and wrapped at 16 bits.
@@ -3088,9 +3082,9 @@ class Lifter:
     }
 
     def _lift_mmx(self,insn,m,ops):
-        result=self._lift_mmx_core(insn,m,ops)
         if m in ("emms","femms"):
-            return ["g_fp_tag_word = 0xffffu; /* MMX empty */"]
+            return [f"recomp_fp_tags_set_word(0xffffu); /* {m} */", "g_fp_top = 0;"]
+        result=self._lift_mmx_core(insn,m,ops)
         if not any(op.type=="reg" and re.fullmatch(r"mm[0-7]",op.reg or "") for op in ops):
             return result
         prefix=["recomp_mmx_enter();"]
@@ -3116,15 +3110,6 @@ class Lifter:
 
         if not ops:
             return [f"/* {m}: no operands */"]
-
-        # emms/femms: only the x87 tag word, which is not modelled.
-        if m in ("emms", "femms"):
-            # A real statement, not a comment: this instruction genuinely has
-            # no effect in this model, and the conformance suite treats a
-            # comment-only lift as a silently dropped instruction -- which is
-            # exactly the signal that must stay meaningful for the ones that
-            # really are missing.
-            return [f"(void)0; /* {m}: mm/x87 aliasing is not modelled */"]
 
         dst = ops[0]
 
@@ -3876,7 +3861,7 @@ class Lifter:
             return ["g_fp_cmp = RECOMP_FCMP(fp_top(), 0.0); "
                     "g_fp_cc = RECOMP_FCMP_CC(g_fp_cmp); /* ftst */"]
         if m == "fxam":
-            return ["g_fp_cc = (((g_fp_tag_word >> (2*g_fp_top)) & 3u) == 3) ? 0x4100u : recomp_fxam(fp_top()); /* fxam */"]
+            return ["g_fp_cc = recomp_fp_tag_is_empty((unsigned)g_fp_top) ? 0x4100u : recomp_fxam(fp_top()); /* fxam */"]
         if m == "fxch":
             # fxch st(i) swaps st0 with st(i); the bare form is st(1). Was
             # hardcoded to st1, so fxch st(2)/st(3)/st(4) (86/7/1 sites in Halo)
@@ -3950,13 +3935,12 @@ class Lifter:
                         + f" /* fnstsw {insn.op_str} */"]
             return [f"/* fnstsw {insn.op_str} - no destination operand */"]
         if m == "fnstcw":
-            # The CRT reads the control word back to decide whether an
-            # exception is masked, so it must be stored, not dropped.
+            control = "recomp_fp_control_readout(g_fp_control_word)"
             if ops and ops[0].type == "mem":
-                return [f"MEM16({_fmt_mem(ops[0])}) = g_fp_control_word;"
+                return [f"MEM16({_fmt_mem(ops[0])}) = {control};"
                         f" /* fnstcw {insn.op_str} */"]
             if ops and ops[0].type == "reg":
-                return [_fmt_set_reg(ops[0].reg, "g_fp_control_word")
+                return [_fmt_set_reg(ops[0].reg, control)
                         + f" /* fnstcw {insn.op_str} */"]
             return [f"/* fnstcw {insn.op_str} - no destination operand */"]
         if m == "fldcw":

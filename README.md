@@ -10,7 +10,7 @@ This repository contains project source, configuration, patch rules and Chinese 
 
 | Component | Requirement / verified scope |
 | --- | --- |
-| Operating system | Windows 10/11 x64. |
+| Operating system | Windows 10/11 x64 with the Windows Media Foundation WMV decoder for movie playback. |
 | CPU | x86-64 processor. A minimum CPU model and runtime RAM requirement have not been established. |
 | Graphics | Vulkan uses the system driver directly and requires **Vulkan 1.3** with the features listed in the [build guide](docs/BUILDING.md). D3D11 requests feature level **11_0**; D3D12 uses Microsoft D3D11On12 and needs a D3D12-capable driver. OpenGL uses the bundled WineD3D implementation. Supporting an API name alone does not guarantee correct rendering. |
 | Graphics memory | **No certified minimum VRAM figure yet. 512 MiB configurations are not verified as supported.** On integrated GPUs, dedicated memory is only part of the available memory; the process budget and shared system memory also matter. |

@@ -282,6 +282,7 @@ typedef struct NV2AVSConstants {
 HRESULT d3d8_vsh_init(void);
 const char *d3d8_vsh_geometry_source(void);
 const char *d3d8_vsh_smooth_triangle_source(void);
+char *d3d8_vsh_program_strip_source(void);
 char *d3d8_vsh_depth_guard_source(void);
 char *d3d8_vsh_fixed_source(int direct_fill);
 NvkShader *d3d8_vsh_vulkan_program(const DWORD *microcode,int length,uint64_t revision,uint32_t *inputs,unsigned *constant_count,unsigned *diffuse_constant);

@@ -59,12 +59,42 @@ void apu_write_adapter(void *device, uint32_t offset, uint64_t value, unsigned s
     mcpx_apu_mmio_write(device, offset, value, size);
 }
 
-void apu_write_vp_sequence(void *device, const uint32_t writes[][2], unsigned count)
+static void apu_trace_vp_sequence(const uint32_t writes[][2], unsigned count)
 {
     if (g_dbg.trace_enabled || g_dbg.ssl_trace_enabled)
         for (unsigned i = 0; i < count; ++i)
             apu_trace_write(writes[i][0], writes[i][1]);
+}
+
+void apu_write_vp_sequence(void *device, const uint32_t writes[][2], unsigned count)
+{
+    apu_trace_vp_sequence(writes, count);
     mcpx_apu_mmio_write_vp_sequence(device, writes, count);
+}
+
+void apu_write_generated_vp_sequence(void *device, const uint32_t writes[][2], unsigned count)
+{
+    apu_trace_vp_sequence(writes, count);
+    mcpx_apu_submit_vp_sequence(device, writes, count);
+}
+
+void apu_write_generated_volume_values(void *device, const uint32_t *values, unsigned count)
+{
+    if ((g_dbg.trace_enabled || g_dbg.ssl_trace_enabled) && count <= 6) {
+        static const uint16_t methods[7][6] = {
+            [3] = {NV1BA0_PIO_SET_CURRENT_VOICE, NV1BA0_PIO_VOICE_LOCK,
+                   NV1BA0_PIO_SET_VOICE_CFG_VBIN},
+            [5] = {NV1BA0_PIO_SET_VOICE_CFG_FMT, NV1BA0_PIO_SET_VOICE_TAR_VOLA,
+                   NV1BA0_PIO_SET_VOICE_TAR_VOLB, NV1BA0_PIO_SET_VOICE_TAR_VOLC,
+                   NV1BA0_PIO_VOICE_LOCK},
+            [6] = {NV1BA0_PIO_SET_CURRENT_VOICE, NV1BA0_PIO_VOICE_LOCK,
+                   NV1BA0_PIO_SET_VOICE_TAR_VOLA, NV1BA0_PIO_SET_VOICE_TAR_VOLB,
+                   NV1BA0_PIO_SET_VOICE_TAR_VOLC, NV1BA0_PIO_VOICE_LOCK},
+        };
+        for (unsigned i = 0; i < count; ++i)
+            apu_trace_write(0x20000u + methods[count][i], values[i]);
+    }
+    mcpx_apu_submit_generated_volume_values(device, values, count);
 }
 
 bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,

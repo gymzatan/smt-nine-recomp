@@ -28,6 +28,7 @@ def native_objects(tmp_path_factory):
  * This fixes the interleaving, without relying on thread timing. */
 #define xbox_KeWaitForSingleObject fixture_native_single_wait
 #define xbox_KeWaitForMultipleObjects fixture_native_multiple_wait
+#define SMT9_CHECKPOINT_TEST_HOOK 1
 #include "kernel/kernel_bridge.c"
 #undef xbox_KeWaitForSingleObject
 #undef xbox_KeWaitForMultipleObjects
@@ -468,6 +469,20 @@ static DWORD WINAPI event_wait_probe(LPVOID multiple) {
     pause_consumed=1;event_wait_call((int)(uintptr_t)multiple,0x90000);
     assert(g_eax==0);return 0;
 }
+
+static HANDLE wait_return_kick;
+static void wait_return_boundary(void) {
+    assert(t_kernel_wait && t_kernel_wait->slot==159 && !guest_cpu_is_held());
+    assert(SetEvent(wait_return_kick));
+}
+static DWORD WINAPI wait_return_signaller(LPVOID data) {
+    assert(WaitForSingleObject(wait_return_kick,3000)==WAIT_OBJECT_0);
+    guest_cpu_join();g_esp=0x90000;
+    BRIDGE_MEM32(g_esp)=(uint32_t)(uintptr_t)data;
+    BRIDGE_MEM32(g_esp+4)=0;BRIDGE_MEM32(g_esp+8)=0;
+    bridge_KeSetEvent();assert(g_eax==0 && guest_cpu_is_held());
+    guest_cpu_part();return 0;
+}
 static void setup(const char *path,const char *directory,int with_tls) {
     FILE *file=fopen(path,"rb");assert(file);fseek(file,0,SEEK_END);
     long size=ftell(file);rewind(file);void *xbe=malloc(size);assert(xbe);
@@ -766,7 +781,8 @@ int main(int argc,char **argv) {
     if(argc==2 && !strcmp(argv[1],"bound_basic"))return bound_basic(argv[1]);
 
     if(argc==2 && (!strcmp(argv[1],"shadow_semantic") || !strcmp(argv[1],"shadow_type")))return verify_shadow_insert(argv[1]);
-    assert(argc==7);setup(argv[2],argv[6],!strcmp(argv[1],"tls_owned_stack"));
+    assert(argc==7 || (argc==8 &&
+        (!strcmp(argv[1],"wait_timer_save") || !strcmp(argv[1],"wait_timer_load"))));setup(argv[2],argv[6],!strcmp(argv[1],"tls_owned_stack"));
     if(!strcmp(argv[1],"bound_restore") || !strcmp(argv[1],"bound_load"))return bound_restore(argv[1],argv[3]);
     if(!strcmp(argv[1],"file_policy_bounds")) {verify_original_file_policy_bounds();cleanup();return 0;}
 
@@ -834,7 +850,7 @@ int main(int argc,char **argv) {
         if(argv[1][20]=='t') {
             control_terminate=1;
             xbox_RunGuestRoot(control_termination_probe);
-            assert(t_guest_terminated && !recomp_cont_active() && !t_kernel_wait && !t_dispatch_depth);
+            assert(t_guest_terminated && !recomp_cont_active() && !t_kernel_wait && !t_guest_cpu.dispatch_depth);
             assert(MEM32(control_file+0x24)==UINT32_MAX && ke_object_slot(control_file)->references==1);
             assert(!MEM16(control_irp));MEM32(device+8)=0;
             object_close(event);object_close(token);object_dereference(control_file);
@@ -1434,7 +1450,12 @@ int main(int argc,char **argv) {
             FILE *memory=fopen(argv[3],"wb"),*threads=fopen(argv[4],"wb"),*objects=fopen(argv[5],"wb");
             assert(memory && threads && objects && xbox_SavePhysicalMemory(memory) &&
                    xbox_CheckpointWriteThreads(threads) && xbox_CheckpointWriteObjects(objects));
-            if(timer_wait)assert(xbox_SaveKernelScheduler(objects));
+            if(timer_wait) {
+                assert(argc>=8);
+                FILE *scheduler=fopen(argv[7],"wb");
+                assert(scheduler && xbox_SaveKernelScheduler(scheduler));
+                assert(fclose(scheduler)==0);
+            }
             fclose(memory);fclose(threads);fclose(objects);xbox_CheckpointEnd();
             if(!strcmp(argv[1],"wait_owner_hot_save")) {
                 xbox_kernel_set_checkpoint_hook(NULL);
@@ -1462,7 +1483,14 @@ int main(int argc,char **argv) {
             XboxCheckpointRoot roots[2];unsigned count;
             assert(xbox_CheckpointLoadThreads(threads,roots,2,&count) && count==1);fclose(threads);
             assert(xbox_CheckpointLoadObjects(objects,roots,count));
-            if(timer_wait)assert(xbox_LoadKernelScheduler(objects));fclose(objects);
+            if(timer_wait) {
+                assert(argc>=8);
+                FILE *scheduler=fopen(argv[7],"rb");
+                assert(scheduler && xbox_LoadKernelScheduler(scheduler));
+                assert(fgetc(scheduler)==EOF && !ferror(scheduler));
+                assert(fclose(scheduler)==0);
+            }
+            fclose(objects);
             worker=bridge_read_handle(0x20044);CloseHandle(roots[0].handle);xbox_CheckpointEnd();
         }
         assert(!bridge_resolve_handle(MEM32(0x20070)) && MEM32(0x20074)==0xdeadbeef);
@@ -1694,7 +1722,7 @@ int main(int argc,char **argv) {
         if(!strcmp(argv[1],"terminate_root")) {
             xbox_RunGuestRoot(terminate_probe);
             assert(g_eax==0x456 && t_guest_terminated && !t_checkpoint_root_valid);
-            assert(!recomp_cont_active() && !t_kernel_wait && !t_dispatch_depth);
+            assert(!recomp_cont_active() && !t_kernel_wait && !t_guest_cpu.dispatch_depth);
             assert(guest_cpu_is_held() && BRIDGE_MEM8(ke_current_thread()+0x2c)==4);
         } else {
             HANDLE worker=bridge_spawn_thread(terminate_probe,0,0,xbox_AllocThreadStack());assert(worker);
@@ -2276,8 +2304,8 @@ int main(int argc,char **argv) {
         guest_cpu_join();bridge_KeInsertQueueDpc();assert(g_eax==1);
         HANDLE worker=CreateThread(NULL,0,drain_probe,NULL,0,NULL);assert(worker);
         ULONGLONG until=GetTickCount64()+3000;
-        while(!InterlockedCompareExchange(&g_dpc_cpu_waiters,0,0) && GetTickCount64()<until) Sleep(1);
-        assert(InterlockedCompareExchange(&g_dpc_cpu_waiters,0,0)>0 && !dpc_calls);
+        while(!InterlockedCompareExchange(&g_smt9_scan_waiters.counts.dpc,0,0) && GetTickCount64()<until) Sleep(1);
+        assert(InterlockedCompareExchange(&g_smt9_scan_waiters.counts.dpc,0,0)>0 && !dpc_calls);
         bridge_KeRemoveQueueDpc();assert(g_eax==1 && !BRIDGE_MEM8(va+2));
         guest_cpu_part();assert(WaitForSingleObject(worker,3000)==WAIT_OBJECT_0 && !dpc_calls);
         CloseHandle(worker);
@@ -2286,6 +2314,61 @@ int main(int argc,char **argv) {
         assert(MEM32(va+20)==11 && MEM32(va+24)==22);
         guest_cpu_part();cleanup();return 0;
     }
+
+    if(!strcmp(argv[1],"event_wait_return")) {
+        _putenv_s("RECOMP_TITLE_KEVENTS","1");
+        const uint32_t event_va=0x26000,stack=0x80000,timeout=0x26200;
+        unsigned long long joins[2]={0,0};
+        LARGE_INTEGER frequency;
+        assert(QueryPerformanceFrequency(&frequency));
+        guest_cpu_join();g_esp=stack;
+        for(unsigned tracked=0;tracked<2;tracked++) {
+            ke_initialize_header(event_va,1,4,0);
+            int event_type;
+            HANDLE event=ke_guest_event(event_va,&event_type);
+            assert(event && (event_type&KE_EVENT_TITLE_HEADER));
+            BRIDGE_MEM32(timeout)=BRIDGE_MEM32(timeout+4)=0;
+            RecompContFrame continuation;
+            if(tracked)assert(!recomp_cont_enter(&continuation,0x11000,NULL,0));
+            unsigned long long initial=t_guest_cpu_timing?t_guest_cpu_timing->join_count:0;
+            LARGE_INTEGER start,finish;assert(QueryPerformanceCounter(&start));
+            for(unsigned i=0;i<4096;i++) {
+                assert(SetEvent(event));BRIDGE_MEM32(event_va+4)=1;
+                g_esp=stack;
+                BRIDGE_MEM32(stack)=event_va;BRIDGE_MEM32(stack+4)=6;
+                BRIDGE_MEM32(stack+8)=1;BRIDGE_MEM32(stack+12)=0;BRIDGE_MEM32(stack+16)=0;
+                bridge_KeWaitForSingleObject();
+                assert(!g_eax && !BRIDGE_MEM32(event_va+4) && guest_cpu_is_held());
+                assert(!t_kernel_wait && !t_guest_cpu.dispatch_depth);
+            }
+            assert(QueryPerformanceCounter(&finish));
+            if(t_guest_cpu_timing)joins[tracked]=t_guest_cpu_timing->join_count-initial;
+            g_esp=stack;BRIDGE_MEM32(stack+16)=timeout;
+            bridge_KeWaitForSingleObject();assert(g_eax==(uint32_t)STATUS_TIMEOUT && guest_cpu_is_held());
+            if(tracked) {
+                wait_return_kick=CreateEventW(NULL,TRUE,FALSE,NULL);assert(wait_return_kick);
+                HANDLE signaller=CreateThread(NULL,0,wait_return_signaller,(LPVOID)(uintptr_t)event_va,0,NULL);
+                assert(signaller);
+                xbox_kernel_set_checkpoint_hook(wait_return_boundary);
+                g_esp=stack;BRIDGE_MEM32(stack+16)=0;
+                bridge_KeWaitForSingleObject();
+                xbox_kernel_set_checkpoint_hook(NULL);
+                assert(!g_eax && !BRIDGE_MEM32(event_va+4) && guest_cpu_is_held());
+                recomp_cont_leave(&continuation);
+                guest_cpu_part();
+                assert(WaitForSingleObject(signaller,3000)==WAIT_OBJECT_0);
+                CloseHandle(signaller);CloseHandle(wait_return_kick);
+                guest_cpu_join();
+            }
+            assert(WaitForSingleObject(event,0)==WAIT_TIMEOUT);
+            ke_shadow_remove(event_va);
+            printf("WAIT_RETURN %u %llu %.3f\n",tracked,joins[tracked],
+                (double)(finish.QuadPart-start.QuadPart)*1e9/frequency.QuadPart/4096);
+        }
+        for(unsigned slot=1;slot<BRIDGE_HANDLE_MAX;slot++)assert(!s_handle_private[slot]);
+        guest_cpu_part();cleanup();return 0;
+    }
+
 
     if(!strcmp(argv[1],"dispatcher_state")) {
         uint32_t va=0x26000,second=va+0x100,timeout=va+0x200,array=va+0x220;
@@ -2808,7 +2891,7 @@ def test_timer_handle_wait_survives_close_and_cold_checkpoint(native_objects,tmp
     executable,xbe=native_objects
     for mode in ['wait_timer_save','wait_timer_load']:
         result=subprocess.run([str(executable),mode,str(xbe),str(tmp_path/'memory.state'),
-            str(tmp_path/'threads.state'),str(tmp_path/'objects.state'),str(tmp_path)],
+            str(tmp_path/'threads.state'),str(tmp_path/'objects.state'),str(tmp_path),str(tmp_path/'scheduler.state')],
             capture_output=True,text=True,errors='replace',timeout=20)
         assert result.returncode==0,result.stdout+result.stderr
 
@@ -3057,3 +3140,14 @@ def test_original_shadow_lazy_and_sparse_hot_cold_restore(native_objects,tmp_pat
         result=subprocess.run([str(executable),mode,str(xbe),str(archive),'-','-',str(tmp_path)],capture_output=True,text=True,errors='replace',timeout=60)
         assert result.returncode==0,result.stdout+result.stderr
         assert marker in result.stdout
+
+
+def test_outer_single_object_wait_holds_cpu_through_return(native_objects,tmp_path):
+    import os
+    exe,image=native_objects
+    result=subprocess.run([str(exe),'event_wait_return',str(image),'-','-','-',str(tmp_path)],
+                          env={**os.environ,'RECOMP_GPU_TIMING':'1'},
+                          capture_output=True,text=True,errors='replace',timeout=20)
+    assert result.returncode==0,result.stdout+result.stderr
+    rows=re.findall(r'^WAIT_RETURN (\d) (\d+) ',result.stdout,re.M)
+    assert rows==[('0','12288'),('1','4096')],result.stdout

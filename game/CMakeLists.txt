@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.20)
 # Resource preparation and code generation are driven by tools/build.py.
 # ============================================================================
 
-project(smt9_recomp C)
+project(smt9_recomp C CXX)
 if(WIN32)
     enable_language(RC ASM_MASM)
 endif()
@@ -116,13 +116,20 @@ file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "${SMT9_RECOMP_GEN_DIR}/*.c")
 
 # Core game sources
 set(GAME_SOURCES
+    src/grid_fault.c
+    src/grid_poll.c
+    src/grid_exception_route.c
     src/main.c
+    src/sound_row_fault.c
     src/error_log.c
     src/game_paths.c
     src/config.c
     src/language.c
     src/font_assets.c
     src/recomp_manual.c
+    src/movie_frame.cpp
+    src/movie_history.c
+    src/wmv2_stream.cpp
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c
@@ -139,8 +146,41 @@ add_executable(${PROJECT_NAME}
     ${RECOMP_GEN_SOURCES}
 )
 
-add_library(smt9_native_matrix OBJECT src/native_matrix.asm)
+add_library(smt9_native_matrix OBJECT src/native_matrix.asm src/native_fp_alias.asm src/native_sound_lookup.asm)
+target_sources(smt9_native_matrix PRIVATE "${SMT9_RECOMP_GEN_DIR}/second_pass.asm" src/poll/grid_poll_access.asm)
+target_include_directories(smt9_native_matrix PRIVATE "${XBOXRECOMP_DIR}/src/kernel")
+set_property(SOURCE src/native_sound_lookup.asm APPEND PROPERTY OBJECT_DEPENDS
+    "${XBOXRECOMP_DIR}/src/kernel/smt9_waiter_policy.inc;${XBOXRECOMP_DIR}/src/kernel/smt9_scan_win64.inc")
 target_sources(${PROJECT_NAME} PRIVATE $<TARGET_OBJECTS:smt9_native_matrix>)
+
+option(SMT9_NATIVE_EXECUTION "Validate code generated with --emit-native-group" OFF)
+if(SMT9_NATIVE_EXECUTION)
+    include(FetchContent)
+    set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "")
+    set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "")
+    set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "")
+    FetchContent_Declare(smt9_zydis
+        GIT_REPOSITORY https://github.com/zyantific/zydis.git
+        GIT_TAG a2278f1d254e492f6a6b39f6cb5d1f5d515659dc
+        GIT_SUBMODULES dependencies/zycore)
+    FetchContent_MakeAvailable(smt9_zydis)
+    add_library(smt9_native_blocks STATIC src/native_block.c src/native_block_runtime.c)
+    target_include_directories(smt9_native_blocks PRIVATE "${SMT9_RECOMP_GEN_DIR}"
+        "${XBOXRECOMP_DIR}/src/kernel" "${XBOXRECOMP_DIR}/src")
+    target_link_libraries(smt9_native_blocks PRIVATE Zydis)
+    target_sources(${PROJECT_NAME} PRIVATE src/native_group_runtime.c)
+    target_sources(smt9_native_matrix PRIVATE
+        "${SMT9_RECOMP_GEN_DIR}/native_group/group.asm" src/native_block_win64.asm)
+    set_property(SOURCE "${SMT9_RECOMP_GEN_DIR}/native_group/group.asm" src/native_block_win64.asm APPEND
+        PROPERTY OBJECT_DEPENDS "${XBOXRECOMP_DIR}/src/kernel/smt9_scan_win64.inc")
+    set_property(SOURCE "${SMT9_RECOMP_GEN_DIR}/native_group/group.asm" APPEND PROPERTY OBJECT_DEPENDS
+        "${XBOXRECOMP_DIR}/src/kernel/smt9_waiter_policy.inc")
+    target_link_libraries(${PROJECT_NAME} PRIVATE smt9_native_blocks)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE SMT9_NATIVE_EXECUTION)
+    set_property(SOURCE "${XBOXRECOMP_DIR}/src/kernel/kernel_sync.c"
+        "${XBOXRECOMP_DIR}/src/kernel/kernel_bridge.c" TARGET_DIRECTORY xbox_kernel
+        APPEND PROPERTY COMPILE_DEFINITIONS SMT9_NATIVE_EXECUTION)
+endif()
 
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 if(WIN32)
@@ -169,6 +209,25 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${SMT9_OPENGL_RUNTIME}
             "$<TARGET_FILE_DIR:${PROJECT_NAME}>/backends/opengl")
+    set(SMT9_VULKAN_SHADER_SEED "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/nvk_shader_seed.bin")
+    if(EXISTS "${SMT9_VULKAN_SHADER_SEED}")
+        set(SMT9_VULKAN_SHADER_RC "${CMAKE_CURRENT_BINARY_DIR}/generated/vulkan_shaders.rc")
+        file(CONFIGURE OUTPUT "${SMT9_VULKAN_SHADER_RC}"
+            CONTENT "SMT9_VULKAN_SHADERS RCDATA \"@SMT9_VULKAN_SHADER_SEED@\"\n" @ONLY)
+        set_source_files_properties("${SMT9_VULKAN_SHADER_RC}" PROPERTIES
+            OBJECT_DEPENDS "${SMT9_VULKAN_SHADER_SEED}")
+        target_sources(${PROJECT_NAME} PRIVATE "${SMT9_VULKAN_SHADER_RC}")
+
+        set(SMT9_VULKAN_PIPELINE_SEED "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/nvk_pipeline_seed.bin")
+        if(EXISTS "${SMT9_VULKAN_PIPELINE_SEED}")
+            set(SMT9_VULKAN_PIPELINE_RC "${CMAKE_CURRENT_BINARY_DIR}/generated/vulkan_pipelines.rc")
+            file(CONFIGURE OUTPUT "${SMT9_VULKAN_PIPELINE_RC}"
+                CONTENT "SMT9_VULKAN_PIPELINES RCDATA \"${SMT9_VULKAN_PIPELINE_SEED}\"\n" @ONLY)
+            set_source_files_properties("${SMT9_VULKAN_PIPELINE_RC}"
+                PROPERTIES OBJECT_DEPENDS "${SMT9_VULKAN_PIPELINE_SEED}")
+            target_sources(${PROJECT_NAME} PRIVATE "${SMT9_VULKAN_PIPELINE_RC}")
+        endif()
+    endif()
 endif()
 
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)

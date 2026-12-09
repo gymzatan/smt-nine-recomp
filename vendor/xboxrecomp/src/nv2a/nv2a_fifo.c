@@ -14,18 +14,28 @@
  * Uses the existing NV2A DMA objects, RAMHT identities and PFIFO registers.
  * The existing guest-memory renderer consumes resolved NV097 methods.
  */
+#include <stddef.h>
 #include "nv2a_state.h"
 #include "kernel/kernel.h"
+#include "kernel/nv2a_progress.h"
 #include "kernel/nv2a_vsh_interp.h"
 extern int nv2a_pb_exec_method(uint32_t, uint32_t, uint32_t, uint8_t *);
 extern void nv2a_pb_index_words(const uint32_t *,uint32_t);
+extern void nv2a_pb_exec_vertex_format(uint32_t,uint32_t,uint32_t);
+extern void nv2a_pb_exec_inline_word(uint32_t,uint32_t);
 
 extern void nv2a_pb_progress(int submit_pending);
 static HANDLE s_fifo_ready, s_fifo_wake;
+static volatile LONG s_fifo_waiting;
 
-static void nv2a_fifo_post(NV2AState *d,LONG request)
+static int nv2a_fifo_publish(NV2AState *d,LONG request)
 {
-    if (!InterlockedOr(&d->pfifo.fifo_kick, request)) SetEvent(s_fifo_wake);
+    return !InterlockedOr(&d->pfifo.fifo_kick, request) && ReadAcquire(&s_fifo_waiting);
+}
+
+void nv2a_fifo_wake_worker(void)
+{
+    SetEvent(s_fifo_wake);
 }
 
 /* The original PFIFO queue is the work queue. Submission only wakes its
@@ -36,13 +46,34 @@ void nv2a_fifo_kick(NV2AState *d)
         nv2a_fifo_run(d);
         return;
     }
-    nv2a_fifo_post(d,NV2A_FIFO_WORK_PENDING);
+    if (nv2a_fifo_publish(d,NV2A_FIFO_WORK_PENDING))
+        nv2a_fifo_wake_worker();
 }
 
-void nv2a_fifo_request_progress(NV2AState *d)
+#if defined(_WIN32)
+#if defined(_WIN64)
+C_ASSERT(offsetof(NV2AState, pfifo.thread.thread) == SMT9_NV2A_FIFO_THREAD_OFFSET &&
+         offsetof(NV2AState, pfifo.fifo_kick) == SMT9_NV2A_FIFO_KICK_OFFSET &&
+         NV2A_FIFO_PROGRESS_PENDING == SMT9_NV2A_FIFO_PROGRESS_BIT &&
+         NV2A_PROGRESS_SYNCHRONOUS == 0 && NV2A_PROGRESS_QUEUED == 1);
+#endif
+
+int nv2a_pb_publish_progress_worker(NV2AState *device)
 {
-    nv2a_fifo_post(d,NV2A_FIFO_PROGRESS_PENDING);
+    return nv2a_fifo_publish(device, NV2A_FIFO_PROGRESS_PENDING)
+        ? NV2A_PROGRESS_WAKE : NV2A_PROGRESS_QUEUED;
 }
+
+int nv2a_pb_schedule_progress_worker(void)
+{
+    NV2AState *d = nv2a_get_state();
+    if (!d || !d->pfifo.thread.thread)
+        return NV2A_PROGRESS_SYNCHRONOUS;
+    if (ReadAcquire(&d->pfifo.fifo_kick) & NV2A_FIFO_PROGRESS_PENDING)
+        return NV2A_PROGRESS_QUEUED;
+    return nv2a_pb_publish_progress_worker(d);
+}
+#endif
 
 static DWORD WINAPI nv2a_fifo_worker(LPVOID opaque)
 {
@@ -51,17 +82,20 @@ static DWORD WINAPI nv2a_fifo_worker(LPVOID opaque)
     xbox_CheckpointDeviceLeave(XBOX_CHECKPOINT_GPU);
     SetEvent(s_fifo_ready);
     for (;;) {
-        /* A posted kick already requests consumption. The existing event
-         * handles the idle case; a retained signal can only add an idle pass. */
-        if (!ReadAcquire(&d->pfifo.fifo_kick) &&
-            WaitForSingleObject(s_fifo_wake, INFINITE) != WAIT_OBJECT_0) {
-            fprintf(stderr, "[STOP] PFIFO work wait failed\n");
-            exit(5);
+        while (!ReadAcquire(&d->pfifo.fifo_kick)) {
+            /* A retained event signal can wake a pass with no queued work. */
+            if (ReadBooleanAcquire(&d->exiting)) return 0;
+            /* Publish the wait before rechecking work. The producer publishes work
+             * before checking this flag, so a racing post is seen on either side. */
+            InterlockedExchange(&s_fifo_waiting, 1);
+            if (!ReadAcquire(&d->pfifo.fifo_kick) &&
+                WaitForSingleObject(s_fifo_wake, INFINITE) != WAIT_OBJECT_0) {
+                fprintf(stderr, "[STOP] PFIFO work wait failed\n");
+                exit(5);
+            }
+            WriteRelease(&s_fifo_waiting, 0);
         }
-        qemu_mutex_lock(&d->pfifo.lock);
-        bool exiting = d->exiting;
-        qemu_mutex_unlock(&d->pfifo.lock);
-        if (exiting) break;
+        if (ReadBooleanAcquire(&d->exiting)) break;
 
         /* Never hold the device lock while waiting for checkpoint thaw. */
         xbox_CheckpointDeviceEnter(XBOX_CHECKPOINT_GPU);
@@ -72,8 +106,9 @@ static DWORD WINAPI nv2a_fifo_worker(LPVOID opaque)
          * progress request can also submit work that has not reached Vulkan. */
         nv2a_pb_progress((requests&NV2A_FIFO_PROGRESS_PENDING)!=0);
         /* Requests posted during this pass survive for the next pass. */
-        InterlockedCompareExchange(&d->pfifo.fifo_kick,0,NV2A_FIFO_ACTIVE);
-        qemu_cond_broadcast(&d->pfifo.fifo_idle_cond);
+        LONG previous=InterlockedCompareExchange(&d->pfifo.fifo_kick,0,NV2A_FIFO_ACTIVE);
+        if (previous==NV2A_FIFO_ACTIVE && d->pfifo.idle_waiters)
+            qemu_cond_broadcast(&d->pfifo.fifo_idle_cond);
         qemu_mutex_unlock(&d->pfifo.lock);
         xbox_CheckpointDeviceLeave(XBOX_CHECKPOINT_GPU);
     }
@@ -91,7 +126,7 @@ int nv2a_fifo_start(NV2AState *d, int threaded)
     if (!s_fifo_wake) return 0;
     s_fifo_ready = CreateEvent(NULL, FALSE, FALSE, NULL);
     if (!s_fifo_ready) { CloseHandle(s_fifo_wake);s_fifo_wake = NULL;return 0; }
-    d->exiting = false;
+    WriteBooleanRelease(&d->exiting, FALSE);
     xbox_CheckpointDeviceCreating(XBOX_CHECKPOINT_GPU);
     d->pfifo.thread.thread = CreateThread(NULL, 0, nv2a_fifo_worker, d, 0, NULL);
     if (!d->pfifo.thread.thread) {
@@ -113,8 +148,13 @@ int nv2a_fifo_start(NV2AState *d, int threaded)
 void nv2a_fifo_wait_idle(NV2AState *d)
 {
     qemu_mutex_lock(&d->pfifo.lock);
-    while (ReadAcquire(&d->pfifo.fifo_kick))
-        qemu_cond_wait(&d->pfifo.fifo_idle_cond, &d->pfifo.lock);
+    if (ReadAcquire(&d->pfifo.fifo_kick)) {
+        ++d->pfifo.idle_waiters;
+        do {
+            qemu_cond_wait(&d->pfifo.fifo_idle_cond, &d->pfifo.lock);
+        } while (ReadAcquire(&d->pfifo.fifo_kick));
+        --d->pfifo.idle_waiters;
+    }
     qemu_mutex_unlock(&d->pfifo.lock);
 }
 
@@ -122,7 +162,7 @@ void nv2a_fifo_stop(NV2AState *d)
 {
     if (!d || !d->pfifo.thread.thread) return;
     qemu_mutex_lock(&d->pfifo.lock);
-    d->exiting = true;
+    WriteBooleanRelease(&d->exiting, TRUE);
     SetEvent(s_fifo_wake);
     qemu_mutex_unlock(&d->pfifo.lock);
     if (WaitForSingleObject(d->pfifo.thread.thread, INFINITE) != WAIT_OBJECT_0) {
@@ -219,8 +259,8 @@ __forceinline
 #else
 inline __attribute__((always_inline))
 #endif
-void consume_method(NV2AState *d, uint32_t subchannel,
-                            uint32_t method, uint32_t parameter)
+void consume_method(NV2AState *d, uint32_t subchannel, uint32_t method,
+                    uint32_t parameter, bool context_published)
 {
     if (method == 0) {
         uint32_t instance = object_instance(d, parameter, true);
@@ -239,7 +279,10 @@ void consume_method(NV2AState *d, uint32_t subchannel,
         fifo_stop(d, "unsupported puller method", method);
     if (method >= 0x180 && method < 0x200)
         parameter = object_instance(d, parameter, false);
-    pgraph_method(d, subchannel, method, parameter);
+    if (context_published)
+        pgraph_method_in_published_context(d, subchannel, method, parameter);
+    else
+        pgraph_method(d, subchannel, method, parameter);
 }
 
 /* The native producer publishes one immutable range in the original queue.
@@ -272,9 +315,8 @@ int consume_native_constants(NV2AState *d,const uint8_t *dma,
         fifo_stop(d,"native constants require the active game renderer",count);
 
     regs[NV_PFIFO_CACHE1_STATUS]&=~NV_PFIFO_CACHE1_STATUS_LOW_MARK;
-    /* This establishes the original context, initialization and load cursor. */
-    pgraph_method(d,0,NV097_SET_TRANSFORM_CONSTANT_LOAD,ldl_le_p(dma+get+4));
-    nv2a_vsh_constant_words((const uint32_t *)(dma+get+12),count);
+    pgraph_native_constant_load(d,ldl_le_p(dma+get+4));
+    nv2a_vsh_constant_vectors((const uint32_t *)(dma+get+12),count/4);
 
     /* Retain the driver-visible completed state of the replaced operation. */
     regs[NV_PFIFO_CACHE1_DMA_RSVD_SHADOW]=(count<<18)|NV097_SET_TRANSFORM_CONSTANT;
@@ -357,7 +399,7 @@ int consume_native_program(NV2AState *d,const uint8_t *dma,hwaddr extent,
         fifo_stop(d,"native program resource requires the active game renderer",header);
     regs[NV_PFIFO_CACHE1_STATUS]&=~NV_PFIFO_CACHE1_STATUS_LOW_MARK;
     uint32_t load=ldl_le_p(dma+get+4);
-    pgraph_method(d,0,NV097_SET_TRANSFORM_PROGRAM_LOAD,load);
+    pgraph_native_program_load(d,load);
     uint32_t last_header=(1u<<18)|NV097_SET_TRANSFORM_PROGRAM_LOAD;
     uint32_t last_data=load,last_count=1,last_method=NV097_SET_TRANSFORM_PROGRAM_LOAD+4;
     for (hwaddr at=(hwaddr)get+8;at<end;) {
@@ -381,6 +423,61 @@ int consume_native_program(NV2AState *d,const uint8_t *dma,hwaddr extent,
     regs[NV_PFIFO_CACHE1_STATUS]|=NV_PFIFO_CACHE1_STATUS_LOW_MARK;
     WriteRelease((volatile LONG *)&regs[NV_PFIFO_CACHE1_DMA_GET],(LONG)end);
     return 1;
+}
+
+enum MethodPacketPayload {
+    METHOD_PACKET_GENERAL, METHOD_PACKET_FORMAT, METHOD_PACKET_INLINE,
+    METHOD_PACKET_CURRENT_CONTEXT
+};
+
+/* The original per-word DMA cursor remains authoritative, including
+ * partial publication and checkpoint continuation. */
+static
+#ifdef _MSC_VER
+__forceinline
+#else
+inline __attribute__((always_inline))
+#endif
+bool consume_method_packet(NV2AState *d, const uint8_t *dma,
+    hwaddr dma_extent, uint32_t word, uint32_t next, uint32_t count,
+    uint32_t method, uint32_t subchannel, bool increment, enum MethodPacketPayload payload)
+{
+    uint32_t *regs = d->pfifo.regs;
+    uint32_t *state = &regs[NV_PFIFO_CACHE1_DMA_STATE];
+    const uint32_t first_count = count;
+    do {
+        if (!(regs[NV_PFIFO_CACHE1_PULL0] & NV_PFIFO_CACHE1_PULL0_ACCESS))
+            return false;
+        regs[NV_PFIFO_CACHE1_DMA_DATA_SHADOW] = word;
+        regs[NV_PFIFO_CACHE1_STATUS] &= ~NV_PFIFO_CACHE1_STATUS_LOW_MARK;
+        if (payload == METHOD_PACKET_FORMAT && count != first_count)
+            nv2a_pb_exec_vertex_format(subchannel, method, word);
+        else if (payload == METHOD_PACKET_INLINE && count != first_count)
+            nv2a_pb_exec_inline_word(subchannel, word);
+        else
+            consume_method(d, subchannel, method, word,
+                           payload == METHOD_PACKET_CURRENT_CONTEXT && count != first_count);
+        uint32_t next_state = *state;
+        if (increment) {
+            method = (method + 4) & NV_PFIFO_CACHE1_DMA_STATE_METHOD;
+            SET_MASK(next_state, NV_PFIFO_CACHE1_DMA_STATE_METHOD, method >> 2);
+        }
+        SET_MASK(next_state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_COUNT, --count);
+        *state = next_state;
+        regs[NV_PFIFO_CACHE1_DMA_DCOUNT]++;
+        regs[NV_PFIFO_CACHE1_STATUS] |= NV_PFIFO_CACHE1_STATUS_LOW_MARK;
+        WriteRelease((volatile LONG *)&regs[NV_PFIFO_CACHE1_DMA_GET], (LONG)next);
+        if (d->pgraph.waiting_for_nop)
+            return false;
+        if (!count || next == (uint32_t)ReadAcquire((volatile LONG *)&regs[NV_PFIFO_CACHE1_DMA_PUT]))
+            break;
+        uint32_t get = next;
+        if ((get & 3) || (hwaddr)get + 4 > dma_extent)
+            fifo_stop(d, "DMA read outside mapped data", get);
+        word = ldl_le_p(dma + get);
+        next = get + 4;
+    } while (true);
+    return true;
 }
 
 /* Original PFIFO header/control-flow and persistent partial-method state.
@@ -425,33 +522,38 @@ void nv2a_fifo_run(NV2AState *d)
             uint32_t method = GET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD) << 2;
             uint32_t subchannel = GET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_SUBCHANNEL);
             bool increment = !GET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_TYPE);
-            do {
-                if (!(regs[NV_PFIFO_CACHE1_PULL0] & NV_PFIFO_CACHE1_PULL0_ACCESS))
-                    return;
-                regs[NV_PFIFO_CACHE1_DMA_DATA_SHADOW] = word;
-                regs[NV_PFIFO_CACHE1_STATUS] &= ~NV_PFIFO_CACHE1_STATUS_LOW_MARK;
-                consume_method(d, subchannel, method, word);
-                uint32_t next_state = *state;
+            if (count == 1) {
+                if (!consume_method_packet(d, dma, dma_extent, word, next, 1, method,
+                        subchannel, increment, METHOD_PACKET_GENERAL)) return;
+            } else if (((count == 16 && increment && method == NV097_SET_VERTEX_DATA_ARRAY_FORMAT) ||
+                        (!increment && method == NV097_INLINE_ARRAY)) &&
+                d->pfifo.method_consumer == nv2a_pb_exec_method &&
+                !d->pgraph.memory_to_memory.notify_pending &&
+                (d->pgraph.regs[NV_PGRAPH_CTX_CACHE1 + subchannel * 4] &
+                 NV_PGRAPH_CTX_SWITCH1_GRCLASS) == NV_KELVIN_PRIMITIVE) {
+                /* The first word of each consumed portion publishes the
+                 * channel context. Later words leave that context unchanged. */
                 if (increment) {
-                    method = (method + 4) & NV_PFIFO_CACHE1_DMA_STATE_METHOD;
-                    SET_MASK(next_state, NV_PFIFO_CACHE1_DMA_STATE_METHOD, method >> 2);
-                }
-                SET_MASK(next_state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_COUNT, --count);
-                *state = next_state;
-                regs[NV_PFIFO_CACHE1_DMA_DCOUNT]++;
-                regs[NV_PFIFO_CACHE1_STATUS] |= NV_PFIFO_CACHE1_STATUS_LOW_MARK;
-                WriteRelease((volatile LONG *)&regs[NV_PFIFO_CACHE1_DMA_GET], (LONG)next);
-                if (d->pgraph.waiting_for_nop)
-                    return;
-                if (!count || next == (uint32_t)ReadAcquire((volatile LONG *)&regs[NV_PFIFO_CACHE1_DMA_PUT]))
-                    break;
-                get = next;
-                if ((get & 3) || (hwaddr)get + 4 > dma_extent)
-                    fifo_stop(d, "DMA read outside mapped data", get);
-                word = ldl_le_p(dma + get);
-                next = get + 4;
-            } while (true);
+                    if (!consume_method_packet(d, dma, dma_extent, word, next,
+                            count, method, subchannel, true, METHOD_PACKET_FORMAT)) return;
+                } else if (!consume_method_packet(d, dma, dma_extent, word, next,
+                               count, method, subchannel, false, METHOD_PACKET_INLINE)) return;
+            } else if (d->pfifo.method_consumer == nv2a_pb_exec_method) {
+                /* The device lock excludes MMIO context edits within this
+                 * packet. A resumed fragment republishes its first word. */
+                if (!consume_method_packet(d, dma, dma_extent, word, next,
+                        count, method, subchannel, increment, METHOD_PACKET_CURRENT_CONTEXT)) return;
+            } else if (!consume_method_packet(d, dma, dma_extent, word, next,
+                           count, method, subchannel, increment, METHOD_PACKET_GENERAL)) return;
             continue;
+        } else if ((word & 0xA0030003u) == 0) {
+            /* Both ordinary method headers share these zero bits. */
+            regs[NV_PFIFO_CACHE1_DMA_RSVD_SHADOW] = word;
+            SET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD, (word & 0x1FFF) >> 2);
+            SET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_SUBCHANNEL, (word >> 13) & 7);
+            SET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_COUNT, (word >> 18) & 0x7FF);
+            SET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_TYPE, word >> 30);
+            regs[NV_PFIFO_CACHE1_DMA_DCOUNT] = 0;
         } else {
             if (word == NV2A_NATIVE_CONSTANT_RANGE) {
                 if (!consume_native_constants(d,dma,dma_extent,get)) return;
@@ -483,13 +585,6 @@ void nv2a_fifo_run(NV2AState *d)
                     fifo_stop(d, "DMA RETURN without CALL", word);
                 next = *subroutine & 0xFFFFFFFC;
                 *subroutine &= ~NV_PFIFO_CACHE1_DMA_SUBROUTINE_STATE;
-            } else if ((word & 0xE0030003u) == 0 ||
-                       (word & 0xE0030003u) == 0x40000000u) {
-                SET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD, (word & 0x1FFF) >> 2);
-                SET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_SUBCHANNEL, (word >> 13) & 7);
-                SET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_COUNT, (word >> 18) & 0x7FF);
-                SET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_TYPE, word >> 30);
-                regs[NV_PFIFO_CACHE1_DMA_DCOUNT] = 0;
             } else {
                 fifo_stop(d, "reserved DMA command", word);
             }

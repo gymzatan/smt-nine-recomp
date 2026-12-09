@@ -9,6 +9,7 @@
 #include "nv2a_state.h"
 #include "kernel/xbox_memory_layout.h"
 #include <stdio.h>
+#include <string.h>
 
 /* NV2A MMIO base in Xbox VA space */
 #define NV2A_MMIO_BASE  0xFD000000u
@@ -19,7 +20,21 @@
 
 /* Some original driver paths address USER registers and ordinary RAM through
  * the same pointer. Preserve that address-space selection, using the existing
- * handler for NV2A and the original volatile word access for mapped memory. */
+ * handler for NV2A and the original volatile access for mapped memory. */
+uint8_t nv2a_guest_read8(uint32_t address)
+{
+    if (address-NV2A_MMIO_BASE < NV2A_MMIO_SIZE)
+        return (uint8_t)nv2a_mmio_read(nv2a_get_state(),address-NV2A_MMIO_BASE,1);
+    return *(volatile uint8_t *)((uintptr_t)address+xbox_GetMemoryOffset());
+}
+void nv2a_guest_write8(uint32_t address,uint8_t value)
+{
+    if (address-NV2A_MMIO_BASE < NV2A_MMIO_SIZE) {
+        nv2a_mmio_write(nv2a_get_state(),address-NV2A_MMIO_BASE,value,1);
+        return;
+    }
+    *(volatile uint8_t *)((uintptr_t)address+xbox_GetMemoryOffset())=value;
+}
 uint32_t nv2a_guest_read32(uint32_t address)
 {
     if (address-NV2A_MMIO_BASE < NV2A_MMIO_SIZE)
@@ -101,11 +116,11 @@ static uint64_t *ctx_reg64(PCONTEXT ctx, int reg)
  * ============================================================ */
 
 /* Decode ModRM + optional SIB + displacement, return instruction length */
-static int decode_modrm_len(const uint8_t *ip, int has_rex_b)
+static int decode_modrm_len(const uint8_t *ip)
 {
     uint8_t modrm = *ip;
     int mod = (modrm >> 6) & 3;
-    int rm = (modrm & 7) | (has_rex_b ? 8 : 0);
+    int rm = modrm & 7;
     int len = 1; /* modrm byte */
 
     if (mod == 3) {
@@ -114,13 +129,14 @@ static int decode_modrm_len(const uint8_t *ip, int has_rex_b)
     }
 
     /* Check for SIB byte */
-    if ((rm & 7) == 4) {
+    if (rm == 4) {
         len++; /* SIB byte */
+        rm = ip[1] & 7;
     }
 
     /* Displacement */
     if (mod == 0) {
-        if ((rm & 7) == 5) len += 4; /* disp32 (RIP-relative or [disp32]) */
+        if (rm == 5) len += 4; /* disp32 (RIP-relative or no base) */
     } else if (mod == 1) {
         len += 1; /* disp8 */
     } else if (mod == 2) {
@@ -128,6 +144,16 @@ static int decode_modrm_len(const uint8_t *ip, int has_rex_b)
     }
 
     return len;
+}
+
+static uint32_t mmio_result_flags(uint64_t result, uint64_t sign)
+{
+    unsigned low = (uint8_t)result;
+    low ^= low >> 4;
+    uint32_t flags = ((0x9669u >> (low & 0xFu)) & 1u) << 2;
+    if (!result) flags |= 0x40u;
+    if (result & sign) flags |= 0x80u;
+    return flags;
 }
 
 /*
@@ -166,7 +192,6 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
 
     int rex_w = has_rex && (rex & 0x08); /* 64-bit operand */
     int rex_r = has_rex && (rex & 0x04); /* extends ModRM reg */
-    int rex_b = has_rex && (rex & 0x01); /* extends ModRM r/m */
 
     const uint8_t *opcode = ip + prefix_len;
     int access_size = 4; /* default 32-bit */
@@ -176,7 +201,7 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
     /* ── MOV r/m, r (write: 88/89) ── */
     if (opcode[0] == 0x89 || opcode[0] == 0x88) {
         if (opcode[0] == 0x88) access_size = 1;
-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+        int modrm_len = decode_modrm_len(opcode + 1);
         int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
         uint64_t val = *ctx_reg64(ctx, reg);
 
@@ -194,7 +219,7 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
     /* ── MOV r, r/m (read: 8A/8B) ── */
     if (opcode[0] == 0x8B || opcode[0] == 0x8A) {
         if (opcode[0] == 0x8A) access_size = 1;
-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+        int modrm_len = decode_modrm_len(opcode + 1);
         int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
         uint64_t val = read(device, mmio_offset, access_size);
 
@@ -216,7 +241,7 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
 
     /* ── MOV r/m32, imm32 (C7 /0) ── */
     if (opcode[0] == 0xC7) {
-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+        int modrm_len = decode_modrm_len(opcode + 1);
         /* immediate follows modrm+sib+disp */
         const uint8_t *imm_ptr = opcode + 1 + modrm_len;
         int imm_len = has_66 ? 2 : 4;
@@ -232,7 +257,7 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
     /* ── MOV r/m8, imm8 (C6 /0) ── */
     if (opcode[0] == 0xC6) {
         access_size = 1;
-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+        int modrm_len = decode_modrm_len(opcode + 1);
         uint8_t imm = *(opcode + 1 + modrm_len);
 
         write(device, mmio_offset, imm, 1);
@@ -243,7 +268,7 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
 
     /* MOVZX/MOVSX from the same original byte register read. */
     if (opcode[0] == 0x0F && (opcode[1] == 0xB6 || opcode[1] == 0xBE)) {
-        int modrm_len = decode_modrm_len(opcode + 2, rex_b);
+        int modrm_len = decode_modrm_len(opcode + 2);
         int reg = ((opcode[2] >> 3) & 7) | (rex_r ? 8 : 0);
         uint64_t val = read(device, mmio_offset, 1) & 0xFF;
 
@@ -262,7 +287,7 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
 
     /* ── MOVZX r32, r/m16 (0F B7) ── */
     if (opcode[0] == 0x0F && opcode[1] == 0xB7) {
-        int modrm_len = decode_modrm_len(opcode + 2, rex_b);
+        int modrm_len = decode_modrm_len(opcode + 2);
         int reg = ((opcode[2] >> 3) & 7) | (rex_r ? 8 : 0);
         uint64_t val = read(device, mmio_offset, 2) & 0xFFFF;
 
@@ -274,75 +299,52 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
         return true;
     }
 
-    /* ── TEST r/m, r (84/85) - reads memory for flag comparison ── */
-    if (opcode[0] == 0x85 || opcode[0] == 0x84) {
-        if (opcode[0] == 0x84) access_size = 1;
-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
-        int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
-        uint64_t mem_val = read(device, mmio_offset, access_size);
-        uint64_t reg_val = *ctx_reg64(ctx, reg);
-
-        if (access_size == 1) { mem_val &= 0xFF; reg_val &= 0xFF; }
-        else if (access_size == 2) { mem_val &= 0xFFFF; reg_val &= 0xFFFF; }
-        else if (access_size == 4) { mem_val &= 0xFFFFFFFF; reg_val &= 0xFFFFFFFF; }
-
-        uint64_t result = mem_val & reg_val;
-
-        /* Update flags: ZF, SF, PF; clear OF, CF */
-        ctx->EFlags &= ~(0x0001 | 0x0040 | 0x0080 | 0x0800); /* CF, ZF, SF, OF */
-        if (result == 0) ctx->EFlags |= 0x0040; /* ZF */
-        if (result & (1ULL << (access_size * 8 - 1))) ctx->EFlags |= 0x0080; /* SF */
-
-        ctx->Rip += prefix_len + 1 + modrm_len;
-        g_mmio_read_count++;
-        return true;
-    }
-
-    /* ── CMP r/m, r (38/39) or CMP r, r/m (3A/3B) ── */
-    if (opcode[0] == 0x39 || opcode[0] == 0x38) {
-        if (opcode[0] == 0x38) access_size = 1;
-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
-        int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
-        uint64_t mem_val = read(device, mmio_offset, access_size);
-        uint64_t reg_val = *ctx_reg64(ctx, reg);
-
-        if (access_size <= 4) {
-            mem_val &= (1ULL << (access_size * 8)) - 1;
-            reg_val &= (1ULL << (access_size * 8)) - 1;
+    /* The native driver also tests device registers against immediates. */
+    const uint8_t op = opcode[0];
+    bool test_imm = (op == 0xF6 || op == 0xF7) && (opcode[1] & 0x38) == 0;
+    bool cmp_imm = (op == 0x80 || op == 0x81 || op == 0x83) &&
+                   (opcode[1] & 0x38) == 0x38;
+    bool test_reg = op == 0x84 || op == 0x85;
+    bool cmp_reg = op >= 0x38 && op <= 0x3B;
+    if ((test_imm || cmp_imm || test_reg || cmp_reg) &&
+        !is_write && (opcode[1] & 0xC0) != 0xC0) {
+        if (op == 0xF6 || op == 0x80 || op == 0x84 || op == 0x38 || op == 0x3A)
+            access_size = 1;
+        int modrm_len = decode_modrm_len(opcode + 1);
+        int imm_len = 0;
+        uint64_t operand = 0;
+        if (test_imm || cmp_imm) {
+            const uint8_t *immediate = opcode + 1 + modrm_len;
+            imm_len = op == 0x83 ? 1 : (access_size < 4 ? access_size : 4);
+            memcpy(&operand, immediate, (size_t)imm_len);
+            if (op == 0x83) operand = (uint64_t)(int64_t)(int8_t)operand;
+            else if (access_size == 8) operand = (uint64_t)(int64_t)(int32_t)operand;
+        } else {
+            int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
+            if (access_size == 1 && !has_rex && reg >= 4)
+                operand = *ctx_reg64(ctx, reg - 4) >> 8; /* AH through BH */
+            else
+                operand = *ctx_reg64(ctx, reg);
         }
 
-        /* CMP r/m, r: compute r/m - r */
-        uint64_t result = mem_val - reg_val;
-        ctx->EFlags &= ~(0x0001 | 0x0040 | 0x0080 | 0x0800); /* CF, ZF, SF, OF */
-        if (result == 0) ctx->EFlags |= 0x0040; /* ZF */
-        if (mem_val < reg_val) ctx->EFlags |= 0x0001; /* CF */
-        if (result & (1ULL << (access_size * 8 - 1))) ctx->EFlags |= 0x0080; /* SF */
-
-        ctx->Rip += prefix_len + 1 + modrm_len;
-        g_mmio_read_count++;
-        return true;
-    }
-
-    if (opcode[0] == 0x3B || opcode[0] == 0x3A) {
-        if (opcode[0] == 0x3A) access_size = 1;
-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
-        int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
-        uint64_t mem_val = read(device, mmio_offset, access_size);
-        uint64_t reg_val = *ctx_reg64(ctx, reg);
-
-        if (access_size <= 4) {
-            mem_val &= (1ULL << (access_size * 8)) - 1;
-            reg_val &= (1ULL << (access_size * 8)) - 1;
+        uint64_t sign = 1ULL << (access_size * 8 - 1);
+        uint64_t mask = sign | (sign - 1);
+        uint64_t value = read(device, mmio_offset, access_size) & mask;
+        if (test_imm || test_reg) {
+            /* AF is undefined after TEST. Leave its previous value intact. */
+            ctx->EFlags = (ctx->EFlags & ~0x8C5u) | mmio_result_flags(value & operand, sign);
+        } else {
+            bool reversed = cmp_reg && (op & 2);
+            uint64_t left = reversed ? operand & mask : value;
+            uint64_t right = reversed ? value : operand & mask;
+            uint64_t diff = (left - right) & mask;
+            uint32_t flags = mmio_result_flags(diff, sign);
+            if (left < right) flags |= 0x1u;
+            if ((left ^ right ^ diff) & 0x10u) flags |= 0x10u;
+            if ((left ^ right) & (left ^ diff) & sign) flags |= 0x800u;
+            ctx->EFlags = (ctx->EFlags & ~0x8D5u) | flags;
         }
-
-        /* CMP r, r/m: compute r - r/m */
-        uint64_t result = reg_val - mem_val;
-        ctx->EFlags &= ~(0x0001 | 0x0040 | 0x0080 | 0x0800);
-        if (result == 0) ctx->EFlags |= 0x0040;
-        if (reg_val < mem_val) ctx->EFlags |= 0x0001;
-        if (result & (1ULL << (access_size * 8 - 1))) ctx->EFlags |= 0x0080;
-
-        ctx->Rip += prefix_len + 1 + modrm_len;
+        ctx->Rip += prefix_len + 1 + modrm_len + imm_len;
         g_mmio_read_count++;
         return true;
     }
@@ -350,7 +352,7 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
     /* ── OR r/m, r (08/09) - read-modify-write ── */
     if (opcode[0] == 0x09 || opcode[0] == 0x08) {
         if (opcode[0] == 0x08) access_size = 1;
-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+        int modrm_len = decode_modrm_len(opcode + 1);
         int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
         uint64_t mem_val = read(device, mmio_offset, access_size);
         uint64_t reg_val = *ctx_reg64(ctx, reg);
@@ -365,7 +367,7 @@ bool xbox_mmio_decode(PCONTEXT ctx, uint32_t mmio_offset, int is_write,
     /* ── AND r/m, r (20/21) ── */
     if (opcode[0] == 0x21 || opcode[0] == 0x20) {
         if (opcode[0] == 0x20) access_size = 1;
-        int modrm_len = decode_modrm_len(opcode + 1, rex_b);
+        int modrm_len = decode_modrm_len(opcode + 1);
         int reg = ((opcode[1] >> 3) & 7) | (rex_r ? 8 : 0);
         uint64_t mem_val = read(device, mmio_offset, access_size);
         uint64_t reg_val = *ctx_reg64(ctx, reg);

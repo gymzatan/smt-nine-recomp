@@ -13,10 +13,13 @@
  */
 
 #include "kernel.h"
+#include "gpu_irq_retry.h"
 #include "xbox_memory_layout.h"   /* RECOMP_TLS, g_fs_base */
 #include "../nv2a/nv2a_state.h"
 #include <stdio.h>
 #include <stdlib.h>
+/* Optional renderer-owned cache publication; independent kernel users leave it empty. */
+void (*xbox_GraphicsCacheSave)(void);
 #if defined(_WIN32)
 #include <intrin.h>
 #endif
@@ -40,6 +43,13 @@
  * allows code that checks IRQL to function correctly.
  * ============================================================================ */
 
+PVOID volatile xbox_GpuIrqRetry;
+static __forceinline void gpu_irq_unmask_notify(void)
+{
+    void (*retry)(void) = (void (*)(void))ReadPointerAcquire(&xbox_GpuIrqRetry);
+    if (retry) retry();
+}
+
 static XBOX_THREAD_LOCAL KIRQL g_current_irql = PASSIVE_LEVEL;
 
 /* The current IRQL, where guest code reads it: KPCR.Irql, fs:[0x24].
@@ -56,11 +66,11 @@ extern RECOMP_TLS uint32_t g_fs_base;
  * guest memory on its behalf uses the same one. */
 extern ptrdiff_t g_xbox_mem_offset;
 
-static void irql_publish(void)
+static __forceinline void irql_publish(KIRQL level)
 {
     if (g_fs_base)
         *(volatile uint8_t *)((uintptr_t)g_xbox_mem_offset + g_fs_base
-                              + 0x24) = (uint8_t)g_current_irql;
+                              + 0x24) = (uint8_t)level;
 }
 
 /* How many threads are holding IRQL at or above DISPATCH_LEVEL.
@@ -75,8 +85,21 @@ static void irql_publish(void)
  * on a garbage pointer, far from the code that dropped it.
  *
  * A count rather than a flag, because several threads can be raised at once
- * and the last one out is what re-opens the gate. */
-static volatile LONG g_irql_raised_count = 0;
+ * and the last one out is what re-opens the gate.
+ *
+ * One aligned value publishes the raised depth in its low 32 bits and the
+ * cumulative boundary transitions in its high 32 bits. The low word counts
+ * live host owners. Each owner raises once before it can lower, so lowering
+ * always carries into the high word and raising cannot wrap the low word. */
+__declspec(align(8)) static volatile LONG64 g_irql_counts = 0;
+
+/* Return this transition's depth for tracing, even if another thread updates it. */
+static LONG irql_counts_transition(int raised)
+{
+    const uint64_t delta = raised ? UINT64_C(0x100000001) : UINT32_MAX;
+    const uint64_t before = (uint64_t)InterlockedExchangeAdd64(&g_irql_counts, (LONG64)delta);
+    return (LONG)(uint32_t)(before + delta);
+}
 
 /* CPU IF is independent of IRQL. Host guest threads retain their own flag;
  * the device gate remains closed while any of them masks the processor.
@@ -102,7 +125,7 @@ KIRQL xbox_CurrentIrql(void) { return g_current_irql; }
 void xbox_IrqlBindThreadPcr(uint32_t pcr)
 {
     g_fs_base = pcr;
-    irql_publish();
+    irql_publish(g_current_irql);
 }
 
 void xbox_CpuSti(void)
@@ -117,7 +140,7 @@ void xbox_CpuCompleteStiShadow(void)
 {
     if (g_cpu_sti_shadow) {
         g_cpu_sti_shadow = 0;
-        InterlockedDecrement(&g_cpu_irq_mask_count);
+        if (InterlockedDecrement(&g_cpu_irq_mask_count) == 0) gpu_irq_unmask_notify();
     }
 }
 
@@ -138,7 +161,7 @@ void xbox_CpuLeaveInterrupt(int saved)
     g_cpu_if = restored_if;
     g_cpu_sti_shadow = restored_shadow;
     if (blocked && !restored_blocked)
-        InterlockedDecrement(&g_cpu_irq_mask_count);
+        if (InterlockedDecrement(&g_cpu_irq_mask_count) == 0) gpu_irq_unmask_notify();
 }
 
 /* Non-zero while any thread is at or above DISPATCH_LEVEL. Device models call
@@ -146,7 +169,7 @@ void xbox_CpuLeaveInterrupt(int saved)
  * so a deferred interrupt is delivered on the next poll rather than lost. */
 int xbox_IrqlBlocksInterrupts(void)
 {
-    return ReadAcquire(&g_irql_raised_count) != 0 ||
+    return (LONG)(uint32_t)(uint64_t)ReadAcquire64(&g_irql_counts) != 0 ||
            ReadAcquire(&g_cpu_irq_mask_count) != 0;
 }
 
@@ -155,7 +178,7 @@ int xbox_IrqlBlocksInterrupts(void)
  * where a yes/no cannot. */
 int xbox_IrqlRaisedCount(void)
 {
-    return (int)ReadAcquire(&g_irql_raised_count);
+    return (int)(LONG)(uint32_t)(uint64_t)ReadAcquire64(&g_irql_counts);
 }
 
 static int  s_trace = -1;
@@ -168,11 +191,9 @@ static volatile LONG s_traced = 0;
  * count that stops moving says the first; one that races says the second.
  * That distinction is the whole difference between "the title is busy" and
  * "no device will ever get an interrupt again". */
-static volatile LONG s_transitions = 0;
-
 int xbox_IrqlTransitions(void)
 {
-    return (int)InterlockedCompareExchange(&s_transitions, 0, 0);
+    return (int)(uint32_t)((uint64_t)ReadAcquire64(&g_irql_counts) >> 32);
 }
 
 /* Which threads are holding the boundary up, and where they raised.
@@ -236,18 +257,16 @@ void xbox_IrqlDumpHolders(void)
     fflush(stderr);
 }
 
-static void irql_track(KIRQL old_level, KIRQL new_level, void *ra)
+static int irql_track(KIRQL old_level, KIRQL new_level, void *ra)
 {
     int was = (old_level >= DISPATCH_LEVEL);
     int now = (new_level >= DISPATCH_LEVEL);
     LONG d;
 
     if (now == was)
-        return;
+        return 0;
 
-    d = now ? InterlockedIncrement(&g_irql_raised_count)
-            : InterlockedDecrement(&g_irql_raised_count);
-    InterlockedIncrement(&s_transitions);
+    d = irql_counts_transition(now);
     if (now)
         irql_holder_add(ra);
     else
@@ -265,6 +284,7 @@ static void irql_track(KIRQL old_level, KIRQL new_level, void *ra)
                 now ? "raise" : "lower", old_level, new_level, (long)d);
         fflush(stderr);
     }
+    return !now && d == 0;
 }
 
 /* Bracket a host-delivered ISR or DPC.
@@ -282,9 +302,10 @@ int xbox_IrqlEnterInterrupt(int level)
 {
     int saved = (int)g_current_irql;
     if (g_current_irql != (KIRQL)level) {
-        irql_track(g_current_irql, (KIRQL)level, IRQL_CALLER());
+        int opened = irql_track(g_current_irql, (KIRQL)level, IRQL_CALLER());
         g_current_irql = (KIRQL)level;
-        irql_publish();
+        irql_publish((KIRQL)level);
+        if (opened) gpu_irq_unmask_notify();
     }
     return saved;
 }
@@ -292,9 +313,10 @@ int xbox_IrqlEnterInterrupt(int level)
 void xbox_IrqlLeaveInterrupt(int saved)
 {
     if (g_current_irql != (KIRQL)saved) {
-        irql_track(g_current_irql, (KIRQL)saved, IRQL_CALLER());
+        int opened = irql_track(g_current_irql, (KIRQL)saved, IRQL_CALLER());
         g_current_irql = (KIRQL)saved;
-        irql_publish();
+        irql_publish((KIRQL)saved);
+        if (opened) gpu_irq_unmask_notify();
     }
 }
 
@@ -312,9 +334,10 @@ KIRQL __fastcall xbox_KfRaiseIrql(KIRQL NewIrql)
             old, NewIrql);
     }
 
-    irql_track(old, NewIrql, IRQL_CALLER());
+    int opened = irql_track(old, NewIrql, IRQL_CALLER());
     g_current_irql = NewIrql;
-    irql_publish();
+    irql_publish(NewIrql);
+    if (opened) gpu_irq_unmask_notify();
     return old;
 }
 
@@ -349,9 +372,10 @@ VOID __fastcall xbox_KfLowerIrql(KIRQL NewIrql)
             g_current_irql, NewIrql);
     }
 
-    irql_track(g_current_irql, NewIrql, IRQL_CALLER());
+    int opened = irql_track(g_current_irql, NewIrql, IRQL_CALLER());
     g_current_irql = NewIrql;
-    irql_publish();
+    irql_publish(NewIrql);
+    if (opened) gpu_irq_unmask_notify();
 }
 
 /*
@@ -361,9 +385,10 @@ KIRQL __stdcall xbox_KeRaiseIrqlToDpcLevel(void)
 {
     KIRQL old = g_current_irql;
 
-    irql_track(old, DISPATCH_LEVEL, IRQL_CALLER());
+    int opened = irql_track(old, DISPATCH_LEVEL, IRQL_CALLER());
     g_current_irql = DISPATCH_LEVEL;
-    irql_publish();
+    irql_publish(DISPATCH_LEVEL);
+    if (opened) gpu_irq_unmask_notify();
     return old;
 }
 
@@ -681,6 +706,7 @@ VOID __stdcall xbox_HalReturnToFirmware(ULONG Routine)
     /* stderr too: the kernel log file is rewritten on every run, so a title
      * that ends itself otherwise leaves no trace in the run's own log. */
     fprintf(stderr, "[EXIT] HalReturnToFirmware routine=%u\n", (unsigned)Routine);
+    if(xbox_GraphicsCacheSave)xbox_GraphicsCacheSave();
     ExitProcess(0);
 }
 
@@ -688,6 +714,7 @@ VOID __stdcall xbox_HalInitiateShutdown(void)
 {
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_HAL, "HalInitiateShutdown (exiting)");
     fprintf(stderr, "[EXIT] HalInitiateShutdown\n");
+    if(xbox_GraphicsCacheSave)xbox_GraphicsCacheSave();
     ExitProcess(0);
 }
 

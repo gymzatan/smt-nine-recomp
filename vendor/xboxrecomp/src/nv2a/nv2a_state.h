@@ -105,7 +105,7 @@ typedef struct NV2AState {
     /*< public >*/
 
     qemu_irq irq;
-    bool exiting;
+    volatile BOOLEAN exiting;
     bool irq_in_service;
 
     VGACommonState vga;
@@ -132,7 +132,7 @@ typedef struct NV2AState {
         uint32_t regs[0x2000];
         QemuMutex lock;
         QemuThread thread;
-        QemuCond fifo_cond;
+        size_t idle_waiters;  /* Host waiters, protected by pfifo.lock. */
         QemuCond fifo_idle_cond;
         volatile LONG fifo_kick;
         bool halt;
@@ -204,6 +204,8 @@ extern const NV2ABlockInfo blocktable[NV_NUM_BLOCKS];
  * ============================================================ */
 
 void nv2a_update_irq(NV2AState *d);
+bool nv2a_irq_pending(NV2AState *d);
+void nv2a_set_irq_wake(NV2AState *d, void (*notify)(void *, int), void *opaque);
 
 /* Register block log helpers (no-op stubs since trace is disabled) */
 static inline
@@ -242,13 +244,24 @@ void nv2a_stub_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 /* DMA helpers */
 DMAObject nv_dma_load(NV2AState *d, hwaddr dma_obj_address);
 void *nv_dma_map(NV2AState *d, hwaddr dma_obj_address, hwaddr *len);
+hwaddr nv_dma_span_offset(NV2AState *d, hwaddr instance, hwaddr offset, hwaddr bytes);
+hwaddr nv_dma_byte_offset(NV2AState *d, hwaddr instance, hwaddr offset);
 void *nv_dma_span(NV2AState *d, hwaddr instance, hwaddr offset, hwaddr bytes);
 uint64_t ptimer_get_clock(NV2AState *d);
 void nv2a_vblank_tick(NV2AState *d);
 
 /* PGRAPH method dispatch (from push buffer commands) */
+/* For native FIFO packets after verifying the Kelvin class and renderer. */
+void pgraph_native_program_load(NV2AState *d, uint32_t param);
+void pgraph_native_constant_load(NV2AState *d, uint32_t param);
+void nv2a_pb_exec_vertex_load(bool program, uint32_t param);
+
 void pgraph_method(NV2AState *d, uint32_t subchannel,
                    uint32_t method, uint32_t param);
+/* FIFO packet continuation under the same device lock. The first method
+ * has already published this subchannel; object binds still publish anew. */
+void pgraph_method_in_published_context(NV2AState *d, uint32_t subchannel,
+                                        uint32_t method, uint32_t param);
 
 /* ============================================================
  * Public API
@@ -263,6 +276,8 @@ uint64_t nv2a_mmio_read(NV2AState *d, hwaddr addr, unsigned int size);
 void nv2a_mmio_write(NV2AState *d, hwaddr addr, uint64_t val, unsigned int size);
 
 /* Get the global NV2A state instance */
+/* The Win64 scheduler observes this same standalone GPU instance. */
+extern NV2AState *g_nv2a;
 NV2AState *nv2a_get_state(void);
 int nv2a_save_checkpoint(FILE *);
 void *nv2a_prepare_checkpoint(FILE *);
@@ -287,7 +302,7 @@ enum Nv2aFifoWake {
     NV2A_FIFO_PROGRESS_PENDING=4
 };
 void nv2a_fifo_kick(NV2AState *d);
-void nv2a_fifo_request_progress(NV2AState *d);
+void nv2a_fifo_wake_worker(void);
 int nv2a_fifo_start(NV2AState *d, int threaded);
 void nv2a_fifo_wait_idle(NV2AState *d);
 void nv2a_fifo_stop(NV2AState *d);

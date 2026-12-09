@@ -363,10 +363,20 @@ int d3d8_dxt_decode_block_rect(const uint8_t *block, uint32_t fmt,
             uint32_t a0 = b[0], a1 = b[1];
             for (i = 0; i < 6; i++) alpha_bits |= (uint64_t)b[2 + i] << (8 * i);
             a[0] = a0; a[1] = a1;
-            if (a0 > a1)
-                for (i = 1; i < 7; i++) a[i + 1] = ((7 - i) * a0 + i * a1) / 7;
-            else {
-                for (i = 1; i < 5; i++) a[i + 1] = ((5 - i) * a0 + i * a1) / 5;
+            /* Walk each palette from its smaller interpolated value. */
+            if (a0 > a1) {
+                uint32_t blend = a0 + 6 * a1;
+                uint32_t step = a0 - a1;
+                for (i = 7; i >= 2; --i, blend += step)
+                    a[i] = blend / 7;
+            } else {
+                /* Selectors 2 through 5 have unequal upper bits. */
+                if (((alpha_bits >> 1) ^ (alpha_bits >> 2)) & 0x249249249249ull) {
+                    uint32_t blend = 4 * a0 + a1;
+                    uint32_t step = a1 - a0;
+                    for (i = 2; i < 6; ++i, blend += step)
+                        a[i] = blend / 5;
+                }
                 a[6] = 0; a[7] = 255;
             }
         }
@@ -404,6 +414,16 @@ int d3d8_dxt_decode_block_rect(const uint8_t *block, uint32_t fmt,
         c[2] = (c[0] & c[1]) + (((c[0] ^ c[1]) & 0xFEFEFEFEu) >> 1);
         c[3] = 0;
     }
+    int varying_dxt5_alpha = fmt == 0x0F;
+    if (varying_dxt5_alpha) {
+        uint32_t selector = (uint32_t)alpha_bits & 7u;
+        if (alpha_bits == selector * 0x249249249249ull) {
+            uint32_t alpha = a[selector] << 24;
+            for (i = 0; i < 4; ++i)
+                c[i] |= alpha;
+            varying_dxt5_alpha = 0;
+        }
+    }
     for (uint32_t y = 0; y < rows; y++) {
         uint8_t *row = (uint8_t *)pixels + y * pitch;
         uint32_t row_colors = color_bits;
@@ -416,7 +436,7 @@ int d3d8_dxt_decode_block_rect(const uint8_t *block, uint32_t fmt,
                 uint32_t nib = block[texel >> 1];
                 uint32_t alpha = d3d8_expand_channel((texel & 1u) ? (nib >> 4) : (nib & 0x0Fu), 4);
                 pixel |= alpha << 24;
-            } else if (fmt == 0x0F) {
+            } else if (varying_dxt5_alpha) {
                 pixel |= a[row_alpha & 7u] << 24;
                 row_alpha >>= 3;
             }

@@ -56,6 +56,7 @@ static inline void recomp_cont_site_inline(RecompContFrame *frame, uint64_t site
 }
 int recomp_cont_active(void);
 int recomp_cont_recovering(uint32_t function);
+int recomp_cont_restore_pending(void);
 int recomp_cont_snapshot_ready(void);
 uint32_t recomp_cont_root_function(void);
 RecompContFrame *recomp_cont_current(void);
@@ -72,6 +73,8 @@ int recomp_cont_load(FILE *);
 int recomp_cont_validate(FILE *, uint32_t *root_function, uint64_t *leaf_site);
 RecompContFrame *recomp_cont_transfer_owner(uint32_t frame_ebp);
 void recomp_cont_prepare_transfer(uint32_t frame_ebp, uint32_t target);
+void recomp_cont_prepare_jump_transfer(RecompContFrame *owner, uint32_t buffer);
+void xbox_ContinueGuestJump(RecompContFrame *owner, uint32_t buffer);
 void xbox_ExceptionContinue(uint32_t target, uint32_t frame_ebp);
 void recomp_cont_discard_root(void);
 #endif

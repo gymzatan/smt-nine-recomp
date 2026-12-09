@@ -178,6 +178,8 @@ static DmaPageIdentity g_dma_pages[16384];
  * reading the index so they can only see complete allocation batches. */
 static ULONG g_dma_page_count;
 static uint16_t g_dma_slot_by_physical_page[XBOX_CONTIG_SIZE / 4096u];
+/* Guest-side lookups and index rebuilds hold the existing DMA page lock. */
+static uint16_t g_dma_slot_by_guest_page[(UINT32_MAX >> 12) + 1u];
 
 static inline uint16_t dma_read_slot(const uint16_t *slot)
 {
@@ -222,10 +224,14 @@ void xbox_ApplyDmaPageIdentities(void *opaque) {
     DmaPageCheckpoint *saved=opaque;
     AcquireSRWLockExclusive(&g_dma_page_lock);
     /* The checkpoint controller holds the device and guest CPU gates. */
+    for (unsigned i = 0; i < g_dma_page_count; ++i)
+        g_dma_slot_by_guest_page[g_dma_pages[i].guest >> 12] = 0;
     memcpy(g_dma_pages,saved->pages,saved->count*sizeof g_dma_pages[0]);
     memset(g_dma_slot_by_physical_page, 0, sizeof g_dma_slot_by_physical_page);
-    for (unsigned i = 0; i < saved->count; ++i)
+    for (unsigned i = 0; i < saved->count; ++i) {
+        g_dma_slot_by_guest_page[g_dma_pages[i].guest >> 12] = (uint16_t)(i + 1);
         g_dma_slot_by_physical_page[g_dma_pages[i].physical / 4096u] = (uint16_t)(i + 1);
+    }
     WriteRelease((volatile LONG *)&g_dma_page_count, (LONG)saved->count);
     ReleaseSRWLockExclusive(&g_dma_page_lock);
 }
@@ -244,12 +250,12 @@ ULONG_PTR __stdcall xbox_MmGetPhysicalAddress(PVOID BaseAddress)
         exit(5);
     }
     AcquireSRWLockExclusive(&g_dma_page_lock);
-    for (i = 0; i < g_dma_page_count; ++i)
-        if (g_dma_pages[i].guest == page) {
-            physical = g_dma_pages[i].physical;
-            ReleaseSRWLockExclusive(&g_dma_page_lock);
-            return physical + (va & 4095u);
-        }
+    uint16_t guest_slot = g_dma_slot_by_guest_page[page >> 12];
+    if (guest_slot) {
+        physical = g_dma_pages[guest_slot - 1].physical;
+        ReleaseSRWLockExclusive(&g_dma_page_lock);
+        return physical + (va & 4095u);
+    }
     /* Only a new identity needs the heap span. Heap lookup never enters DMA. */
     remaining = xbox_HeapBlockSize(va);
     pages = remaining ? (uint32_t)(((uint64_t)(va & 4095u) + remaining + 4095) / 4096) : 1;
@@ -270,6 +276,7 @@ ULONG_PTR __stdcall xbox_MmGetPhysicalAddress(PVOID BaseAddress)
         DmaPageIdentity *identity = &g_dma_pages[end++];
         identity->guest = page + i * 4096u;
         identity->physical = physical + i * 4096u;
+        g_dma_slot_by_guest_page[identity->guest >> 12] = (uint16_t)end;
         uint16_t *slot = &g_dma_slot_by_physical_page[identity->physical / 4096u];
         /* Preserve the original first match if a physical page is registered twice. */
         if (!*slot)
@@ -315,7 +322,7 @@ ULONG __stdcall xbox_MmQueryAddressProtect(PVOID VirtualAddress)
     MEMORY_BASIC_INFORMATION mbi;
     if (VirtualQuery(VirtualAddress, &mbi, sizeof(mbi))) {
         /* Return the Xbox-equivalent protection */
-        return mbi.Protect;
+        return xbox_NativeCodeGuestProtection(VirtualAddress, mbi.Protect);
     }
     return PAGE_NOACCESS;
 }
@@ -326,7 +333,8 @@ VOID __stdcall xbox_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, 
 #if defined(_WIN32)
     int gpu_write=nv2a_pb_host_write_begin(BaseAddress,NumberOfBytes);
 #endif
-    VirtualProtect(BaseAddress, NumberOfBytes, xbox_protect_to_win32(NewProtect), &old_protect);
+    xbox_RetireNativeCodeRange(BaseAddress, NumberOfBytes);
+    xbox_ProtectGuestMemory(BaseAddress, NumberOfBytes, xbox_protect_to_win32(NewProtect), &old_protect);
 #if defined(_WIN32)
     nv2a_pb_host_write_end(gpu_write);
 #endif
@@ -336,7 +344,7 @@ VOID __stdcall xbox_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, 
 ULONG __stdcall xbox_MmQueryAllocationSize(PVOID BaseAddress)
 {
     MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(BaseAddress, &mbi, sizeof(mbi))) {
+    if (xbox_QueryGuestMemory(BaseAddress, &mbi)) {
         return (ULONG)mbi.RegionSize;
     }
     return 0;
@@ -450,7 +458,7 @@ NTSTATUS __stdcall xbox_NtQueryVirtualMemory(
 {
     MEMORY_BASIC_INFORMATION mbi;
 
-    if (!VirtualQuery(BaseAddress, &mbi, sizeof(mbi)))
+    if (!xbox_QueryGuestMemory(BaseAddress, &mbi))
         return STATUS_INVALID_PARAMETER;
 
     /*

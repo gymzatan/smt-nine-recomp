@@ -10,6 +10,71 @@ import pytest
 def native_apu(tmp_path_factory):
     root=Path(__file__).resolve().parents[2];work=tmp_path_factory.mktemp('checkpoint_apu')
     compiler=shutil.which('cl');assert compiler, 'requires existing MSVC environment'
+    # Compile the included converter from this source tree, rather than testing
+    # whichever resampler object happens to be present in a previously built library.
+    resampler_source = '#include "' + (root/'src/apu/apu_resampler.c').as_posix() + '"\n' + r'''
+#include <assert.h>
+#include <emmintrin.h>
+void resampler_phase_contract(void) {
+    SINC_FILTER filter = {0};
+    filter.coeffs = fastest_coeffs.coeffs;
+    filter.coeff_half_len = ARRAY_LEN(fastest_coeffs.coeffs) - 2;
+    filter.index_inc = fastest_coeffs.increment;
+    filter.b_len = filter.b_end = 16384;
+    filter.b_current = 8192;
+    filter.buffer = calloc((size_t)filter.b_len + 2, sizeof(float));
+    assert(filter.buffer);
+    const increment_t increments[] = {128*4096, 128*4096-1, 127*4096, 129*4096, 96*4096+123};
+    unsigned saved = _mm_getcsr();
+    unsigned checked = 0;
+    for (unsigned input=0; input<4; input++) {
+        for (int sample=0; sample<filter.b_len+2; sample++) {
+            uint32_t bits = input==0 ? (0x3e800000u + ((unsigned)sample & 255u)*4096u) :
+                input==1 ? 0u : input==2 ? 0x80000000u :
+                (sample&3)==0 ? 0x7f800001u : (sample&3)==1 ? 0x7fc12345u :
+                (sample&3)==2 ? 0x7f800000u : 0xff800000u;
+            memcpy(&filter.buffer[sample], &bits, sizeof bits);
+        }
+        for (unsigned rounding=0; rounding<4; rounding++)
+        for (unsigned denorm=0; denorm<4; denorm++)
+        for (unsigned step=0; step<sizeof increments/sizeof *increments; step++) {
+            increment_t increment = increments[step];
+            increment_t maximum = int_to_fp(filter.coeff_half_len);
+            int quotient = maximum/increment;
+            increment_t remainder = maximum%increment;
+            increment_t phases[] = {0, increment, 1, 4095, 4096, increment/2, remainder, remainder+1};
+            for (unsigned phase=0; phase<sizeof phases/sizeof *phases; phase++) {
+                float expected[2], actual[2];
+                unsigned control = 0x1f80u | (rounding<<13) |
+                    ((denorm&1u)<<6) | ((denorm&2u)<<14);
+                _mm_setcsr(control);
+                calc_output_stereo_general(&filter, 2, increment, phases[phase], 1.0,
+                                          quotient, remainder, expected);
+                unsigned expected_flags = _mm_getcsr();
+                _mm_setcsr(control);
+                calc_output_stereo(&filter, 2, increment, phases[phase], 1.0,
+                                  quotient, remainder, actual);
+                unsigned actual_flags = _mm_getcsr();
+                assert(!memcmp(expected, actual, sizeof expected));
+                assert(expected_flags==actual_flags);
+                checked++;
+            }
+        }
+    }
+    _mm_setcsr(saved);
+    free(filter.buffer);
+    assert(checked==2560);
+    puts("STEREO_PHASE_CONTRACT 2560 PCM/MXCSR cases passed");
+}
+'''
+    (work/'resampler.c').write_text(resampler_source,encoding='utf-8')
+    samplerate=root.parents[1]/'reference/libsamplerate'
+    compiled=subprocess.run([compiler,'/nologo','/O2','/Gy','/MD','/utf-8','/c',
+        '/DENABLE_SINC_FAST_CONVERTER','/DHAVE_STDBOOL_H','/D_CRT_SECURE_NO_WARNINGS','/D_USE_MATH_DEFINES',
+        '/I'+str(samplerate/'src'),'/I'+str(samplerate/'include'),
+        str(work/'resampler.c'),'/Fo:'+str(work/'resampler.obj')],
+        cwd=work,capture_output=True,text=True,errors='replace')
+    assert compiled.returncode==0,compiled.stdout+compiled.stderr
     source=r'''
 #include "kernel/kernel_bridge.c"
 #include "apu/apu_core.c"
@@ -21,6 +86,7 @@ static float attenuation_test_pow(float x,float y) {++attenuation_test_pow_calls
 #include "apu/apu_vp.c"
 #undef powf
 #include <assert.h>
+void resampler_phase_contract(void);
 recomp_func_t recomp_lookup(uint32_t va) { (void)va;return NULL; }
 recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va;return NULL; }
 static void *physical(uint32_t address,uint32_t bytes) {
@@ -94,6 +160,24 @@ static void resampler_case(MCPXAPUState *d,const char *mode,const char *path) {
         for(unsigned i=0;i<100;i++)assert(voice_resample(d,64,pcm,32,(float)ratio)==32);
         file=fopen(path,"wb");assert(file);
         for(unsigned i=0;i<1500;i++){assert(voice_resample(d,64,pcm,32,(float)ratio)==32);assert(fwrite(pcm,sizeof pcm,1,file)==1);}
+        fclose(file);return;
+    }
+    if(!strcmp(mode,"src-boundaries")) {
+        const float rates[]={0.00390625f,0.03125f,0.49998f,0.63f,0.99999f,1.0f,1.37f,2.0f,32.0f,256.0f};
+        const float changes[]={1.0f,0.63f,1.37f,2.0f,0.81f,1.19f,1.0f};
+        file=fopen(path,"wb");assert(file);
+        for(unsigned i=0;i<sizeof rates/sizeof *rates;i++) {
+            seed_tone(d);voice_reset_filters(d,64);
+            for(unsigned pass=0;pass<12;pass++) {
+                assert(voice_resample(d,64,pcm,32,rates[i])==32);
+                assert(fwrite(pcm,sizeof pcm,1,file)==1);
+            }
+        }
+        seed_tone(d);voice_reset_filters(d,64);
+        for(unsigned i=0;i<sizeof changes/sizeof *changes;i++)for(unsigned pass=0;pass<12;pass++) {
+            assert(voice_resample(d,64,pcm,32,changes[i])==32);
+            assert(fwrite(pcm,sizeof pcm,1,file)==1);
+        }
         fclose(file);return;
     }
     if(!strcmp(mode,"src-save")) {
@@ -310,6 +394,7 @@ static void direct_apu_trace(MCPXAPUState *d,int direct) {
 }
 
 int main(int argc,char **argv) {
+    if(argc==4 && !strcmp(argv[1],"stereo-phase-contract")){resampler_phase_contract();return 0;}
     if(argc==4 && !strcmp(argv[1],"attenuation"))return attenuation_case();
     assert(argc==4);FILE *file=fopen(argv[2],"rb");assert(file);fseek(file,0,SEEK_END);long bytes=ftell(file);rewind(file);
     void *xbe=malloc(bytes);assert(xbe && fread(xbe,bytes,1,file)==1);fclose(file);
@@ -351,7 +436,7 @@ int main(int argc,char **argv) {
     libraries.append(root.parents[1]/'build_dsp_jit/x86_64-pc-windows-msvc/release/dsp56300_emu_ffi.lib')
     result=subprocess.run([compiler,'/nologo','/O2','/Gy','/MD','/utf-8',
         '/DWIN32_LEAN_AND_MEAN','/DNOMINMAX','/D_CRT_SECURE_NO_WARNINGS','/D_USE_MATH_DEFINES','/I'+str(root/'src'),
-        str(work/'apu.c'),'/Fe:'+str(work/'apu.exe'),'/link','/OPT:REF',*[str(p) for p in libraries],
+        str(work/'apu.c'),str(work/'resampler.obj'),'/Fe:'+str(work/'apu.exe'),'/link','/OPT:REF',*[str(p) for p in libraries],
         'kernel32.lib','user32.lib','gdi32.lib','advapi32.lib','ole32.lib','shell32.lib',
         'd3d11.lib','d3d12.lib','dxgi.lib','dxguid.lib','d3dcompiler.lib','winmm.lib','xaudio2_8.lib',
         'xinput.lib','bcrypt.lib','ntdll.lib','userenv.lib','ws2_32.lib'],
@@ -425,3 +510,65 @@ def test_original_static_apu_methods_match_decoder_state_voice_and_trace(native_
     assert traces[0]==traces[1]
     assert sum(' read ' in line for line in traces[0])==400
     assert sum(' write ' in line for line in traces[0])==400
+
+
+def test_original_stereo_filter_rate_boundaries(native_apu,tmp_path):
+    import numpy as np
+    executable,xbe=native_apu
+    output=tmp_path/'rate-boundaries.f32'
+    result=subprocess.run([str(executable),'src-boundaries',str(xbe),str(output)],capture_output=True,text=True,errors='replace',timeout=20)
+    assert result.returncode==0,result.stdout+result.stderr
+    # Ten independently reset rates, then seven consecutive normal-rate spans.
+    samples=np.frombuffer(output.read_bytes(),dtype='<f4').reshape(17,12,32,2)
+    assert np.isfinite(samples).all() and np.array_equal(samples[:,:,:,0],samples[:,:,:,1])
+    # Reference samples and block energy use the unchanged converter and original voice source.
+    expected_points=np.array([[0.004519548732787371, -2.2232687912904225e-10, 2.2232687912904225e-10],
+     [0.03740620240569115, -1.4188202612785972e-07, 1.4188202612785972e-07],
+     [0.020363381132483482, -0.183946892619133, -0.18055497109889984],
+     [0.01438421756029129, 0.21623407304286957, 0.3201392889022827],
+     [0.004192604683339596, 0.353697806596756, -0.09443234652280807],
+     [0.004192396067082882, 0.3537296652793884, -0.09478770941495895],
+     [0.004192396067082882, -0.27841395139694214, -0.294107049703598],
+     [0.004192396067082882, -0.29052454233169556, -0.04780373349785805],
+     [0.004192396067082882, 0.31684938073158264, 0.0030195913277566433],
+     [0.004192396067082882, 0.0393337607383728, 0.14245806634426117],
+     [0.004192396067082882, 0.3537296652793884, -0.09478770941495895],
+     [0.0, -0.19959241151809692, -0.3098372220993042],
+     [-0.2046695351600647, 0.36035117506980896, 0.016982847824692726],
+     [0.08615800738334656, -0.32523709535598755, 0.3083678185939789],
+     [0.33151325583457947, 0.058532681316137314, 0.34398481249809265],
+     [0.36607658863067627, -0.14330817759037018, -0.21600264310836792],
+     [-0.1462685614824295, 0.22653257846832275, -0.3624532222747803]])
+    expected_rms=np.array([0.00023971677409200077,
+     0.0019817664235864695,
+     0.2589390805447274,
+     0.2591903023111371,
+     0.2589445285039853,
+     0.2589460125805526,
+     0.25798993077712756,
+     0.25894487938624733,
+     0.258918074750606,
+     0.07919179741952635,
+     0.2589460125805526,
+     0.2591763215602213,
+     0.2583229378385292,
+     0.25814799692208257,
+     0.2598934077071191,
+     0.25978819798868474,
+     0.2586115854489711])
+    mono=samples[:,:,:,0]
+    np.testing.assert_allclose(mono.reshape(17,384)[:,[0,127,383]],expected_points,rtol=5e-6,atol=1e-12)
+    measured_rms=np.sqrt(np.mean(mono.astype('float64')**2,axis=(1,2)))
+    np.testing.assert_allclose(measured_rms,expected_rms,rtol=5e-6,atol=1e-12)
+    # Extreme downsampling rejects this tone after its initial transient.
+    assert np.max(np.abs(mono[0,-4:]))<1e-8 and np.max(np.abs(mono[1,-4:]))<1e-6
+    # Independently seeded audible rates and continuous changes must retain signal energy.
+    assert np.all(measured_rms[2:]>0.075)
+
+
+def test_original_stereo_integral_step_phase_matches_general_filter(native_apu,tmp_path):
+    executable,xbe=native_apu
+    result=subprocess.run([str(executable),'stereo-phase-contract',str(xbe),str(tmp_path/'unused')],
+                          capture_output=True,text=True,errors='replace',timeout=20)
+    assert result.returncode==0,result.stdout+result.stderr
+    assert 'STEREO_PHASE_CONTRACT 2560 PCM/MXCSR cases passed' in result.stdout

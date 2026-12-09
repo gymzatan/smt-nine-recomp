@@ -73,6 +73,7 @@ typedef struct FramebufferNativeRenderer {
     int (*capture)(void);
     int (*restore)(const uint32_t *pixels,unsigned width,unsigned height);
     void (*close)(void);
+    void (*save_cache)(void);
 } FramebufferNativeRenderer;
 void xbox_FramebufferWindowSetRenderer(const FramebufferNativeRenderer *renderer);
 void xbox_FramebufferWindowStart(void);

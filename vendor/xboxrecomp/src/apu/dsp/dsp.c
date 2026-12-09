@@ -1,3 +1,4 @@
+#include "apu/ownership.h"
 /*
  * MCPX DSP emulator
  *
@@ -34,8 +35,6 @@
 #define INTERRUPT_ABORT_FRAME (1 << 0)
 #define INTERRUPT_START_FRAME (1 << 1)
 #define INTERRUPT_DMA_EOL (1 << 7)
-
-static int g_gp_frame_count = 0;
 
 /*
  * Shared peripheral I/O helpers, used by both backends via callbacks.
@@ -96,7 +95,9 @@ void write_peripheral(DSPState *dsp, uint32_t address, uint32_t value)
         dsp_dma_write(&dsp->dma, DMA_START_BLOCK, value);
         break;
     case 0xFFFFD6:
+        apu_dsp_callback_enter(dsp);
         dsp_dma_write(&dsp->dma, DMA_CONTROL, value);
+        apu_dsp_callback_leave(dsp);
         break;
     case 0xFFFFD7:
         dsp_dma_write(&dsp->dma, DMA_CONFIGURATION, value);
@@ -159,9 +160,6 @@ void dsp_bootstrap(DSPState *dsp)
 
 void dsp_start_frame(DSPState *dsp)
 {
-    if (dsp->is_gp) {
-        g_gp_frame_count++;
-    }
     dsp->ops->start_frame(dsp);
 }
 

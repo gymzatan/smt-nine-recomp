@@ -149,7 +149,7 @@ class FpuLifterTest(unittest.TestCase):
 
         self.assertEqual(
             Lifter().lift_instruction(store),
-            ["MEM16(ebp + 0xFFFFFFFCu) = g_fp_control_word;"
+            ["MEM16(ebp + 0xFFFFFFFCu) = recomp_fp_control_readout(g_fp_control_word);"
              " /* fnstcw word ptr [ebp - 4] */"],
         )
         self.assertEqual(

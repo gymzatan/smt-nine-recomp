@@ -1,3 +1,4 @@
+#include "apu/ownership.h"
 /*
  * MCPX APU Core - Standalone extraction from xemu
  *
@@ -102,19 +103,16 @@ void mcpx_apu_set_irq_wake(void (*notify)(void *, int), void *opaque)
     qemu_mutex_lock(&d->lock);
     d->parent_obj.irq_notify = notify;
     d->parent_obj.irq_opaque = opaque;
-    if (notify && ReadAcquire(&s_irq_line))
+    if (notify && mcpx_apu_irqs_pending())
         notify(opaque, 1);
     qemu_mutex_unlock(&d->lock);
 }
 
 int mcpx_apu_irqs_pending(void)
 {
-    MCPXAPUState *d=g_state;
-    if (!d) return 0;
-    qemu_mutex_lock(&d->lock);
-    int pending=ReadAcquire(&s_irq_line) || mcpx_ac97_irq_pending();
-    qemu_mutex_unlock(&d->lock);
-    return pending;
+    /* Eligibility only. The worker checks both live levels again under
+     * the device lock before invoking either original interrupt handler. */
+    return g_state && (ReadAcquire(&s_irq_line) || mcpx_ac97_irq_pending());
 }
 
 /* The kernel timer already owns a guest stack/TIB and calls original ISRs.
@@ -123,6 +121,7 @@ void mcpx_apu_service_irqs(int (*deliver)(uint32_t))
 {
     MCPXAPUState *d=g_state;
     if (!d) return;
+    apu_dsp_execution_enter();
     qemu_mutex_lock(&d->lock);
     while (ReadAcquire(&s_irq_line)) {
         int claimed=deliver(5);
@@ -140,6 +139,7 @@ void mcpx_apu_service_irqs(int (*deliver)(uint32_t))
         exit(5);
     }
     qemu_mutex_unlock(&d->lock);
+    apu_dsp_execution_leave();
 }
 
 /* ============================================================
@@ -398,7 +398,10 @@ static void se_frame(MCPXAPUState *d)
     memset(mixbins, 0, sizeof(mixbins));
 
     mcpx_apu_vp_frame(d, mixbins);
+    qemu_mutex_unlock(&d->lock);
+    apu_dsp_execution_enter();
     mcpx_apu_dsp_frame(d, mixbins);
+    apu_dsp_execution_leave();
 
     /* The global sequencer count advances by one produced sample block.
      * MMIO writes share the device lock and can set a new starting value. */
@@ -473,14 +476,13 @@ static void *mcpx_apu_frame_thread(void *arg)
         if (output_ready && !g_test_tone.active) {
             const int16_t *output=d->monitor.ac97_output_channel==7
                 ? (const int16_t *)d->monitor.spdif_buf : (const int16_t *)d->monitor.frame_buf;
-            /* The DAC queue may wait for its existing buffer callback. Keep
-             * the completed PCM block stable, and allow original FE/IRQ
-             * methods to acquire the device while the host consumes it. */
-            int16_t completed_output[256][2];
-            memcpy(completed_output,output,sizeof(completed_output));
-            memset(d->monitor.frame_buf,0,sizeof(d->monitor.frame_buf));
+            /* Only this frame worker writes monitor PCM. The checkpoint
+             * device gate remains held, and XAudio2 copies the samples into
+             * its independent ring before returning. Keep the completed
+             * source stable until that copy has finished. */
             qemu_mutex_unlock(&d->lock);
-            int accepted=xa2_submit_samples((const int16_t *)completed_output,256);
+            int accepted=xa2_submit_samples(output,256);
+            memset(d->monitor.frame_buf,0,sizeof(d->monitor.frame_buf));
             qemu_mutex_lock(&d->lock);
             if (!accepted) {
                 fprintf(stderr,"[STOP] XAudio2 did not accept the actual AC97 frame\n");
@@ -553,6 +555,7 @@ int mcpx_apu_save_checkpoint(MCPXAPUState *d,FILE *out) {
     MCPXAPUState *state=&saved->state;state->parent_obj.irq_notify=NULL;state->parent_obj.irq_opaque=NULL;
     memset(&state->apu_thread,0,sizeof state->apu_thread);memset(&state->lock,0,sizeof state->lock);
     memset(&state->cond,0,sizeof state->cond);memset(&state->idle_cond,0,sizeof state->idle_cond);
+    state->voice_waiters=0; /* Waiting host threads are not checkpoint state. */
     state->is_idle=false;state->ram=NULL;state->ram_ptr=NULL;state->physical_resolve=NULL;state->monitor.stream=NULL;
     state->mmio.opaque=state->vp.mmio.opaque=state->gp.mmio.opaque=state->ep.mmio.opaque=NULL;
     memset(&state->vp.voice_work_dispatch,0,sizeof state->vp.voice_work_dispatch);
@@ -609,6 +612,7 @@ int mcpx_apu_load_checkpoint(MCPXAPUState *d,FILE *in) {
             dsp_apply_checkpoint(d->gp.dsp,gp);dsp_apply_checkpoint(d->ep.dsp,ep);mcpx_ac97_apply_checkpoint(ac97);
             d->parent_obj.devfn=state->parent_obj.devfn;d->parent_obj.irq_level=state->parent_obj.irq_level;
             memcpy(d->parent_obj.config,state->parent_obj.config,sizeof d->parent_obj.config);
+            /* Preserve live voice_waiters while applying guest state under lock. */
             d->set_irq=state->set_irq;d->pause_requested=state->pause_requested;d->mmio.size=state->mmio.size;
             d->vp.mmio.size=state->vp.mmio.size;
             for(unsigned v=0;v<MCPX_HW_MAX_VOICES;v++)src_delete(d->vp.filters[v].resampler);
@@ -834,23 +838,6 @@ void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned 
         mcpx_apu_dispatch_mmio(d, (hwaddr)addr, val, size, true);
         qemu_mutex_unlock(&d->lock);
     }
-}
-
-void mcpx_apu_mmio_write_vp_sequence(MCPXAPUState *d, const uint32_t writes[][2], unsigned count)
-{
-    if (!count) return;
-    for (unsigned i = 0; i < count; ++i) {
-        uint32_t addr = writes[i][0];
-        if (!d || addr < 0x20000 || addr >= 0x30000 || (addr & 3)) {
-            fprintf(stderr, "[STOP] unsupported APU VP write: offset=%05X value=%08X\n",
-                    addr, writes[i][1]);
-            exit(5);
-        }
-    }
-    qemu_mutex_lock(&d->lock);
-    for (unsigned i = 0; i < count; ++i)
-        mcpx_apu_dispatch_mmio(d, writes[i][0], writes[i][1], 4, true);
-    qemu_mutex_unlock(&d->lock);
 }
 
 /* ============================================================

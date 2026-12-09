@@ -92,7 +92,16 @@ def build(iso, jobs, resume=False, with_chinese=False, update=False):
         phase('subtitles',lambda:run([sys.executable,ROOT/'localization/ending_subtitles/build_subtitles.py'],cwd=ROOT),
               [chinese/'Media/Videos'/f'video_{n}.xmv' for n in [27,28,33,35,60]])
     from generate import generate
-    phase('generation',lambda:generate(codegen_image,ROOT/'build/generated'),lambda:list((ROOT/'build/generated').glob('*')))
+    generated=ROOT/'build/generated'
+    generation_receipt=generated/'receipt.json'
+    previous_generation=progress['completed'].get('generation')
+    if previous_generation is not None and 'build/generated/native_group/group.asm' not in previous_generation:
+        del progress['completed']['generation']
+
+    def generated_outputs():
+        receipt=json.loads(generation_receipt.read_text(encoding='utf-8'))
+        return [generation_receipt, *(generated/name for name in receipt['files'])]
+    phase('generation',lambda:generate(codegen_image,generated,emit_native_group=True),generated_outputs)
     from dependencies import prepare as dependencies
     phase('gpu_dependencies',dependencies,lambda:[p for p in (ROOT/'runtime/backends').rglob('*.dll')])
     dsp_environment=dict(environment)
@@ -102,7 +111,7 @@ def build(iso, jobs, resume=False, with_chinese=False, update=False):
          [ROOT/'build_dsp_jit/x86_64-pc-windows-msvc/release/dsp56300_emu_ffi.lib'])
     run([cmake,'-S',ROOT/'game','-B',ROOT/'build/native','-G','Ninja','-DCMAKE_MAKE_PROGRAM='+str(ninja),
          '-DCMAKE_BUILD_TYPE=Release','-DSMT9_MACHINE_CHECKPOINT=ON','-DSMT9_WITH_CHINESE='+('ON' if with_chinese else 'OFF'),
-         '-DCMAKE_RUNTIME_OUTPUT_DIRECTORY='+str(ROOT)],env=environment)
+         '-DSMT9_NATIVE_EXECUTION=ON','-DCMAKE_RUNTIME_OUTPUT_DIRECTORY='+str(ROOT)],env=environment)
     # CMake/Ninja owns the dependency graph. Translation units and Cargo crates
     # have separate outputs; preparation and code generation remain sequential.
     print('Final native build: link-time optimization can remain at "Linking C executable" for more than 10 minutes. '
@@ -120,8 +129,9 @@ def build(iso, jobs, resume=False, with_chinese=False, update=False):
             if not (package/'build/CMakeCache.txt').is_file():
                 raise ValueError('Imported language needs its original source build directory: '+package_name)
             sys.path.insert(0,str(ROOT))
-            from import_language import refresh_generated
+            from import_language import imported_build_configuration, refresh_generated
             generation=refresh_generated(package)
+            run(imported_build_configuration(package,registration.stem,cmake,ninja),env=environment)
             run([cmake,'--build',package/'build','--target','smt9_recomp','--parallel',jobs],env=environment)
             language_receipt=package/'receipt.json'
             record=json.loads(language_receipt.read_text(encoding='utf-8'))

@@ -2,6 +2,8 @@
 
 The native host keeps the retail menu logic, icon atlases and geometry producers. Menu shapes use the existing centered horizontal UI mapping at widescreen aspects. The mapping leaves Y, depth, RHW, colors and texture coordinates intact for color geometry; 4:3 keeps the original coordinates.
 
+For each four-vertex quad in the shared 28-byte UI path, the host compares the four coordinates (X, Y, U and V) together to find their bounds. Those bounds drive the aspect correction, atlas sampling and full-screen detection.
+
 ## Scrollbar paths
 
 | Original producer | Consumers and handling |
@@ -33,6 +35,8 @@ The supplied sword-fusion route was captured through confirmation, the full anim
 The selection countdown's textured frame and its plain branch are rebuilt by `110106` and submitted through `1102DC` and `110305`. Both use the same centered horizontal mapping as the existing `110102` green fill and the adjacent command panels. The original stack quad is rebuilt each draw, so the adjustment does not accumulate. The four-vertex payload retains Y, depth, RHW, color and UV values, and 4:3 retains every original byte. This screen-space frame is separate from the projected HP/MP bars above battle actors.
 
 ## Portrait transitions
+
+The street backdrop grid and portrait transition strips use the original vertex buffer directly at 4:3. Widescreen output maps the X coordinates around the center of the screen.
 
 The original sprite renderer `145A39` switches to `1450CF` during the strip animation used to show and hide portraits. Its draw return `1452C5` submits 22 vertices rather than the settled four-vertex quad at `14617A`. Every animated vertex uses the same centered horizontal mapping as the settled portrait. Y, depth, RHW, colors and UVs retain the original animation values. This keeps the portrait's proportions consistent through entry, exit and speaker changes.
 

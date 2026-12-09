@@ -37,7 +37,9 @@ typedef struct AC97BusMasterRegs {
     uint32_t bd_addr, bd_ctl_len;
 } AC97BusMasterRegs;
 typedef struct AC97State {
-    uint32_t glob_cnt, glob_sta, cas;
+    uint32_t glob_cnt;
+    volatile LONG glob_sta;
+    uint32_t cas;
     AC97BusMasterRegs bm_regs[8];
     uint16_t mixer_data[128];
     int attached;
@@ -45,6 +47,9 @@ typedef struct AC97State {
     int16_t analog_last_sample[2];
     bool analog_bup_last;
 } AC97State;
+_Static_assert(sizeof(LONG) == sizeof(uint32_t) &&
+               offsetof(AC97State, glob_sta) == sizeof(uint32_t), "AC97 checkpoint field layout");
+enum { AC97_PENDING_IRQS = 0xf0 };
 static AC97State s_ac97;
 int mcpx_ac97_save_checkpoint(FILE *out) {
     return xbox_CheckpointFrozen() && out && fwrite("XBAC97",6,1,out)==1 && fwrite(&s_ac97,sizeof s_ac97,1,out)==1;
@@ -108,18 +113,24 @@ static void fetch_bd(AC97BusMasterRegs *r)
         ac97_stop("PCM buffer outside physical RAM",0,r->bd_addr,(unsigned)r->picb*2);
     r->bd_valid=1;
 }
-static void update_sr(AC97BusMasterRegs *r, uint16_t status)
+static void update_sr(MCPXAPUState *d, AC97BusMasterRegs *r, uint16_t status)
 {
     r->sr=status;
     unsigned index=(unsigned)(r-s_ac97.bm_regs);
     static const uint32_t irq_mask[8]={0x20,0x40,0x80,0,0,0,0,0x10};
     int raised=((status&8)&&(r->cr&16)) || ((status&4)&&(r->cr&4)) || ((status&16)&&(r->cr&8));
-    if (raised) s_ac97.glob_sta|=irq_mask[index];
-    else s_ac97.glob_sta&=~irq_mask[index];
+    /* Writers hold the APU lock. Publish the same register read by the
+     * kernel eligibility check and wake its worker on a new AC97 level. */
+    uint32_t previous=(uint32_t)ReadAcquire(&s_ac97.glob_sta);
+    uint32_t next=raised ? previous|irq_mask[index] : previous&~irq_mask[index];
+    if (next==previous) return;
+    WriteRelease(&s_ac97.glob_sta,(LONG)next);
+    if (!(previous&AC97_PENDING_IRQS) && (next&AC97_PENDING_IRQS) && d->parent_obj.irq_notify)
+        d->parent_obj.irq_notify(d->parent_obj.irq_opaque,1);
 }
 int mcpx_ac97_irq_pending(void)
 {
-    return !!(s_ac97.glob_sta&0xf0);
+    return !!(ReadAcquire(&s_ac97.glob_sta)&AC97_PENDING_IRQS);
 }
 void mcpx_ac97_frame(void)
 {
@@ -135,7 +146,7 @@ void mcpx_ac97_frame(void)
             if (!holding && !r->picb) {
                 if (r->civ==r->lvi) {
                     if (index==1) s_ac97.analog_bup_last=false;
-                    update_sr(r,r->sr|1);
+                    update_sr(g_state,r,r->sr|1);
                     break;
                 }
                 r->civ=r->piv;
@@ -199,7 +210,7 @@ void mcpx_ac97_frame(void)
                     if (index==1) s_ac97.analog_bup_last=!!(r->bd_ctl_len&0x40000000u);
                 }
                 else { r->civ=r->piv; r->piv=(r->piv+1)%32; fetch_bd(r); }
-                update_sr(r,status);
+                update_sr(g_state,r,status);
             }
         }
     }
@@ -227,7 +238,7 @@ static uint64_t ac97_read_locked(void *device, uint32_t offset, unsigned size)
         s_ac97.cas=0;
         value=s_ac97.mixer_data[offset/2];
     } else if (offset==0x12c && size==4) value=s_ac97.glob_cnt;
-    else if (offset==0x130 && size==4) value=s_ac97.glob_sta|0x100;
+    else if (offset==0x130 && size==4) value=(uint32_t)ReadAcquire(&s_ac97.glob_sta)|0x100;
     else if (offset==0x17c && size==4) value=s_ac97.spdif_status;
     else if (offset==0x134 && size==1) { value=s_ac97.cas; s_ac97.cas=1; }
     else {
@@ -310,8 +321,10 @@ static void ac97_write_locked(void *device, uint32_t offset, uint64_t value, uns
         return;
     }
     if (offset==0x130 && size==4) {
-        s_ac97.glob_sta&=~((uint32_t)value&0x8c01);
-        s_ac97.glob_sta|=((uint32_t)value&~(0x8c01|0x73fe))&0x3ffff;
+        uint32_t status=(uint32_t)ReadAcquire(&s_ac97.glob_sta);
+        status&=~((uint32_t)value&0x8c01);
+        status|=((uint32_t)value&~(0x8c01|0x73fe))&0x3ffff;
+        WriteRelease(&s_ac97.glob_sta,(LONG)status);
         return;
     }
     if (offset==0x17c && size==4) { s_ac97.spdif_status=(uint32_t)value; return; }
@@ -330,9 +343,9 @@ static void ac97_write_locked(void *device, uint32_t offset, uint64_t value, uns
     }
     else if (reg==6 && (size==1 || size==2)) {
         r->sr|=(uint16_t)value&~(3|0x1c);
-        update_sr(r,r->sr&~((uint16_t)value&0x1c));
+        update_sr(device,r,r->sr&~((uint16_t)value&0x1c));
     } else if (reg==11 && size==1) {
-        if (value&2) { reset_bm_regs(r); update_sr(r,r->sr); }
+        if (value&2) { reset_bm_regs(r); update_sr(device,r,r->sr); }
         else {
             r->cr=(uint8_t)value&31;
             if (value&1) {
@@ -345,7 +358,7 @@ static void ac97_write_locked(void *device, uint32_t offset, uint64_t value, uns
                 apu->pause_requested=false;
                 qemu_cond_broadcast(&apu->cond);
             } else r->sr|=1;
-            update_sr(r,r->sr);
+            update_sr(device,r,r->sr);
         }
     } else ac97_stop("unsupported write",offset,value,size);
 }

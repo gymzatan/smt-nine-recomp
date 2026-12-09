@@ -128,8 +128,9 @@ extern uint32_t g_xbox_code_hi;
  * inside an executable section of the loaded title. A target that fails this is
  * a garbage pointer that reached a call site, and calling it would be worse
  * than dropping it. */
+#define RECOMP_ICALL_IS_KERNEL(_va) ((_va) >= 0xFE000000u)
 #define RECOMP_ICALL_IS_CODE(_va) \
-    ((_va) >= 0xFE000000u || g_xbox_code_hi == 0u || \
+    (RECOMP_ICALL_IS_KERNEL(_va) || g_xbox_code_hi == 0u || \
      ((_va) >= g_xbox_code_lo && (_va) < g_xbox_code_hi))
 
 /* ================================================================
@@ -247,6 +248,7 @@ void xbox_ExceptionContinue(uint32_t target, uint32_t frame_ebp);
 
 #include <setjmp.h>
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va);
+void recomp_bind_native_jump(uint32_t buf_va);
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value);
 extern RECOMP_TLS uint32_t g_ebp;
 
@@ -265,9 +267,12 @@ extern RECOMP_TLS uint32_t g_ebp;
 
 int xbox_CpuInterruptFlag(void);
 void xbox_CpuLeaveInterrupt(int state);
-static inline uint32_t recomp_read_eflags(void) {
-    return (g_eflags & ~0x30600u) | 2u | ((uint32_t)g_df << 10)
+static inline uint32_t recomp_eflags_snapshot(uint32_t flags, unsigned direction) {
+    return (flags & ~0x30600u) | 2u | ((uint32_t)direction << 10)
         | ((uint32_t)xbox_CpuInterruptFlag() << 9);
+}
+static inline uint32_t recomp_read_eflags(void) {
+    return recomp_eflags_snapshot(g_eflags, (unsigned)g_df);
 }
 static inline void recomp_write_eflags(uint32_t value, unsigned width) {
     const uint32_t writable=width==16 ? 0x7fd5u : 0x247fd5u;
@@ -289,7 +294,7 @@ void guest_cpu_yield(void);
 extern RECOMP_TLS uint16_t g_fp_control_word;
 extern RECOMP_TLS int g_fp_cmp;
 extern RECOMP_TLS uint16_t g_fp_cc;
-extern RECOMP_TLS uint16_t g_fp_status_word, g_fp_tag_word;
+extern RECOMP_TLS uint16_t g_fp_status_word;
 #include "kernel/recomp_fpu_state.h"
 extern RECOMP_TLS RecompFpMetadata g_fp_metadata;
 extern RECOMP_TLS uint32_t g_mxcsr;
@@ -300,13 +305,9 @@ static inline uint16_t recomp_fp_status(void) {
 }
 static inline void recomp_fp_reset(void) {
     g_fp_top=0; g_fp_control_word=0x037fu; g_fp_status_word=0;
-    g_fp_cc=0; g_fp_cmp=1; g_fp_tag_word=0xffffu;
+    g_fp_cc=0; g_fp_cmp=1; recomp_fp_tags_set_word(0xffffu);
     g_fp_instruction_pointer=g_fp_data_pointer=0;
     g_fp_opcode=g_fp_code_selector=g_fp_data_selector=0;
-}
-static __forceinline void recomp_fp_set_tag(unsigned slot, unsigned tag) {
-    unsigned shift=(slot&7u)*2;
-    g_fp_tag_word=(uint16_t)((g_fp_tag_word & ~(3u<<shift)) | (tag<<shift));
 }
 /* x87 precision control (control word bits 8-9). The stack is double-backed,
  * which matches PC=53 and is close enough for PC=64, but PC=24 -- what the
@@ -330,7 +331,8 @@ static inline double recomp_fp_round24(double x) {
     x = frexp(x, &e);                      /* |x| in [0.5, 1): float-exact range */
     return ldexp((double)(float)x, e);
 }
-#define RECOMP_FP_PC(x) ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
+#define RECOMP_FP_PC_MODE(mode, x) ((mode) ? (double)(x) : recomp_fp_round24(x))
+#define RECOMP_FP_PC(x) RECOMP_FP_PC_MODE(g_fp_control_word & 0x300u, x)
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
@@ -501,6 +503,8 @@ void recomp_trace_esp(const char *name, const char *tag);
 #define MEM32_AT(addr, memory_offset) (*(volatile uint32_t *)XBOX_PTR_AT((addr), (memory_offset)))
 #define MEM32(addr)  MEM32_AT((addr), g_xbox_mem_offset)
 
+uint8_t nv2a_guest_read8(uint32_t address);
+void nv2a_guest_write8(uint32_t address, uint8_t value);
 uint32_t nv2a_guest_read32(uint32_t address);
 void nv2a_guest_write32(uint32_t address, uint32_t value);
 
@@ -569,19 +573,36 @@ static inline void recomp_fp_sync(unsigned mask) {
     recomp_fp_sync_slots(&g_fp_alias_dirty,g_fp_stack,g_fp_raw,mm,mask);
 }
 static __forceinline void recomp_fp_commit(unsigned slot) {
-    slot&=7u;g_fp_alias_dirty|=(uint8_t)(1u<<slot);
-    recomp_fp_set_tag(slot,recomp_fp_tag(g_fp_stack[slot]));
+    slot &= 7u;
+    g_fp_alias_dirty |= (uint8_t)(1u << slot);
+    recomp_fp_set_tag(slot, 4u);
+}
+static __forceinline void recomp_fp_commit_value(unsigned slot, double value) {
+    (void)value;
+    recomp_fp_commit(slot);
 }
 static inline void recomp_fp_store_raw(void *destination,unsigned slot) {
     slot&=7u;recomp_fp_sync(1u<<slot);memcpy(destination,g_fp_raw[slot],10);
 }
-static inline void recomp_fp_copy(unsigned destination,unsigned source) {
+/* Both indices are physical slots masked by recomp_fp_copy. */
+#if defined(_MSC_VER) && defined(_M_X64)
+#ifdef __cplusplus
+extern "C"
+#endif
+void smt9_mmx_copy_slots(unsigned destination, unsigned source);
+#else
+static inline void smt9_mmx_copy_slots(unsigned destination, unsigned source) {
     RecompMmx *mm[]={&g_mm0,&g_mm1,&g_mm2,&g_mm3,&g_mm4,&g_mm5,&g_mm6,&g_mm7};
+    mm[destination]->q=mm[source]->q;
+}
+#endif
+static inline void recomp_fp_copy(unsigned destination,unsigned source) {
     destination&=7u;source&=7u;g_fp_stack[destination]=g_fp_stack[source];
     unsigned dirty=(g_fp_alias_dirty>>source)&1u;
     g_fp_alias_dirty=(uint8_t)((g_fp_alias_dirty&~(1u<<destination))|(dirty<<destination));
-    memcpy(g_fp_raw[destination],g_fp_raw[source],10);mm[destination]->q=mm[source]->q;
-    recomp_fp_set_tag(destination,(g_fp_tag_word>>(source*2))&3u);
+    memcpy(g_fp_raw[destination],g_fp_raw[source],10);
+    smt9_mmx_copy_slots(destination, source);
+    recomp_fp_set_tag(destination,recomp_fp_tags_peek(source));
 }
 static inline void recomp_fp_push_copy(int *top,unsigned source) {
     unsigned destination=(*top+7u)&7u;recomp_fp_copy(destination,source);*top=(int)destination;
@@ -609,30 +630,56 @@ static inline void recomp_fp_exchange(unsigned a,unsigned b) {
     value=g_fp_stack[a];g_fp_stack[a]=g_fp_stack[b];g_fp_stack[b]=value;
     memcpy(raw,g_fp_raw[a],10);memcpy(g_fp_raw[a],g_fp_raw[b],10);memcpy(g_fp_raw[b],raw,10);
     mmvalue=mm[a]->q;mm[a]->q=mm[b]->q;mm[b]->q=mmvalue;
-    unsigned tag=(g_fp_tag_word>>(2*a))&3u;recomp_fp_set_tag(a,(g_fp_tag_word>>(2*b))&3u);recomp_fp_set_tag(b,tag);
+    unsigned tag=recomp_fp_tags_peek(a);recomp_fp_set_tag(a,recomp_fp_tags_peek(b));recomp_fp_set_tag(b,tag);
 }
-static inline void recomp_mmx_enter(void) {
-    recomp_fp_sync(0xffu);
-    g_fp_tag_word=0;g_fp_top=0;
+#if defined(_MSC_VER)
+static __declspec(noinline) void recomp_mmx_sync_dirty(void) {recomp_fp_sync(0xffu);}
+#else
+static __attribute__((noinline)) void recomp_mmx_sync_dirty(void) {recomp_fp_sync(0xffu);}
+#endif
+static __forceinline void recomp_mmx_enter(void) {
+    if(g_fp_alias_dirty)recomp_mmx_sync_dirty();
+    recomp_fp_tags_set_word(0);g_fp_top=0;
 }
-static inline void recomp_mmx_commit(unsigned slot) {
+static __forceinline void recomp_mmx_publish_raw(unsigned slot, uint64_t value) {
+    memcpy(g_fp_raw[slot], &value, 8);
+    recomp_fp_put16(g_fp_raw[slot] + 8, 0xffffu);
+}
+static __forceinline void recomp_mmx_publish_value(unsigned slot, uint64_t value) {
+    recomp_mmx_publish_raw(slot, value);
+    g_fp_stack[slot]=recomp_fp80_special(value,0xffffu);
+}
+static __forceinline void recomp_mmx_publish(unsigned slot) {
     slot&=7u;
+    (void)recomp_fp_tag_slot(slot);
     const RecompMmx *mm=slot==0?&g_mm0:slot==1?&g_mm1:slot==2?&g_mm2:slot==3?&g_mm3:
         slot==4?&g_mm4:slot==5?&g_mm5:slot==6?&g_mm6:&g_mm7;
-    memcpy(g_fp_raw[slot],&mm->q,8);recomp_fp_put16(g_fp_raw[slot]+8,0xffffu);
-    g_fp_stack[slot]=recomp_fp80_load(g_fp_raw[slot]);
+    const uint64_t value=mm->q;
+    recomp_mmx_publish_value(slot, value);
+}
+static __forceinline void recomp_mmx_commit(unsigned slot) {
+    slot&=7u;recomp_mmx_publish(slot);
     g_fp_alias_dirty&=(uint8_t)~(1u<<slot);
 }
-static inline void recomp_fp_capture(RecompFpuState *s) {
+static __forceinline void recomp_mmx_commit_value(unsigned slot, uint64_t value) {
+    slot&=7u;
+    (void)recomp_fp_tag_slot(slot);
+    recomp_mmx_publish_value(slot, value);
+    g_fp_alias_dirty&=(uint8_t)~(1u<<slot);
+}
+static inline void recomp_fp_capture_image(RecompFpuState *s) {
     recomp_fp_sync(0xffu);
     memcpy(s->stack,g_fp_stack,sizeof s->stack);
-    s->control=g_fp_control_word;s->status=recomp_fp_status();s->tag=g_fp_tag_word;
+    s->control=g_fp_control_word;s->status=recomp_fp_status();s->tag=recomp_fp_tags_get_word();
     s->opcode=g_fp_opcode;s->code_selector=g_fp_code_selector;s->data_selector=g_fp_data_selector;
     s->instruction_pointer=g_fp_instruction_pointer;s->data_pointer=g_fp_data_pointer;s->mxcsr=g_mxcsr;memcpy(s->raw,g_fp_raw,sizeof s->raw);
-    const RecompMmx *mm[]={&g_mm0,&g_mm1,&g_mm2,&g_mm3,&g_mm4,&g_mm5,&g_mm6,&g_mm7};
-    for(unsigned i=0;i<8;i++)s->mm[i]=mm[i]->q;
     const RecompXmm *x[]={&g_xmm0,&g_xmm1,&g_xmm2,&g_xmm3,&g_xmm4,&g_xmm5,&g_xmm6,&g_xmm7};
     for(unsigned i=0;i<8;i++)memcpy(s->xmm[i],x[i],16);
+}
+static inline void recomp_fp_capture(RecompFpuState *s) {
+    recomp_fp_capture_image(s);
+    const RecompMmx *mm[]={&g_mm0,&g_mm1,&g_mm2,&g_mm3,&g_mm4,&g_mm5,&g_mm6,&g_mm7};
+    for(unsigned i=0;i<8;i++)s->mm[i]=mm[i]->q;
 }
 static inline void recomp_fp_restore(const RecompFpuState *s,int extended) {
     memcpy(g_fp_stack,s->stack,sizeof s->stack);
@@ -640,7 +687,7 @@ static inline void recomp_fp_restore(const RecompFpuState *s,int extended) {
     RecompMmx *mm[]={&g_mm0,&g_mm1,&g_mm2,&g_mm3,&g_mm4,&g_mm5,&g_mm6,&g_mm7};
     for(unsigned i=0;i<8;i++)mm[i]->q=s->mm[i];
     g_fp_control_word=s->control;g_fp_top=(s->status>>11)&7u;g_fp_cc=s->status&0x4700u;
-    g_fp_status_word=s->status&~0x7f00u;g_fp_tag_word=s->tag;
+    g_fp_status_word=s->status&~0x7f00u;recomp_fp_tags_set_word(s->tag);
     g_fp_cmp=(g_fp_cc&0x400u)?2:(g_fp_cc&0x100u)?-1:(g_fp_cc&0x4000u)?0:1;
     g_fp_opcode=s->opcode;g_fp_code_selector=s->code_selector;g_fp_data_selector=s->data_selector;
     g_fp_instruction_pointer=s->instruction_pointer;g_fp_data_pointer=s->data_pointer;
@@ -662,7 +709,7 @@ static inline void recomp_fldenv(const void *source,int narrow) {
     RecompFpuState s;recomp_fp_capture(&s);recomp_fp_load_environment(source,&s,narrow);recomp_fp_restore(&s,0);
 }
 static inline void recomp_fxsave(void *destination) {
-    RecompFpuState s;recomp_fp_capture(&s);recomp_fp_save_extended(destination,&s);
+    RecompFpuState s;recomp_fp_capture_image(&s);recomp_fp_save_extended(destination,&s);
 }
 static inline void recomp_fxrstor(const void *source) {
     RecompFpuState s;recomp_fp_load_extended(source,&s);recomp_fp_restore(&s,1);
@@ -1046,8 +1093,25 @@ static inline uint16_t ROR16(uint16_t val, int n) {
  * every such comparison went one fixed direction.
  */
 static __forceinline int recomp_parity8(uint32_t x) {
-    x ^= x >> 4;
-    return (int)((0x9669u >> (x & 15u)) & 1u); /* 1 = even parity (PF set) */
+    static const uint8_t even[256] = {
+        1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+        0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+        0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+        1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+        0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+        1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+        1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+        0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+        0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+        1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+        1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+        0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+        1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+        0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+        0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0,
+        1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1,
+    };
+    return even[(uint8_t)x];
 }
 #define RECOMP_PARITY8(x) recomp_parity8((uint32_t)(x))
 
@@ -1140,7 +1204,7 @@ static inline recomp_func_t recomp_resolve_indirect(uint32_t xbox_va)
     recomp_func_t fn = recomp_lookup_manual(xbox_va);
     if (fn)
         return fn;
-    return xbox_va >= 0xFE000000u ? recomp_lookup_kernel(xbox_va) : recomp_lookup(xbox_va);
+    return RECOMP_ICALL_IS_KERNEL(xbox_va) ? recomp_lookup_kernel(xbox_va) : recomp_lookup(xbox_va);
 }
 #endif
 
@@ -1226,18 +1290,26 @@ void recomp_check_call_arguments(uint32_t target);
      RECOMP_ARGUMENT_SLOT_BIT(RECOMP_CALL_ARGUMENT_TARGET5) | RECOMP_ARGUMENT_SLOT_BIT(RECOMP_CALL_ARGUMENT_TARGET6) | \
      RECOMP_ARGUMENT_SLOT_BIT(RECOMP_CALL_ARGUMENT_TARGET7) | RECOMP_ARGUMENT_SLOT_BIT(RECOMP_CALL_ARGUMENT_TARGET8) | \
      RECOMP_ARGUMENT_SLOT_BIT(RECOMP_CALL_ARGUMENT_TARGET9))
+#define RECOMP_ARGUMENT_ADDRESS_BITS \
+    ((uint32_t)(RECOMP_CALL_ARGUMENT_TARGET | RECOMP_CALL_ARGUMENT_TARGET2 | \
+     RECOMP_CALL_ARGUMENT_TARGET3 | RECOMP_CALL_ARGUMENT_TARGET4 | RECOMP_CALL_ARGUMENT_TARGET5 | \
+     RECOMP_CALL_ARGUMENT_TARGET6 | RECOMP_CALL_ARGUMENT_TARGET7 | RECOMP_CALL_ARGUMENT_TARGET8 | RECOMP_CALL_ARGUMENT_TARGET9))
 #define RECOMP_BEFORE_ICALL(va) do { \
     const uint32_t call_target = (uint32_t)(va); \
-    const uint32_t target_bits = RECOMP_CALL_ARGUMENT_TARGET | RECOMP_CALL_ARGUMENT_TARGET2 | \
-        RECOMP_CALL_ARGUMENT_TARGET3 | RECOMP_CALL_ARGUMENT_TARGET4 | RECOMP_CALL_ARGUMENT_TARGET5 | \
-        RECOMP_CALL_ARGUMENT_TARGET6 | RECOMP_CALL_ARGUMENT_TARGET7 | RECOMP_CALL_ARGUMENT_TARGET8 | RECOMP_CALL_ARGUMENT_TARGET9; \
-    if (!(call_target & ~target_bits) && \
+    if (!(call_target & ~RECOMP_ARGUMENT_ADDRESS_BITS) && \
         (RECOMP_ARGUMENT_SLOT_MASK & RECOMP_ARGUMENT_SLOT_BIT(call_target))) \
         recomp_check_call_arguments(call_target); \
+} while(0)
+/* A validated import lies in kernel space. If the hook address union
+ * cannot reach that range, neither can any configured hook. */
+#define RECOMP_BEFORE_KERNEL_IMPORT(va) do { \
+    if (RECOMP_ICALL_IS_KERNEL(RECOMP_ARGUMENT_ADDRESS_BITS)) \
+        RECOMP_BEFORE_ICALL(va); \
 } while(0)
 #else
 #define RECOMP_BEFORE_CALL(va) ((void)0)
 #define RECOMP_BEFORE_ICALL(va) ((void)0)
+#define RECOMP_BEFORE_KERNEL_IMPORT(va) ((void)0)
 #endif
 #ifdef RECOMP_ABI_CHECK
 void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
@@ -1516,6 +1588,8 @@ static inline uint16_t recomp_sat_u16(int32_t v) {
     return (uint16_t)(v > 65535 ? 65535 : (v < 0 ? 0 : v));
 }
 
+#include <emmintrin.h>
+
 /* -- integer arithmetic, lane-wise, wrapping -------------------- */
 #define RECOMP_MMX_BINOP(NAME, LANES, FIELD, EXPR)                      \
     static inline RecompMmx NAME(RecompMmx a, RecompMmx b) {            \
@@ -1525,11 +1599,26 @@ static inline uint16_t recomp_sat_u16(int32_t v) {
     }
 
 RECOMP_MMX_BINOP(MMX_PADDB, 8, b, (int8_t)((uint8_t)a.b[i] + (uint8_t)b.b[i]))
-RECOMP_MMX_BINOP(MMX_PADDW, 4, w, (int16_t)((uint16_t)a.w[i] + (uint16_t)b.w[i]))
-RECOMP_MMX_BINOP(MMX_PADDD, 2, d, (int32_t)((uint32_t)a.d[i] + (uint32_t)b.d[i]))
+static __forceinline RecompMmx MMX_PADDW(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_add_epi16(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)));
+    return r;
+}
+static __forceinline RecompMmx MMX_PADDD(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_add_epi32(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)));
+    return r;
+}
 RECOMP_MMX_BINOP(MMX_PSUBB, 8, b, (int8_t)((uint8_t)a.b[i] - (uint8_t)b.b[i]))
 RECOMP_MMX_BINOP(MMX_PSUBW, 4, w, (int16_t)((uint16_t)a.w[i] - (uint16_t)b.w[i]))
-RECOMP_MMX_BINOP(MMX_PSUBD, 2, d, (int32_t)((uint32_t)a.d[i] - (uint32_t)b.d[i]))
+static __forceinline RecompMmx MMX_PSUBD(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_sub_epi32(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)));
+    return r;
+}
 RECOMP_MMX_BINOP(MMX_PADDSB, 8, b, recomp_sat_i8((int32_t)a.b[i] + b.b[i]))
 RECOMP_MMX_BINOP(MMX_PADDSW, 4, w, recomp_sat_i16((int32_t)a.w[i] + b.w[i]))
 RECOMP_MMX_BINOP(MMX_PSUBSB, 8, b, recomp_sat_i8((int32_t)a.b[i] - b.b[i]))
@@ -1544,11 +1633,21 @@ RECOMP_MMX_BINOP(MMX_PSUBUSW, 4, uw,
                  recomp_sat_u16((int32_t)a.uw[i] - b.uw[i]))
 RECOMP_MMX_BINOP(MMX_PMULLW, 4, w, (int16_t)((int32_t)a.w[i] * b.w[i]))
 RECOMP_MMX_BINOP(MMX_PMULHW, 4, w, (int16_t)(((int32_t)a.w[i] * b.w[i]) >> 16))
-RECOMP_MMX_BINOP(MMX_PAVGB, 8, ub, (uint8_t)(((int32_t)a.ub[i] + b.ub[i] + 1) >> 1))
+static __forceinline RecompMmx MMX_PAVGB(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_avg_epu8(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)));
+    return r;
+}
 RECOMP_MMX_BINOP(MMX_PAVGW, 4, uw, (uint16_t)(((int32_t)a.uw[i] + b.uw[i] + 1) >> 1))
 RECOMP_MMX_BINOP(MMX_PMINSW, 4, w, (a.w[i] < b.w[i] ? a.w[i] : b.w[i]))
 RECOMP_MMX_BINOP(MMX_PMAXSW, 4, w, (a.w[i] > b.w[i] ? a.w[i] : b.w[i]))
-RECOMP_MMX_BINOP(MMX_PCMPEQB, 8, b, (int8_t)(a.b[i] == b.b[i] ? -1 : 0))
+static __forceinline RecompMmx MMX_PCMPEQB(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_cmpeq_epi8(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)));
+    return r;
+}
 RECOMP_MMX_BINOP(MMX_PCMPEQW, 4, w, (int16_t)(a.w[i] == b.w[i] ? -1 : 0))
 RECOMP_MMX_BINOP(MMX_PCMPEQD, 2, d, (int32_t)(a.d[i] == b.d[i] ? -1 : 0))
 RECOMP_MMX_BINOP(MMX_PCMPGTB, 8, b, (int8_t)(a.b[i] > b.b[i] ? -1 : 0))
@@ -1556,10 +1655,10 @@ RECOMP_MMX_BINOP(MMX_PCMPGTW, 4, w, (int16_t)(a.w[i] > b.w[i] ? -1 : 0))
 RECOMP_MMX_BINOP(MMX_PCMPGTD, 2, d, (int32_t)(a.d[i] > b.d[i] ? -1 : 0))
 
 /* pmaddwd: multiply signed words, add adjacent pairs into dwords. */
-static inline RecompMmx MMX_PMADDWD(RecompMmx a, RecompMmx b) {
+static __forceinline RecompMmx MMX_PMADDWD(RecompMmx a, RecompMmx b) {
     RecompMmx r;
-    r.d[0] = (int32_t)a.w[0] * b.w[0] + (int32_t)a.w[1] * b.w[1];
-    r.d[1] = (int32_t)a.w[2] * b.w[2] + (int32_t)a.w[3] * b.w[3];
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_madd_epi16(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)));
     return r;
 }
 
@@ -1583,9 +1682,24 @@ static inline RecompMmx MMX_PXOR(RecompMmx a, RecompMmx b)  { RecompMmx r; r.q =
         return r;                                                       \
     }
 RECOMP_MMX_SHIFT(MMX_PSLLW, 4, uw, 16, (uint16_t)(a.uw[i] << cnt))
-RECOMP_MMX_SHIFT(MMX_PSRLW, 4, uw, 16, (uint16_t)(a.uw[i] >> cnt))
-RECOMP_MMX_SHIFT(MMX_PSLLD, 2, ud, 32, (uint32_t)(a.ud[i] << cnt))
-RECOMP_MMX_SHIFT(MMX_PSRLD, 2, ud, 32, (uint32_t)(a.ud[i] >> cnt))
+static __forceinline RecompMmx MMX_PSRLW(RecompMmx a, uint64_t count) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_srl_epi16(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)count)));
+    return r;
+}
+static __forceinline RecompMmx MMX_PSLLD(RecompMmx a, uint64_t count) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_sll_epi32(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)count)));
+    return r;
+}
+static __forceinline RecompMmx MMX_PSRLD(RecompMmx a, uint64_t count) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_srl_epi32(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)count)));
+    return r;
+}
 
 static inline RecompMmx MMX_PSLLQ(RecompMmx a, uint64_t cnt) {
     RecompMmx r; r.q = (cnt >= 64) ? 0 : (a.q << cnt); return r;
@@ -1598,31 +1712,36 @@ static inline RecompMmx MMX_PSRAW(RecompMmx a, uint64_t cnt) {
     for (i = 0; i < 4; i++) r.w[i] = (int16_t)(a.w[i] >> c);
     return r;
 }
-static inline RecompMmx MMX_PSRAD(RecompMmx a, uint64_t cnt) {
-    RecompMmx r; int i; uint64_t c = (cnt >= 32) ? 31 : cnt;
-    for (i = 0; i < 2; i++) r.d[i] = (int32_t)(a.d[i] >> c);
+static __forceinline RecompMmx MMX_PSRAD(RecompMmx a, uint64_t cnt) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_sra_epi32(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)cnt)));
     return r;
 }
 
 /* -- unpack / pack ---------------------------------------------- */
-static inline RecompMmx MMX_PUNPCKLBW(RecompMmx a, RecompMmx b) {
-    RecompMmx r; int i;
-    for (i = 0; i < 4; i++) { r.ub[i*2] = a.ub[i]; r.ub[i*2+1] = b.ub[i]; }
+static __forceinline RecompMmx MMX_PUNPCKLBW(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_unpacklo_epi8(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)));
     return r;
 }
-static inline RecompMmx MMX_PUNPCKHBW(RecompMmx a, RecompMmx b) {
-    RecompMmx r; int i;
-    for (i = 0; i < 4; i++) { r.ub[i*2] = a.ub[i+4]; r.ub[i*2+1] = b.ub[i+4]; }
+static __forceinline RecompMmx MMX_PUNPCKHBW(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(_mm_unpacklo_epi8(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)), 8));
     return r;
 }
-static inline RecompMmx MMX_PUNPCKLWD(RecompMmx a, RecompMmx b) {
-    RecompMmx r; int i;
-    for (i = 0; i < 2; i++) { r.uw[i*2] = a.uw[i]; r.uw[i*2+1] = b.uw[i]; }
+static __forceinline RecompMmx MMX_PUNPCKLWD(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_unpacklo_epi16(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)));
     return r;
 }
-static inline RecompMmx MMX_PUNPCKHWD(RecompMmx a, RecompMmx b) {
-    RecompMmx r; int i;
-    for (i = 0; i < 2; i++) { r.uw[i*2] = a.uw[i+2]; r.uw[i*2+1] = b.uw[i+2]; }
+static __forceinline RecompMmx MMX_PUNPCKHWD(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(_mm_unpacklo_epi16(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q)), 8));
     return r;
 }
 static inline RecompMmx MMX_PUNPCKLDQ(RecompMmx a, RecompMmx b) {
@@ -1637,16 +1756,18 @@ static inline RecompMmx MMX_PACKSSWB(RecompMmx a, RecompMmx b) {
     for (i = 0; i < 4; i++) r.b[i + 4] = recomp_sat_i8(b.w[i]);
     return r;
 }
-static inline RecompMmx MMX_PACKUSWB(RecompMmx a, RecompMmx b) {
-    RecompMmx r; int i;
-    for (i = 0; i < 4; i++) r.ub[i]     = recomp_sat_u8(a.w[i]);
-    for (i = 0; i < 4; i++) r.ub[i + 4] = recomp_sat_u8(b.w[i]);
+static __forceinline RecompMmx MMX_PACKUSWB(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    __m128i words = _mm_unpacklo_epi64(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q));
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_packus_epi16(words, _mm_setzero_si128()));
     return r;
 }
-static inline RecompMmx MMX_PACKSSDW(RecompMmx a, RecompMmx b) {
-    RecompMmx r; int i;
-    for (i = 0; i < 2; i++) r.w[i]     = recomp_sat_i16(a.d[i]);
-    for (i = 0; i < 2; i++) r.w[i + 2] = recomp_sat_i16(b.d[i]);
+static __forceinline RecompMmx MMX_PACKSSDW(RecompMmx a, RecompMmx b) {
+    RecompMmx r;
+    __m128i words = _mm_unpacklo_epi64(
+        _mm_cvtsi64_si128((int64_t)a.q), _mm_cvtsi64_si128((int64_t)b.q));
+    r.q = (uint64_t)_mm_cvtsi128_si64(_mm_packs_epi32(words, _mm_setzero_si128()));
     return r;
 }
 

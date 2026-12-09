@@ -213,6 +213,51 @@ static NTSTATUS xbox_wait_result_to_ntstatus(DWORD result, ULONG count)
     }
 }
 
+#if defined(SMT9_NATIVE_EXECUTION) && defined(_WIN64)
+static INIT_ONCE short_delay_once = INIT_ONCE_STATIC_INIT;
+static DWORD short_delay_slot;
+
+static VOID CALLBACK short_delay_close(PVOID value)
+{
+    CloseHandle(value);
+}
+
+static BOOL CALLBACK short_delay_init(PINIT_ONCE once,PVOID parameter,PVOID *context)
+{
+    (void)once;
+    (void)parameter;
+    (void)context;
+    short_delay_slot=FlsAlloc(short_delay_close);
+    return short_delay_slot!=FLS_OUT_OF_INDEXES;
+}
+
+static DWORD short_delay_wait(DWORD milliseconds,BOOLEAN alertable)
+{
+    if(!InitOnceExecuteOnce(&short_delay_once,short_delay_init,NULL,NULL))
+        return WAIT_FAILED;
+
+    // Guest threads can wait concurrently after releasing the guest CPU.
+    HANDLE timer=FlsGetValue(short_delay_slot);
+    if(!timer) {
+        timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                   TIMER_MODIFY_STATE|SYNCHRONIZE);
+        if(!timer)
+            return WAIT_FAILED;
+        if(!FlsSetValue(short_delay_slot,timer)) {
+            CloseHandle(timer);
+            return WAIT_FAILED;
+        }
+    }
+
+    LARGE_INTEGER due;
+    due.QuadPart=-(LONGLONG)milliseconds*10000;
+    if(!SetWaitableTimer(timer,&due,0,NULL,NULL,FALSE))
+        return WAIT_FAILED;
+    DWORD result=WaitForSingleObjectEx(timer,INFINITE,alertable);
+    return result==WAIT_OBJECT_0?WAIT_TIMEOUT:result;
+}
+#endif
+
 static DWORD checkpoint_wait(ULONG count,const HANDLE *handles,BOOL wait_all,
                            KPROCESSOR_MODE mode,BOOLEAN alertable,DWORD milliseconds,int signal_wait)
 {
@@ -261,7 +306,13 @@ static DWORD checkpoint_wait(ULONG count,const HANDLE *handles,BOOL wait_all,
             signal_pending=0;xbox_kernel_wait_mark_signalled();
             if(result==0xc0)result=WAIT_IO_COMPLETION;
         } else if(signal_wait) result=WaitForSingleObjectEx(owned[1],slice,alertable);
-        else result=count?WaitForMultipleObjectsEx(count,owned,wait_all,slice,alertable):SleepEx(slice,alertable);
+        else if(count==1) result=WaitForSingleObjectEx(owned[0],slice,alertable);
+        else if(count) result=WaitForMultipleObjectsEx(count,owned,wait_all,slice,alertable);
+#if defined(SMT9_NATIVE_EXECUTION) && defined(_WIN64)
+        // Short native delays are limited by SleepEx's clock-tick rounding.
+        else if(slice && slice<=2) result=short_delay_wait(slice,alertable);
+#endif
+        else result=SleepEx(slice,alertable);
         xbox_QueueThreadWaitEnd(associated_queue);
         if (!count && result==0) result=WAIT_TIMEOUT;
         /* A final-slice timeout already completes the remaining interval.

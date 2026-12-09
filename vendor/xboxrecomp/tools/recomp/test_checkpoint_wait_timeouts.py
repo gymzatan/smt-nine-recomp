@@ -35,6 +35,9 @@ static DWORD observed_objects(DWORD count,const HANDLE *objects,BOOL all,DWORD m
     DWORD result=observed_sleep(ms,alertable);
     return result?result:WAIT_TIMEOUT;
 }
+static DWORD observed_object(HANDLE object,DWORD ms,BOOL alertable) {
+    return observed_objects(1,&object,FALSE,ms,alertable);
+}
 typedef int KPROCESSOR_MODE;
 #define UserMode 1
 #define XBOX_WAIT_USER_APC 0x10000u
@@ -66,10 +69,12 @@ void xbox_kernel_wait_boundary(uint32_t remaining) {
 }
 #define GetTickCount64 observed_tick
 #define SleepEx observed_sleep
+#define WaitForSingleObjectEx observed_object
 #define WaitForMultipleObjectsEx observed_objects
 ''' + body + r'''
 #undef GetTickCount64
 #undef SleepEx
+#undef WaitForSingleObjectEx
 #undef WaitForMultipleObjectsEx
 int main(int argc,char **argv) {
     assert(argc==2);

@@ -37,6 +37,14 @@ void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned 
 /* Publish consecutive VP method writes under a single device lock. */
 void mcpx_apu_mmio_write_vp_sequence(MCPXAPUState *d, const uint32_t writes[][2], unsigned count);
 
+/* The caller has already validated every offset as an aligned VP method. */
+void mcpx_apu_submit_vp_sequence(MCPXAPUState *d, const uint32_t writes[][2], unsigned count);
+
+#ifdef _WIN32
+/* Only the three volume packets checked by the native code generator. */
+void mcpx_apu_submit_generated_volume_values(MCPXAPUState *d, const uint32_t *values, unsigned count);
+#endif
+
 void mcpx_ac97_init(void);
 void mcpx_ac97_frame(void);
 int mcpx_ac97_irq_pending(void);

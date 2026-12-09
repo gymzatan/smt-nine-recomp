@@ -1,3 +1,8 @@
+#include "grid_exception_route.h"
+#ifdef SMT9_NATIVE_EXECUTION
+#include "native_block.h"
+#include "native_group_runtime.h"
+#endif
 /**
  * Shin Megami Tensei NINE - Recompiled Game Entry Point
  *
@@ -39,6 +44,7 @@
 #include "config.h"
 #include "font_assets.h"
 #include "error_log.h"
+#include "sound_row_fault.h"
 #include "kernel/xbox_memory_layout.h"
 static NineConfig s_display={.interface_language=SMT9_DEFAULT_UI_LANGUAGE_W};
 int smt9_is_japanese(void){return !wcscmp(s_display.language,L"Japanese");}
@@ -338,8 +344,12 @@ static void write_crash_ram(void)
     UnmapViewOfFile(ram);
 }
 
-static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
+static LONG CALLBACK veh_handler_consume(PEXCEPTION_POINTERS ep)
 {
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
+        ep->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION)
+        smt9_sound_lookup_materialize_fault(ep->ContextRecord);
+
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
         nine_error_log_exception("Native stack overflow",ep);
         fprintf(stderr, "[CRASH] native stack overflow RIP=0x%llX guest ESP=0x%08X\n",
@@ -350,8 +360,7 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
         uintptr_t fault_addr = ep->ExceptionRecord->ExceptionInformation[1];
 
-        uint32_t fault_xbox_va =
-            (uint32_t)(fault_addr - (uintptr_t)g_xbox_mem_offset);
+        const uint32_t fault_xbox_va = xbox_GuestFaultAddress(fault_addr);
         if (fault_xbox_va >= 0xFD000000u && fault_xbox_va < 0xFE000000u &&
             nv2a_hook_handle_mmio(ep->ContextRecord, fault_addr, fault_xbox_va,
                                   ep->ExceptionRecord->ExceptionInformation[0] ? 1 : 0)) {
@@ -368,18 +377,10 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
             return EXCEPTION_CONTINUE_EXECUTION;
 
         /* Dispatch original APU register and DSP-window accesses. */
-        {
-            uint32_t xbox_va =
-                (uint32_t)(fault_addr - (uintptr_t)g_xbox_mem_offset);
-
-            if (xbox_va >= APU_TRAP_BASE && xbox_va < APU_TRAP_END
-                    && apu_hook_handle_mmio(
-                           ep->ContextRecord, fault_addr, xbox_va,
-                           ep->ExceptionRecord->ExceptionInformation[0]
-                               ? 1 : 0)) {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-        }
+        if (fault_xbox_va >= APU_TRAP_BASE && fault_xbox_va < APU_TRAP_END &&
+            apu_hook_handle_mmio(ep->ContextRecord, fault_addr, fault_xbox_va,
+                                 ep->ExceptionRecord->ExceptionInformation[0] ? 1 : 0))
+            return EXCEPTION_CONTINUE_EXECUTION;
 
         if(ep->ExceptionRecord->ExceptionInformation[0]<=1 && nv2a_pb_handle_memory_fault(fault_addr,(int)ep->ExceptionRecord->ExceptionInformation[0]))
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -393,7 +394,7 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
         fprintf(stderr, "  Xbox regs: ebx=0x%08X esi=0x%08X edi=0x%08X\n",
             g_ebx, g_esi, g_edi);
         fprintf(stderr, "  Xbox VA of fault: 0x%08X\n",
-            (uint32_t)(fault_addr - (uintptr_t)g_xbox_mem_offset));
+            fault_xbox_va);
         write_crash_ram();
         print_guest_context((void *)ep->ContextRecord->Rip);
 
@@ -429,12 +430,31 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
+{
+#ifdef SMT9_NATIVE_EXECUTION
+    const EXCEPTION_RECORD *fault = ep->ExceptionRecord;
+    if (fault->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && fault->NumberParameters >= 2 &&
+        fault->ExceptionInformation[0] == 1 && xbox_HandleNativeCodeWrite(fault->ExceptionInformation[1]))
+        return EXCEPTION_CONTINUE_EXECUTION;
+#endif
+    return smt9_grid_route_exception(ep, veh_handler_consume);
+}
+
+
 /* ── WinMain ───────────────────────────────────────────────── */
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
                    LPSTR lpCmdLine, int nCmdShow)
 {
     xbox_SetFatalErrorReporter(nine_error_log_fatal);
+#if defined(SMT9_NATIVE_EXECUTION) && defined(_WIN64)
+    if (!xbox_ReserveNativeIdentityRam()) {
+        fprintf(stderr, "[STOP] Windows could not reserve the game's direct RAM addresses (%lu).\n",
+                GetLastError());
+        return 5;
+    }
+#endif
     void *xbe_data = NULL;
     size_t xbe_size = 0;
 
@@ -511,6 +531,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * allocates. Failure is not fatal -- the handler prints no name. */
     SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
     SymInitialize(GetCurrentProcess(), NULL, TRUE);
+#ifdef SMT9_NATIVE_EXECUTION
+    if (!smt9_native_group_prepare()) {
+        fprintf(stderr, "[STOP] Could not index native CPU metadata.\n");
+        return 5;
+    }
+    xbox_SetPhysicalRestoreObserver(smt9_native_block_reset_transfers);
+    xbox_SetKernelReturnApcEbpObserver(smt9_native_group_capture_apc_ebp);
+#endif
     AddVectoredExceptionHandler(1, veh_handler);
     ULONG stack_guarantee = 65536;
     SetThreadStackGuarantee(&stack_guarantee);
@@ -542,6 +570,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         return 5;
     }
     nv2a_get_state()->pfifo.method_consumer = nv2a_pb_exec_method;
+    /* The D3D ring wait at 0x2F6E4B reads [device+0x34] as its fence pointer. */
+    xbox_SetNv2aCommandRingFence(0x0030BEFCu, 0x34u);
     extern const FramebufferNativeRenderer *nv2a_pb_native_renderer(void);
     xbox_FramebufferWindowSetRenderer(nv2a_pb_native_renderer());
 
@@ -634,6 +664,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     xbox_WatchdogStart();
 
     /* Step 7: Call the recompiled entry point */
+#ifdef SMT9_NATIVE_EXECUTION
+    xbox_EnableNativeCodeSeals();
+    smt9_native_block_set_code_seal(xbox_NativeCodeSeal);
+#endif
     printf("\nStarting game...\n");
     fflush(stdout);
 

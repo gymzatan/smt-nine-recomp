@@ -42,7 +42,8 @@ def test_build_language_dependencies_and_resume(tmp_path,monkeypatch,chinese,dir
         elif '--build' in command:
             write('smt9_recomp.exe');write('Config.exe');write('Updater.exe')
             if 'English-test' in text:
-                assert calls[-2]=='import-generation'
+                assert calls[-3]=='import-generation'
+                assert '-DSMT9_IMPORTED_LANGUAGE_ID=English' in calls[-2]
                 write('runtime/languages/packages/English-test/bin/smt9_recomp.exe')
     monkeypatch.setattr(build,'run',run)
     def extract(*args):
@@ -56,8 +57,13 @@ def test_build_language_dependencies_and_resume(tmp_path,monkeypatch,chinese,dir
         assert with_chinese==chinese;calls.append('images')
         write('runtime/native_game_jp.xbe')
         write('runtime/native_game.xbe' if chinese else 'build/localization/native_codegen.xbe')
-    def generate(image,destination):
-        assert image.is_file();calls.append('generation');write('build/generated/shared.c')
+    def generate(image,destination,*,emit_native_group):
+        assert image.is_file() and destination==tmp_path/'build/generated'
+        assert emit_native_group
+        calls.append('generation')
+        outputs=('shared.c','native_group/group.asm','native_group/resume_sites.inc')
+        files={name:build.digest(write('build/generated/'+name)) for name in outputs}
+        write('build/generated/receipt.json').write_text(json.dumps({'files':files}),encoding='utf-8')
     modules={
         'extract_iso':SimpleNamespace(extract=extract,verify_existing=lambda destination:{'iso_sha256':'reference-container-with-identical-game-files'},
             input_record=lambda path:source_record if path==iso else {'iso_sha256':'different-input'}),
@@ -76,11 +82,35 @@ def test_build_language_dependencies_and_resume(tmp_path,monkeypatch,chinese,dir
     assert (tmp_path/'runtime/fonts').exists()==chinese
     assert (tmp_path/'runtime/native_game.xbe').exists()==chinese
     assert any('-DSMT9_WITH_CHINESE='+('ON' if chinese else 'OFF') in call for call in calls)
+    assert any('-DSMT9_NATIVE_EXECUTION=ON' in call for call in calls)
     receipt=json.loads((tmp_path/'build/completion.json').read_text())
     assert receipt['with_chinese']==chinese
     assert ('ffmpeg' in receipt)==chinese
+    progress=json.loads((tmp_path/'build/progress.json').read_text())
+    assert set(progress['completed']['generation'])=={
+        'build/generated/shared.c','build/generated/receipt.json',
+        'build/generated/native_group/group.asm','build/generated/native_group/resume_sites.inc',
+    }
+    sites=tmp_path/'build/generated/native_group/resume_sites.inc'
+    contents=sites.read_bytes()
+    sites.write_bytes(b'changed')
+    with pytest.raises(ValueError,match='Completed build output changed: .*resume_sites.inc'):
+        build.build(iso,2,resume=True,with_chinese=chinese)
+    sites.write_bytes(contents)
     build.build(iso,2,resume=True,with_chinese=chinese)
     assert calls.count('retail')==calls.count('generation')==calls.count('images')==1
+
+    progress_path=tmp_path/'build/progress.json'
+    progress=json.loads(progress_path.read_text())
+    generation=progress['completed']['generation']
+    for path in tuple(generation):
+        if '/native_group/' in path:
+            del generation[path]
+    progress_path.write_text(json.dumps(progress))
+    build.build(iso,2,resume=True,with_chinese=chinese)
+    assert calls.count('retail')==calls.count('images')==1
+    assert calls.count('generation')==2
+
     protected={p:p.read_bytes() for p in (tmp_path/'data').rglob('*') if p.is_file()}
     previous_calls=len(calls)
     package=tmp_path/'runtime/languages/packages/English-test'
@@ -90,17 +120,21 @@ def test_build_language_dependencies_and_resume(tmp_path,monkeypatch,chinese,dir
     (tmp_path/'runtime/languages/English.ini').write_text('[Language]\nState=Ready\nPackage=English-test\n',encoding='utf-16')
     def refresh(imported):
         assert imported==package
-        assert calls.count('generation')==2
+        assert calls.count('generation')==3
         calls.append('import-generation')
         return {'changed_functions':['current'],'new_helpers':[]}
-    monkeypatch.setitem(sys.modules,'import_language',SimpleNamespace(refresh_generated=refresh))
+    def configure_imported(imported,language,cmake,ninja):
+        assert imported==package and language=='English'
+        return [cmake,'-B',imported/'build','-DSMT9_IMPORTED_LANGUAGE_ID='+language]
+    monkeypatch.setitem(sys.modules,'import_language',SimpleNamespace(
+        refresh_generated=refresh,imported_build_configuration=configure_imported))
     build.build(None,2,update=True)
     updated=json.loads((package/'receipt.json').read_text())
     assert updated['changed_functions']==['current'] and updated['name']=='English'
     assert updated['executable_sha256']==build.digest(package/'bin/smt9_recomp.exe')
     assert calls.count('retail')==1
     assert calls.count('images')==(2 if chinese else 1)
-    assert calls.count('generation')==2
+    assert calls.count('generation')==3
     assert not {'ffmpeg','ffprobe'} & set(calls[previous_calls:])
     assert all(p.read_bytes()==content for p,content in protected.items())
     assert json.loads((tmp_path/'build/completion.json').read_text())['with_chinese']==chinese
@@ -134,6 +168,8 @@ def test_import_refresh_uses_generator_and_preserves_failed_sources(tmp_path,mon
         destination.mkdir()
         (destination/'recomp_0087.c').write_text('current native producer')
         (destination/'recomp_funcs.h').write_text('current declarations')
+        (destination/'native_group').mkdir()
+        (destination/'native_group/group.asm').write_text('current native code')
         if fail: raise ValueError('unsupported imported code')
         return {'changed_functions':['original identity'],'new_helpers':[]}
     monkeypatch.setattr(importer,'generate',generate)
@@ -145,9 +181,44 @@ def test_import_refresh_uses_generator_and_preserves_failed_sources(tmp_path,mon
         assert importer.refresh_generated(package)['changed_functions']==['original identity']
         assert (generated/'recomp_0087.c').read_text()=='current native producer'
         assert (generated/'recomp_funcs.h').read_text()=='current declarations'
+        assert (generated/'native_group/group.asm').read_text()=='current native code'
         assert not (generated/'recomp_imported_helpers.c').exists()
         assert (generated/'notes.txt').read_bytes()==before['notes.txt']
     assert list(package.glob('source-update-*'))==[]
+
+
+@pytest.mark.parametrize('chinese',[False,True])
+def test_import_generation_uses_shared_native_plan(tmp_path,monkeypatch,chinese):
+    sys.path.insert(0,str(ROOT))
+    spec=importlib.util.spec_from_file_location('nine_import_native',ROOT/'import_language.py')
+    importer=importlib.util.module_from_spec(spec);spec.loader.exec_module(importer)
+    monkeypatch.setattr(importer,'ROOT',tmp_path)
+    codegen=tmp_path/('runtime/native_game.xbe' if chinese else 'build/localization/native_codegen.xbe')
+    codegen.parent.mkdir(parents=True)
+    codegen.write_bytes(b'shared codegen image')
+    images=tmp_path/'build/localization/images.json'
+    images.parent.mkdir(parents=True,exist_ok=True)
+    images.write_text(json.dumps({'with_chinese':chinese}))
+    shared=tmp_path/'build/generated'
+    shared.mkdir()
+    plan={'roots':[0x1000],'runtime_dispatch':True,'indirect':{'8192':[0x3000]},'indirect_cells':{}}
+    (shared/'receipt.json').write_text(json.dumps({'image_sha256':importer.digest(codegen),'native_plan':plan}))
+    package=tmp_path/'English-package'
+    prepared=(object(), {0x2000}, {0x3000:{}}, [])
+    monkeypatch.setattr(importer,'prepare_imported_code',lambda *args:prepared)
+    def generate(image,destination,**options):
+        assert image==codegen and destination==package/'generated'
+        assert options=={'emit_native_group':True,'native_roots':[0x1000],'native_runtime_dispatch':True,
+                         'native_indirect':{0x2000:[0x3000]},'native_indirect_cells':{},'imported_code':prepared}
+        destination.mkdir(parents=True)
+        (destination/'receipt.json').write_text(json.dumps({'native_plan':plan}))
+    monkeypatch.setitem(sys.modules,'generate',SimpleNamespace(generate=generate))
+    assert importer.generate(package)=={'changed_functions':['00002000'],'new_helpers':['00003000'],
+                                        'changed_bytes_without_existing_function':[]}
+    assert '-DSMT9_NATIVE_EXECUTION=ON' in importer.imported_build_configuration(package,'English','cmake','ninja')
+    codegen.write_bytes(b'other source')
+    with pytest.raises(ValueError,match='different shared code-generation image'):
+        importer.generate(package)
 
 
 @pytest.mark.parametrize('chinese',[False,True])

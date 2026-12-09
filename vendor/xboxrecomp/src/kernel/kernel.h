@@ -21,6 +21,7 @@
  */
 #include "platform/xbox_winnt.h"
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdio.h>
 
@@ -500,6 +501,7 @@ void xbox_kernel_set_thunk_address(uint32_t xbox_va, uint32_t count);
  * zeroed if never configured.
  */
 void xbox_kernel_get_thunk_address(uint32_t *xbox_va, uint32_t *count);
+void (*xbox_kernel_resolve_import(uint32_t import_cell, uint32_t target, int *preserves_fp))(void);
 
 extern ULONG_PTR xbox_kernel_thunk_table[XBOX_KERNEL_THUNK_TABLE_SIZE];
 
@@ -829,7 +831,9 @@ uint32_t xbox_kernel_wait_begin(uint32_t);
 void    xbox_kernel_wait_boundary(uint32_t);
 void    xbox_kernel_wait_apc_begin(uint32_t);
 void    xbox_kernel_wait_apc_end(void);
+#ifdef SMT9_CHECKPOINT_TEST_HOOK
 void    xbox_kernel_set_checkpoint_hook(void (*)(void));
+#endif
 typedef struct XboxThreadCreationState {
     int32_t call_count, mode;
 } XboxThreadCreationState;
@@ -861,6 +865,8 @@ int xbox_CheckpointQuiesceThreads(void *);
 int xbox_CheckpointApplyThreads(void *, XboxCheckpointRoot *, unsigned *);
 void xbox_CheckpointFreeThreads(void *);
 void xbox_RunGuestRoot(void (*)(void));
+HANDLE xbox_BorrowGuestFile(uint32_t token);
+void xbox_SetGuestDiscardCallback(void (*callback)(void));
 unsigned xbox_CheckpointGuestRootCount(void);
 void guest_cpu_join(void);
 int guest_cpu_is_held(void);
@@ -877,11 +883,25 @@ int xbox_CheckpointSaveMachine(FILE *, DWORD);
 int xbox_CheckpointLoadMachine(FILE *, int, DWORD);
 typedef struct XboxFileOpenState {
     DWORD access, share, flags, options, device;
+    DWORD cache_mark;
     int64_t position;
     WCHAR path[MAX_PATH];
 } XboxFileOpenState;
+typedef char XboxFileOpenStatePositionOffset[offsetof(XboxFileOpenState,position)==24?1:-1];
+int xbox_QueryFileObjectState(HANDLE, XboxFileOpenState *);
 int xbox_CaptureFileOpenState(HANDLE, XboxFileOpenState *);
 #ifdef _WIN32
+typedef struct XboxCheckpointCacheFile {
+    HANDLE metadata;
+    FILE_BASIC_INFO original;
+    DWORD saved_mark;
+    int changed;
+} XboxCheckpointCacheFile;
+int xbox_CheckpointIsCachePath(const WCHAR *);
+int xbox_PrepareCheckpointCacheFile(const XboxFileOpenState *, XboxCheckpointCacheFile *);
+HANDLE xbox_RestoreFileOpenState(const XboxFileOpenState *, XboxCheckpointCacheFile *);
+int xbox_CommitCheckpointCacheFile(XboxCheckpointCacheFile *);
+int xbox_UndoCheckpointCacheFile(XboxCheckpointCacheFile *);
 enum { XBOX_DIRECTORY_CURSOR_CAPACITY = 64 };
 typedef struct XboxDirectoryCursor {
     WCHAR pattern[MAX_PATH], last_name[MAX_PATH];
@@ -897,10 +917,10 @@ int xbox_PrepareDirectoryCursor(const XboxFileOpenState *, const XboxDirectoryCu
 int xbox_ApplyDirectoryCursor(HANDLE, XboxPreparedDirectoryCursor *);
 #endif
 int xbox_ValidateFileOpenState(const XboxFileOpenState *);
-HANDLE xbox_RestoreFileOpenState(const XboxFileOpenState *);
 void xbox_FileHandleDuplicated(HANDLE, HANDLE, int);
 void xbox_FileHandleClosed(HANDLE);
 uint32_t xbox_FileHandleDevice(HANDLE);
+int xbox_QueryFileHandleDevice(HANDLE, uint32_t *);
 BOOL xbox_FileObjectPath(PXBOX_OBJECT_ATTRIBUTES,WCHAR*,DWORD);
 typedef struct XboxFileOpenLookup {
     uint32_t device;
@@ -922,10 +942,17 @@ int xbox_CheckpointWriteObjects(FILE *);
 int xbox_CheckpointLoadObjects(FILE *, const XboxCheckpointRoot *, unsigned);
 #ifdef _WIN32
 typedef struct XboxCheckpointDirectories XboxCheckpointDirectories;
+typedef struct XboxCheckpointCacheFiles XboxCheckpointCacheFiles;
+int xbox_CheckpointPrepareCacheFiles(FILE *, XboxCheckpointCacheFiles **);
+int xbox_CheckpointCommitCacheFiles(XboxCheckpointCacheFiles *);
+int xbox_CheckpointUndoCacheFiles(XboxCheckpointCacheFiles *);
+void xbox_CheckpointDiscardCacheFiles(XboxCheckpointCacheFiles *);
 int xbox_CheckpointPrepareDirectories(FILE *, XboxCheckpointDirectories **);
 void xbox_CheckpointDiscardDirectories(XboxCheckpointDirectories *);
 int xbox_CheckpointLoadPreparedObjects(FILE *, const XboxCheckpointRoot *, unsigned,
                                        XboxCheckpointDirectories *);
+int xbox_CheckpointLoadPreparedObjectsWithCacheFiles(FILE *, const XboxCheckpointRoot *, unsigned,
+                                       XboxCheckpointDirectories *, XboxCheckpointCacheFiles *);
 #endif
 typedef struct XboxCriticalSectionState {
     uint32_t address, owner[4], depth, site;
@@ -943,6 +970,9 @@ int nv2a_gpu_load_checkpoint(FILE *);
 void xbox_CheckpointEnd(void);
 #define XBOX_WAIT_USER_APC 0x10000u
 int xbox_DeliverThreadApcs(BOOLEAN user_apcs);
+/* The translated caller can provide its live EBP for a kernel-return APC. */
+struct RecompContFrame;
+void xbox_SetKernelReturnApcEbpObserver(void (*observe)(const struct RecompContFrame *, uint32_t *));
 int xbox_ThreadApcsEnabled(void);
 DWORD xbox_nt_timeout_to_ms(PLARGE_INTEGER Timeout);
 uint32_t xbox_QueueThreadWaitBegin(void);
@@ -1117,6 +1147,7 @@ NTSTATUS __stdcall xbox_HalReadSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode,
 NTSTATUS __stdcall xbox_HalWriteSMBusValue(UCHAR SlaveAddress, UCHAR CommandCode, BOOLEAN WriteWordValue, ULONG DataValue);
 
 VOID    __stdcall xbox_HalRegisterShutdownNotification(PVOID ShutdownRegistration, BOOLEAN Register);
+extern void (*xbox_GraphicsCacheSave)(void);
 VOID       __stdcall xbox_DbgBreakPoint(void);
 ULONGLONG  __stdcall xbox_KeQueryInterruptTime(void);
 BOOLEAN __stdcall xbox_KeDisconnectInterrupt(PXBOX_KINTERRUPT Interrupt);

@@ -176,6 +176,14 @@ impl JitEngine {
 
     /// Invalidate all cached blocks and release compiled code memory.
     pub fn invalidate_cache(&mut self) {
+        // Creation, reset and bootstrap can all precede the first compilation.
+        // Both cache types receive entries only after a function is declared.
+        // Even an evicted block still has a declaration until its module is freed.
+        if let Some(module) = &self.module
+            && module.declarations().get_functions().next().is_none()
+        {
+            return;
+        }
         self.cache.invalidate_all();
         self.instr_cache.clear();
         if let Some(old) = self.module.replace(Self::new_module()) {
@@ -560,24 +568,26 @@ impl DspState {
             // Evict if dirty or if a DO loop boundary falls within the block.
             // When stop_pc <= pc, the loop boundary is behind us (e.g. subroutine
             // called from inside a DO loop) and doesn't affect this block.
-            if let Some(block) = &mut jit.cache.blocks[pc as usize] {
-                let needs_evict = (stop_pc > pc && stop_pc < block.end_pc)
-                    || (block.generation != self.pram_dirty.generation
-                        && self.pram_dirty.is_range_dirty(pc, block.end_pc));
-                if needs_evict {
-                    jit.cache.blocks[pc as usize] = None;
-                } else {
-                    block.generation = self.pram_dirty.generation;
+            let block = match jit.cache.blocks[pc as usize] {
+                Some(mut block)
+                    if !(stop_pc > pc && stop_pc < block.end_pc)
+                        && (block.generation == self.pram_dirty.generation
+                            || !self.pram_dirty.is_range_dirty(pc, block.end_pc)) =>
+                {
+                    if block.generation != self.pram_dirty.generation {
+                        block.generation = self.pram_dirty.generation;
+                        jit.cache.blocks[pc as usize] = Some(block);
+                    }
+                    block
                 }
-            }
-
-            if jit.cache.blocks[pc as usize].is_none() {
-                let block = jit.compile_block(pc, stop_pc, self.pram_dirty.generation, &self.map);
-                self.pram_dirty.clear_dirty_range(pc, block.end_pc);
-                jit.cache.blocks[pc as usize] = Some(block);
-            }
-
-            let block = jit.cache.blocks[pc as usize].unwrap();
+                _ => {
+                    jit.cache.blocks[pc as usize] = None;
+                    let block = jit.compile_block(pc, stop_pc, self.pram_dirty.generation, &self.map);
+                    self.pram_dirty.clear_dirty_range(pc, block.end_pc);
+                    jit.cache.blocks[pc as usize] = Some(block);
+                    block
+                }
+            };
             let consumed = unsafe { (block.func)(self as *mut DspState) };
             self.exit_requested = false;
 
@@ -646,6 +656,12 @@ mod tests {
     #[test]
     fn test_invalidate_cache() {
         let mut jit = JitEngine::new(PRAM_SIZE);
+        let initial_isa = std::ptr::from_ref(jit.module.as_ref().unwrap().isa()).cast::<()>();
+        jit.invalidate_cache();
+        assert_eq!(
+            initial_isa,
+            std::ptr::from_ref(jit.module.as_ref().unwrap().isa()).cast::<()>()
+        );
         let mut xram = [0u32; XRAM_SIZE];
         let mut yram = [0u32; YRAM_SIZE];
         let mut pram = [0u32; PRAM_SIZE];
@@ -657,6 +673,15 @@ mod tests {
         jit.invalidate_cache();
         assert!(jit.cache.blocks.iter().all(|b| b.is_none()));
         assert!(jit.instr_cache.is_empty());
+        assert!(
+            jit.module
+                .as_ref()
+                .unwrap()
+                .declarations()
+                .get_functions()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

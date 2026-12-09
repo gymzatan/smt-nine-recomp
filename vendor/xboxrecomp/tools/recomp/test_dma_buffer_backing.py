@@ -22,6 +22,18 @@ int nv2a_pb_host_write_begin(void *address, size_t bytes) {
     (void)address; (void)bytes; abort();
 }
 void nv2a_pb_host_write_end(int held) { (void)held; abort(); }
+BOOL xbox_ProtectGuestMemory(void *address,size_t bytes,DWORD protection,DWORD *previous) {
+    (void)address; (void)bytes; (void)protection; (void)previous; abort();
+}
+void xbox_RetireNativeCodeRange(const void *address,size_t bytes) {
+    (void)address; (void)bytes; abort();
+}
+DWORD xbox_NativeCodeGuestProtection(const void *address,DWORD protection) {
+    (void)address; (void)protection; abort();
+}
+SIZE_T xbox_QueryGuestMemory(const void *address,MEMORY_BASIC_INFORMATION *information) {
+    (void)address; (void)information; abort();
+}
 static uint8_t cpu[8192];
 static uint32_t allocation = 0x80001000;
 void xbox_log(int a,const char *b,const char *c,...) { }
@@ -46,6 +58,9 @@ int main(int argc,char **argv) {
         (void *)((uintptr_t)xbox_GetMemoryOffset()+0x80004080));
     if(argc>1 && strcmp(argv[1],"cross")==0) xbox_ResolvePhysicalBuffer(0x1FFF,2);
     if(argc>1 && strcmp(argv[1],"span")==0) xbox_ResolvePhysicalBuffer(0x03FFFFFF,2);
+
+    const uint32_t removed_guest = 0x00700000;
+    assert(xbox_MmGetPhysicalAddress((void *)(uintptr_t)removed_guest) == 0x2000);
 
     /* Restore an existing archive with aliases in non-physical order. */
     static const uint32_t records[]={2,0x006DF000,0x03FFF000,0x006E0000,0x3000};
@@ -75,6 +90,12 @@ int main(int argc,char **argv) {
     assert(fread(written,sizeof written,1,archive)==1 && !memcmp(written,records,sizeof records));
     assert(fgetc(archive)==EOF);
     fclose(archive);
+
+    /* A guest page omitted by the checkpoint has no old identity. */
+    allocation = 0x80006000;
+    assert(xbox_MmGetPhysicalAddress((void *)(uintptr_t)(removed_guest + 7)) == 0x6007);
+    assert(xbox_MmGetPhysicalAddress((void *)(uintptr_t)(removed_guest + 8)) == 0x6008);
+    assert(allocation == 0x80007000);
     return 0;
 }
 '''
