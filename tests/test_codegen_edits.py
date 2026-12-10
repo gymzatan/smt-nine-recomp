@@ -310,16 +310,18 @@ def test_native_frameless_standard_call_preserves_the_guest_stack_frame(generato
     assert "mov ebp," not in ordinary
 
 
-def test_native_tail_return_restores_the_frame_saved_before_rebinding(generator, monkeypatch, tmp_path):
+@pytest.mark.parametrize("framed", (False, True))
+def test_native_tail_preserves_the_physical_caller_frame(generator, monkeypatch, tmp_path, framed):
     from struct import pack
     from tools.recomp.translator import FunctionTranslator
 
     root, forwarder, callee = 0x1000, 0x1100, 0x1200
     call = bytes.fromhex("55 8bec e8") + pack("<i", forwarder - root - 8)
-    tail = bytes.fromhex("55 8bec 5d e9") + pack("<i", callee - forwarder - 9)
+    prologue = bytes.fromhex("55 8bec 5d") if framed else b""
+    jump = forwarder + len(prologue)
     entries = {
         root: call + bytes.fromhex("8bc5 c9 c3"),
-        forwarder: tail,
+        forwarder: prologue + b"\xe9" + pack("<i", callee - jump - 5),
         callee: bytes.fromhex("55 8bec 8bc5 c9 c3"),
     }
     machine = bytearray(b"\x90" * 0x300)
@@ -337,11 +339,15 @@ def test_native_tail_return_restores_the_frame_saved_before_rebinding(generator,
     native.generate(batch, tmp_path, {root}, bodies, decoded=decoded)
 
     asm = (tmp_path / "group.asm").read_text()
-    tail_block = asm.split("guest_00001104: ; jmp", 1)[1].split("jmp guest_00001200", 1)[0]
-    unwind = asm.split("unwind_tail_00001104:\n", 1)[1].split("jmp return_from_00001100", 1)[0]
-    saved_base = next(line.strip().removeprefix("mov ebp,")
-                      for line in unwind.splitlines() if line.startswith(" mov ebp,"))
-    assert f"mov {saved_base},ebp" in tail_block
+    tail_block = asm.split(f"guest_{jump:08X}: ; jmp", 1)[1].split("jmp guest_00001200", 1)[0]
+    unwind = asm.split(f"unwind_tail_{jump:08X}:\n", 1)[1].split("jmp return_from_00001100", 1)[0]
+    assert ("mov ebp,[r14+" in tail_block) == framed
+    if framed:
+        saved_base = next(line.strip().removeprefix("mov ebp,")
+                          for line in unwind.splitlines() if line.startswith(" mov ebp,"))
+        assert f"mov {saved_base},ebp" in tail_block
+    else:
+        assert "mov ebp," not in unwind
 
 
 @pytest.mark.parametrize("divide", [False, True])
@@ -5592,3 +5598,168 @@ def test_return_only_cxx_filter_keeps_its_inherited_archive_field(generator, tmp
     changed[entry] = changed[entry].replace("ebp = g_seh_ebp;", "ebp = g_ebp;")
     with pytest.raises(ValueError, match="legacy alias local remains active.*ebp"):
         native.generate(batch, tmp_path, roots, changed, decoded=decoded, source_alias=lift)
+
+
+def test_imported_body_has_no_continuation_for_a_skipped_neighbor(generator,monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    start,call,target = 0x1000,0x1002,0x1008
+    raw = bytes.fromhex("eb05 e801000000 c3 c3")
+    rows = {start:{"start":f"{start:#x}","end":target},
+            target:{"start":f"{target:#x}","end":target+1}}
+    monkeypatch.setattr(generator.config,"_SECTIONS",
+                        [generator.config.Section(".text",start,len(raw),0,len(raw),True)])
+    translator = FunctionTranslator(raw,rows,seh_prolog=0,seh_epilog=0,continuations=True)
+    batch = SimpleNamespace(translator=translator,func_db=rows,
+                            translate_single=lambda pc:translator.translate_function(pc,rows[pc]))
+    assert f"cont_call_{call:08X}" in batch.translate_single(start)
+    reachable = generator.native_x64_group._decode_function(batch,start)
+    assert [ins.address for ins in reachable]==[start,0x1007]
+    body = generator._lift_imported_body(batch,start,reachable)
+    assert f"cont_call_{call:08X}" not in body
+    assert "loc_00001007" in body and not translator._recovered_cfg
+
+
+def test_native_imported_helper_reads_the_live_caller_frame(generator,monkeypatch,tmp_path):
+    import re
+    from tools.recomp.translator import FunctionTranslator
+
+    caller,helper = 0x1000,0x1010
+    machine = bytes.fromhex("55 bd78563412 e805000000 5d c3 909090 d94508 ddd8 c3")
+    end = caller+len(machine)
+    rows = {pc:{"address":pc,"start":hex(pc),"end":stop,"edits":[]}
+            for pc,stop in ((caller,0x100d),(helper,end))}
+    monkeypatch.setattr(generator.config,"_SECTIONS",
+                        [generator.config.Section(".text",caller,len(machine),0,len(machine),True)])
+    translator = FunctionTranslator(machine,rows,seh_prolog=0,seh_epilog=0,continuations=True)
+    helper_instructions = translator.disasm.disassemble_function(machine[helper-caller:],helper,end)
+    translator._recovered_cfg[helper] = {"instructions":helper_instructions,"end":end,"jump_tables":{},
+                                         "imported_helper":True}
+    batch = SimpleNamespace(func_db=rows,translator=translator)
+    native = generator.native_x64_group
+    decoded = native.discover(batch,{caller},rows,imported_instructions={helper:helper_instructions})
+    bodies = {pc:translator.translate_function(pc,row) for pc,row in rows.items()}
+    scope = native.generate(batch,tmp_path,{caller},bodies,decoded=decoded)
+    assert scope["live_imported_frame_calls"]==["0x1006"]
+    asm = (tmp_path/"group.asm").read_text(encoding="utf-8")
+    call = asm.split("guest_00001006:",1)[1].split("guest_0000100B:",1)[0]
+    assert re.search(r" mov \[r14\+\d+\],ebp\n jmp guest_00001010",call)
+    assert " mov ebp,[r14+" not in call
+
+
+def test_indirect_argument_capture_counts_the_reserved_float_slots(generator):
+    from tools.recomp.disasm import Disassembler
+    from tools.recomp.translator import FunctionTranslator
+
+    start = 0x1000
+    code = bytes.fromhex(
+        "50 ff7520 ff751c 83ec10 db4518 d95c240c db4514 d95c2408 "
+        "db4510 d95c2404 db45f4 d91c24 89d9 b88b111500 ffd0 c3"
+    )
+    end = start + len(code)
+    rows = {start: {"start": hex(start), "end": end, "name": "sub_00001000"}}
+    translator = FunctionTranslator(code, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    instructions = Disassembler().disassemble_function(code, start, end)
+    by_pc = {ins.address: (ins, None) for ins in instructions}
+    call = instructions[-2]
+    translator._recovered_cfg[start] = {"instructions": instructions, "end": end, "jump_tables": {}}
+    body = translator.translate_function(start, rows[start])
+    delta = generator.native_x64_group._argument_sp_delta
+    assert delta(body, by_pc, by_pc.keys(), call.address, call.end_address) == 32
+    with pytest.raises(ValueError, match="argument setup changed"):
+        delta(body.replace("esp = esp - 0x10;", "esp = esp - 0x14;"),
+              by_pc, by_pc.keys(), call.address, call.end_address)
+
+
+def test_native_shared_register_bank_keeps_both_frame_owners(generator):
+    from tools.recomp.disasm import Disassembler
+
+    native = generator.native_x64_group
+    decoder = Disassembler()
+    first, second, ret = 0x1000, 0x1001, 0x1003
+    original = decoder.disassemble_function(bytes.fromhex("90 60 61 c3"), first, ret + 1)
+    instructions = {first: original, second: original[1:]}
+    batch = SimpleNamespace(translator=SimpleNamespace(disasm=decoder, lifter=SimpleNamespace(SEH_EPILOG=0)))
+    rows, _, _, _, shared, _ = native._decode(batch, dict.fromkeys(instructions, ""), instructions, ())
+    assert all(shared[pc] == {first, second} for pc in range(second, ret+1))
+    assert list(rows[second][1].bytes) == [0x60]
+    assert list(rows[second+1][1].bytes) == [0x61]
+
+
+@pytest.mark.parametrize("argument_bytes",[8,1])
+def test_native_shared_integer_x87_and_stack_cleanup(generator,argument_bytes):
+    from tools.recomp.disasm import Disassembler
+
+    native = generator.native_x64_group
+    decoder = Disassembler()
+    first, second = 0x1000, 0x1001
+    raw = bytes.fromhex(f"90 da75f0 da65f0 c9 83c4{argument_bytes:02x} c3")
+    original = decoder.disassemble_function(raw,first,first+len(raw))
+    instructions = {first:original,second:original[1:]}
+    batch = SimpleNamespace(translator=SimpleNamespace(disasm=decoder,lifter=SimpleNamespace(SEH_EPILOG=0)))
+    if argument_bytes==1:
+        with pytest.raises(ValueError,match="Overlapping native entries at 0x1007"):
+            native._decode(batch,dict.fromkeys(instructions,""),instructions,())
+        return
+    rows, _, _, _, shared, _ = native._decode(batch,dict.fromkeys(instructions,""),instructions,())
+    assert all(shared[pc]=={first,second} for pc in (0x1001,0x1004,0x1007,0x1008,0x100b))
+    assert [(rows[pc][1].mnemonic,native._x87_form(rows[pc][1])) for pc in (0x1001,0x1004)] == [
+        ("fidiv","memory"),("fisub","memory"),
+    ]
+
+
+@pytest.mark.parametrize("start",[0x1000,0x1010])
+def test_imported_stack_jump_returns_to_an_interior_block(generator,tmp_path,monkeypatch,start):
+    from import_language import _recover_imported_cfg
+    from tools.recomp.translator import FunctionTranslator
+
+    section = 0x1000
+    code = bytes.fromhex("e90b000000 cc b82a000000 c3 cccccccc 6806100000 c3")
+    end = section + len(code)
+    original_end = 0x100c if start == section else end
+    rows = {start: {"address": start, "start": hex(start), "end": original_end, "edits": []}}
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text",section,len(code),0,len(code),True)])
+    translator = FunctionTranslator(code,rows,seh_prolog=0,seh_epilog=0,continuations=True)
+    batch = SimpleNamespace(func_db=rows,translator=translator)
+    graph = _recover_imported_cfg(batch,bytes(section)+code,start,original_end,end,
+                                  [(section,end)],[(0x1010,end)])
+    assert graph["imported_stack_jumps"] == {0x1015: 0x1006}
+    translator._recovered_cfg[start] = graph
+    body = translator.translate_function(start,rows[start])
+    assert "esp += 4; /* pop the proven branch target */" in body
+    assert "goto loc_00001006;" in body
+    assert "loc_00001006: ;" in body
+    if start != section:
+        assert "goto loc_00001010; /* recovered entry */" in body
+        return
+    native = generator.native_x64_group
+    decoded = native.discover(batch,{start},rows,imported_instructions={start:graph["instructions"]})
+    native.generate(batch,tmp_path,{start},{start:body},decoded=decoded)
+    asm = (tmp_path/"group.asm").read_text(encoding="utf-8")
+    assert "guest_00001015: ; ret" in asm
+    assert "native_access_00001015 LABEL BYTE" in asm
+    assert "lea r12d,[r12+4]" in asm
+    assert "jmp guest_00001006" in asm
+
+
+def test_native_loop_and_cmov_preserve_the_existing_flags(generator,tmp_path,monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    native = generator.native_x64_group
+    start = 0x1000
+    program = bytes.fromhex("b902000000 31c0 ba01000000 0f45c2 e2fb 6666662e0f1f840000000000 c3")
+    rows = {start:{"address":start,"start":hex(start),"end":start+len(program),"edits":[]}}
+    monkeypatch.setattr(generator.config,"_SECTIONS",
+                        [generator.config.Section(".text",start,len(program),0,len(program),True)])
+    translator = FunctionTranslator(program,rows,seh_prolog=0,seh_epilog=0,continuations=True)
+    batch = SimpleNamespace(func_db=rows,translator=translator)
+    decoded = native.discover(batch,{start},rows)
+    bodies = {start:translator.translate_function(start,rows[start])}
+    native.generate(batch,tmp_path,{start},bodies,decoded=decoded)
+    asm = (tmp_path/"group.asm").read_text(encoding="utf-8")
+    assert " cmovne eax, edx" in asm
+    assert "guest_00001011: ; nop word ptr cs:[eax + eax]" in asm
+    assert "native_access_00001011" not in asm
+    assert (" lea ecx,[rcx-1]\n jecxz counter_done_0000100F\n"
+            " jmp poll_0000100F" in asm)

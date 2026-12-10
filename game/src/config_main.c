@@ -14,7 +14,7 @@ static unsigned ui_language;
 static UiText status_text=UI_IMPORT_HELP;
 static const wchar_t *tr(UiText text){return ui_text[text][ui_language];}
 static void apply_ui(HWND window);
-static wchar_t import_id[NINE_LANGUAGE_ID]=L"English",import_name[80]=L"English";
+static wchar_t import_id[NINE_LANGUAGE_ID],import_name[80];
 static INT_PTR CALLBACK controls_dialog(HWND w,UINT m,WPARAM p,LPARAM l) {
     (void)l;
     if(m==WM_INITDIALOG){
@@ -33,7 +33,7 @@ static INT_PTR CALLBACK import_dialog(HWND w,UINT m,WPARAM p,LPARAM l)
         SendDlgItemMessageW(w,201,EM_SETLIMITTEXT,NINE_LANGUAGE_ID-1,0);SendDlgItemMessageW(w,202,EM_SETLIMITTEXT,79,0);
         SetWindowTextW(w,tr(UI_IMPORT_TITLE));SetDlgItemTextW(w,203,tr(UI_ID));SetDlgItemTextW(w,204,tr(UI_NAME));
         SetDlgItemTextW(w,205,tr(UI_ID_HINT));SetDlgItemTextW(w,IDOK,tr(UI_CHOOSE));SetDlgItemTextW(w,IDCANCEL,tr(UI_CANCEL));
-        SetDlgItemTextW(w,201,import_id);SetDlgItemTextW(w,202,import_name);return TRUE;
+        SetDlgItemTextW(w,201,L"English");SetDlgItemTextW(w,202,L"English");return TRUE;
     }
     if(m==WM_COMMAND && LOWORD(p)==IDCANCEL){EndDialog(w,0);return TRUE;}
     if(m==WM_COMMAND && LOWORD(p)==IDOK){
@@ -41,8 +41,20 @@ static INT_PTR CALLBACK import_dialog(HWND w,UINT m,WPARAM p,LPARAM l)
         if(!nine_language_id_valid(import_id)||!wcscmp(import_id,L"Chinese")||!wcscmp(import_id,L"Japanese")||!import_name[0]||wcschr(import_name,L'"')||wcschr(import_name,L'\n')||wcschr(import_name,L'\r')){
             MessageBoxW(w,tr(UI_ID_ERROR),tr(UI_IMPORT_TITLE),MB_OK|MB_ICONERROR);return TRUE;
         }
+        if(!_wcsicmp(import_id,L"English"))wcscpy_s(import_id,NINE_LANGUAGE_ID,L"English");
         EndDialog(w,1);return TRUE;
     }return FALSE;
+}
+static BOOL choose_language_file(HWND owner,wchar_t path[MAX_PATH],const wchar_t *filter,UiText title)
+{
+    OPENFILENAMEW picker={sizeof picker};
+    picker.hwndOwner=owner;
+    picker.lpstrFilter=filter;
+    picker.lpstrTitle=tr(title);
+    picker.lpstrFile=path;
+    picker.nMaxFile=MAX_PATH;
+    picker.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+    return GetOpenFileNameW(&picker);
 }
 static void refresh_languages(HWND w,const wchar_t *selected)
 {
@@ -151,12 +163,19 @@ static INT_PTR CALLBACK config_dialog(HWND window,UINT message,WPARAM wparam,LPA
             INT_PTR dialog=DialogBoxParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(200),window,import_dialog,0);
             if(dialog==-1){MessageBoxW(window,tr(UI_DIALOG_ERROR),tr(UI_IMPORT_TITLE),MB_OK|MB_ICONERROR);return TRUE;}
             if(dialog!=1)return TRUE;
-            wchar_t iso[MAX_PATH]=L"";
-            OPENFILENAMEW picker={sizeof picker};picker.hwndOwner=window;
-            picker.lpstrFilter=L"Xbox ISO (*.iso)\0*.iso\0";picker.lpstrTitle=tr(UI_CHOOSE);picker.lpstrFile=iso;picker.nMaxFile=MAX_PATH;picker.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
-            if(!GetOpenFileNameW(&picker))return TRUE;
+            wchar_t input[MAX_PATH]=L"",retail[MAX_PATH]=L"";
+            const wchar_t *filter=wcscmp(import_id,L"English")?
+                L"Xbox ISO (*.iso)\0*.iso\0":tr(UI_ENGLISH_IMPORT_FILTER);
+            if(!choose_language_file(window,input,filter,UI_CHOOSE))return TRUE;
+            const wchar_t *extension=wcsrchr(input,L'.');
+            const BOOL patch=extension && !_wcsicmp(extension,L".xdelta");
+            if(patch && !choose_language_file(window,retail,L"Xbox XISO (*.iso)\0*.iso\0",UI_ENGLISH_ORIGINAL))return TRUE;
             wchar_t command[2048];
-            swprintf_s(command,2048,L"\"%s\" \"%s\" --iso \"%s\" --id %s --name \"%s\"",SMT9_PYTHON_W,SMT9_IMPORT_SCRIPT_W,iso,import_id,import_name);
+            int length=swprintf_s(command,2048,L"\"%s\" \"%s\" --iso \"%s\" --id %s --name \"%s\"",
+                SMT9_PYTHON_W,SMT9_IMPORT_SCRIPT_W,patch?retail:input,import_id,import_name);
+            if(length<0 || (patch && swprintf_s(command+length,2048-length,L" --english-patch \"%s\"",input)<0)){
+                MessageBoxW(window,tr(UI_START_ERROR),tr(UI_IMPORT_TITLE),MB_OK|MB_ICONERROR);return TRUE;
+            }
             STARTUPINFOW si={sizeof si};
             if(!CreateProcessW(SMT9_PYTHON_W,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&importing)){
                 MessageBoxW(window,tr(UI_START_ERROR),tr(UI_IMPORT_TITLE),MB_OK|MB_ICONERROR);return TRUE;

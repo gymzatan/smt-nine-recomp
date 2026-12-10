@@ -46,6 +46,8 @@ int nine_language_resolve(const wchar_t *id,NineLanguage *language,wchar_t *erro
         return failure(error,count,L"语言包路径过长。");
     if(GetFileAttributesW(language->image)==INVALID_FILE_ATTRIBUTES || GetFileAttributesW(language->executable)==INVALID_FILE_ATTRIBUTES)
         return failure(error,count,L"语言包缺少原生镜像或程序，请重新导入。");
+    language->default_english=!_wcsicmp(id,L"English") &&
+        GetPrivateProfileIntW(L"Language",L"DefaultEnglish",0,ini)==1;
     language->external=1;return 1;
 }
 unsigned nine_language_list(NineLanguage *languages,unsigned capacity)

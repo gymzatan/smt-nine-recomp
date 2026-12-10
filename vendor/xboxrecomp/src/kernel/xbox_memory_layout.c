@@ -1100,6 +1100,9 @@ ptrdiff_t g_xbox_mem_offset = 0;
  * nothing breaks before the title is loaded. */
 uint32_t g_xbox_image_lo = 0;
 uint32_t g_xbox_image_hi = 0;
+uint32_t g_xbox_runtime_base = XBOX_RUNTIME_DEFAULT_BASE;
+static uint32_t g_heap_next =
+    XBOX_RUNTIME_DEFAULT_BASE + XBOX_RUNTIME_STACK_OFFSET + XBOX_STACK_SIZE;
 uint32_t g_xbox_code_lo = 0;
 uint32_t g_xbox_code_hi = 0;
 
@@ -2169,7 +2172,8 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 sec_name = (const char *)(xbe + name_off);
 
             /* Validate: section must fit within our 64MB mapped region */
-            if (sec_va < XBOX_BASE_ADDRESS || sec_va + sec_vsize > XBOX_TOTAL_RAM)
+            if (sec_va < XBOX_BASE_ADDRESS || sec_va > XBOX_TOTAL_RAM ||
+                sec_vsize > XBOX_TOTAL_RAM - sec_va)
                 continue;
 
             /* Determine copy size (raw_size may exceed vsize due to alignment) */
@@ -2304,6 +2308,18 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 
     #undef XBOX_VA
 
+    /* Reserve private storage after all mapped image sections. The
+     * allocation layout for ordinary images retains its existing base. */
+    uint32_t runtime_base = (g_xbox_image_hi + 0xFFFFu) & ~0xFFFFu;
+    if (runtime_base < XBOX_RUNTIME_DEFAULT_BASE)
+        runtime_base = XBOX_RUNTIME_DEFAULT_BASE;
+    if ((uint64_t)runtime_base + XBOX_RUNTIME_STACK_OFFSET + XBOX_STACK_SIZE >= g_memory_size) {
+        fprintf(stderr, "  ERROR: XBE sections leave no room for the runtime stack and heap\n");
+        return FALSE;
+    }
+    g_xbox_runtime_base = runtime_base;
+    g_heap_next = XBOX_HEAP_BASE;
+
     /* Set the global offset for recompiled code MEM macros */
     g_xbox_mem_offset = g_memory_offset;
 
@@ -2331,7 +2347,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      *   fs:[0x20] = KPCR Prcb pointer (→ fake structure)
      *   fs:[0x28] = TLS / RW engine context pointer
      *
-     * We use free space in the BSS area for the fake structures.
+     * TIB pointers refer to the separate runtime storage above the image.
      */
     {
         #define XBOX_VA(va) ((void *)((uintptr_t)(va) + g_memory_offset))
@@ -2362,7 +2378,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * only worked while page zero was mapped. Pointing at real zeroed
          * memory says the same thing to the title and survives that page being
          * unmapped, which is what makes a genuine null dereference visible. */
-        #define FAKE_PRCB_VA 0x00761000  /* zeroed KPCR Prcb stand-in */
+        #define FAKE_PRCB_VA (g_xbox_runtime_base + 0x61000u)
         memset(XBOX_VA(FAKE_PRCB_VA), 0, 0x400);
         MEM32_INIT(XBOX_FS_BASE + 0x20, FAKE_PRCB_VA);
         #undef FAKE_PRCB_VA
@@ -2370,11 +2386,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         /*
          * fs:[0x28] - Thread local storage / RW engine context.
          * The RW engine reads [fs:[0x28] + 0x28] to get a pointer
-         * to its data area. We allocate a fake structure at 0x00760000
-         * (in the BSS area) and a data buffer at 0x00700000.
+         * to its data area. Both structures use process-owned storage
+         * above the loaded image.
          */
-        #define FAKE_TLS_VA     0x00760000  /* Fake TLS structure (in BSS) */
-        #define FAKE_RWDATA_VA  0x00700000  /* RW engine data area (in BSS) */
+        #define FAKE_TLS_VA     (g_xbox_runtime_base + 0x60000u)
+        #define FAKE_RWDATA_VA  g_xbox_runtime_base
 
         MEM32_INIT(XBOX_FS_BASE + 0x28, FAKE_TLS_VA);
         /* TLS[0x28] = pointer to RW data area */
@@ -2418,8 +2434,8 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * Every guest thread therefore shares LastError. Give this a per-thread
          * allocation when a title is observed to care.
          */
-        #define FAKE_TLS_BLOCK_VA  0x00770000  /* image TLS data          */
-        #define FAKE_TLS_THREAD_VA 0x00770200  /* what slot 0 points at   */
+        #define FAKE_TLS_BLOCK_VA  (g_xbox_runtime_base + 0x70000u)  /* image TLS data */
+        #define FAKE_TLS_THREAD_VA (g_xbox_runtime_base + 0x70200u)  /* thread data */
         {
             DWORD tls_dir_va = *(const DWORD *)(xbe + XBE_TLS_ADDR_OFFSET);
 
@@ -3444,8 +3460,6 @@ ptrdiff_t xbox_GetMemoryOffset(void)
  * Returns Xbox VAs within the mapped region so MEM32() works correctly.
  * No free support (bump-only for now).
  */
-static uint32_t g_heap_next = XBOX_HEAP_BASE;
-
 static int g_heap_alloc_count = 0;
 
 /* Block table backing xbox_HeapFree. A bump pointer alone never reclaims,
@@ -3612,20 +3626,7 @@ uint32_t xbox_AllocThreadStack(void)
         return 0;
     }
 
-    /* From the heap, not from XBOX_STACK_BASE.
-     *
-     * The stack region begins at 0x00780000, which is fine only while the
-     * title's image ends below that. Half-Life 2's image runs to 0x009B68C0,
-     * so the first thread stack (0x00780000..0x00800000) landed inside its
-     * .rdata and .data: the worker spawned during engine init wrote its
-     * frames over the game's own static data. Nothing faults -- the pages are
-     * mapped and writable -- so it shows up later as globals that were
-     * correct when written and wrong when read.
-     *
-     * The heap already starts above the image and knows how big it is, so
-     * taking slices from it is correct for any image size instead of only
-     * for small ones.
-     */
+    /* Worker stacks share the allocator for memory above the main stack. */
     base = xbox_HeapAlloc(XBOX_THREAD_STACK_SIZE, 4096);
     if (!base)
         return 0;

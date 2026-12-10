@@ -1,4 +1,5 @@
 """Use the pinned lifter and explicit project edits to reproduce accepted code."""
+from contextlib import contextmanager
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
@@ -2309,6 +2310,36 @@ def _bind_imported_code(recipe, batch, imported_code, kernel_imports):
     return imported_batch, instructions
 
 
+def _lift_imported_body(batch,address,instructions):
+    recovered = batch.translator._recovered_cfg
+    previous = recovered.get(address)
+    if previous is not None and previous["instructions"] == instructions:
+        return batch.translate_single(address)
+    # The port emits the imported entry from this reachable graph. Use
+    # those same blocks for continuation labels, including when an
+    # unconditional branch skips a neighboring entry in the original file.
+    recovered[address] = {
+        **(previous or {"end":batch.func_db[address]["end"],"jump_tables":None}),
+        "instructions":instructions,
+    }
+    try:
+        return batch.translate_single(address)
+    finally:
+        if previous is None:
+            del recovered[address]
+        else:
+            recovered[address] = previous
+
+
+@contextmanager
+def _using_imported_image(imported_image, shared_image):
+    config.configure_from_xbe(str(imported_image))
+    try:
+        yield
+    finally:
+        config.configure_from_xbe(str(shared_image))
+
+
 def generate(image, destination, *, emit_native_group=False, native_roots=(), native_indirect=None,
              native_indirect_cells=None, native_runtime_dispatch=False, imported_code=None):
     destination = Path(destination)
@@ -2336,26 +2367,32 @@ def generate(image, destination, *, emit_native_group=False, native_roots=(), na
     kernel_imports = ({entry.thunk_addr: entry.name for entry in XBEParser(str(image)).parse().kernel_imports}
                       if roots else {})
     imported_instructions = {}
+    imported_sources = {}
     imported_batch = None
     if imported_code is not None:
         if not roots:
             raise ValueError("Imported Win64 code needs the shared title roots")
-        imported_batch, imported_instructions = _bind_imported_code(recipe, batch, imported_code, kernel_imports)
+        with _using_imported_image(imported_code[0].xbe_path,image):
+            imported_batch, imported_instructions = _bind_imported_code(recipe, batch, imported_code, kernel_imports)
+            for address,code in imported_instructions.items():
+                source = _lift_imported_body(imported_batch,address,code)
+                if not source or 'TODO' in source or 'UNSUPPORTED' in source:
+                    raise ValueError(f"Original translator cannot lift changed function {address:#x}.")
+                imported_sources[address] = source
+            write_native_block_layout(destination,imported_batch,recipe)
         roots.update(imported_instructions)
-    if roots:
+    if roots and imported_batch is None:
         write_native_block_layout(destination, batch, recipe)
 
     def prepare_row(row, **options):
-        if row['address'] in imported_instructions:
-            source = imported_batch.translate_single(row['address'])
-            if not source or 'TODO' in source or 'UNSUPPORTED' in source:
-                raise ValueError(f"Original translator cannot lift changed function {row['address']:#x}.")
-            return _recipe_body(source, row), []
+        if row['address'] in imported_sources:
+            return _recipe_body(imported_sources[row['address']], row), []
         return _generate_body(batch, row, **options)
 
     def source_alias(address, code):
         if address in imported_instructions:
-            return _native_alias_source(imported_batch, native_rows[address], code, recipe_only=True)
+            with _using_imported_image(imported_batch.xbe_path,image):
+                return _recipe_body(_lift_imported_body(imported_batch,address,code),native_rows[address])
         return _native_alias_source(batch, native_rows[address], code)
 
     native_functions = {}

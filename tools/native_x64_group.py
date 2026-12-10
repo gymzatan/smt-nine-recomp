@@ -26,7 +26,7 @@ from street_native_asm import _GUEST_ADDRESS_REGISTERS, lower_flat_operands
 
 _GPR_REGISTERS = (("eax", 0), ("ecx", 4), ("edx", 8), ("r12d", 12), ("ebx", 16),
                   ("esi", 20), ("edi", 24))
-_X87_MEMORY = frozenset("fadd fcom fcomp fdiv fdivr fild fimul fistp fld fmul fst fstp fsub fsubr".split())
+_X87_MEMORY = frozenset("fadd fcom fcomp fdiv fdivr fiadd fidiv fild fimul fistp fisub fld fmul fst fstp fsub fsubr".split())
 _X87_REGISTER = frozenset("""
     f2xm1 fabs fadd faddp fchs fcom fcomp fcompp fcos fdiv fdivp fdivr fdivrp
     fld fld1 fldl2e fldlg2 fldln2 fldpi fldz fmul fmulp fpatan fprem1 fptan frndint fscale fsin fsincos fsqrt fst fstp
@@ -68,7 +68,8 @@ _MMX_BINARY = frozenset("""
 _MMX_LOW_UNPACK = frozenset(("punpcklbw", "punpcklwd", "punpckldq"))
 _MMX_SHIFTS = frozenset("psllw pslld psllq psraw psrad psrlw psrld psrlq".split())
 _MMX_OPCODES = _MMX_BINARY | _MMX_SHIFTS | {"movd", "movq", "movntq", "pshufw", "cvtpi2ps", "cvtps2pi"}
-_DIRECT = _INTEGER | frozenset("""
+_CMOV32 = frozenset("cmova cmovae cmovb cmovbe cmove cmovg cmovge cmovl cmovle cmovne cmovno cmovnp cmovns cmovo cmovp cmovs".split())
+_DIRECT = _INTEGER | _CMOV32 | frozenset("""
     addps cvtss2si cvttss2si maxps minps movaps movhlps movhps movlhps movlps movntps movsd movss movups
     mulps shufps sqrtss subps unpckhps unpcklps xorps
 """.split()) | frozenset(_REPEAT_STRING) | frozenset(_REPEAT_COMPARE)
@@ -180,6 +181,7 @@ _TAIL_RETURN = 0x80000000
 _FRAME_EBP_SLOT = 6
 _FRAME_FROM_GPR = 1
 _FRAME_FROM_SEH = 2
+_FRAME_PUBLISH_LIVE_SEH = 4
 _COUNTER_BRANCHES = frozenset("jcxz jecxz loop loope loopne".split())
 _ADJACENT_SEQUENTIAL = (_DIRECT | _X87_MEMORY | _X87_REGISTER | {
     "push", "pop", "wait", "fldcw", "fnstcw", "fnstsw", "fnclex", "fninit", "fnsave", "frstor",
@@ -2545,6 +2547,9 @@ def _frameless_sse_sites(translator, rows, bodies, scopes, shared):
 
 
 def _lower_operands(row, *, high_byte_scratch=None, identity_ram=None, fold_displacement=False):
+    if row.mnemonic == "nop":
+        # Multi-byte padding encodes a ModRM operand without accessing memory.
+        return None, "", False
     setup, operands, memory = lower_flat_operands(
         row, high_byte_scratch=high_byte_scratch, guest_fs=f"[r14+{_FS_BASE_AT}]",
         stack_adjust=4 if row.mnemonic == "pop" else 0, identity_ram=identity_ram,
@@ -3777,6 +3782,20 @@ def _shared_aligned_seh_return(rows, shared, pc, entries):
     return shared.get(pc) == entries and rows[pc][0].mnemonic == "ret"
 
 
+def _shared_stack_cleanup_return(rows, shared, pc, entries):
+    if shared.get(pc) != entries:
+        return False
+    adjustment = rows[pc][0]
+    if adjustment.mnemonic != "add" or len(adjustment.operands) != 2:
+        return False
+    destination, amount = adjustment.operands
+    if not (destination.type == "reg" and destination.reg == "esp" and amount.type == "imm"
+            and amount.imm > 0 and amount.imm % 4 == 0):
+        return False
+    following = adjustment.end_address
+    return shared.get(following) == entries and rows[following][0].mnemonic == "ret"
+
+
 def _detached_scope_polls(batch, start, instructions, normal, bodies, decoded, excess):
     """Recognize old parent annotations on reachable exception-scope loops."""
     body = bodies[start]
@@ -3962,6 +3981,10 @@ def _decode(batch, bodies, decoded, terminal_cells):
             if ins.jump_target in bodies or all(ins.jump_target in scopes[fn] for fn in entries):
                 continue
             raise ValueError(f"Native shared branch needs its logical entry at {pc:#x}")
+        if next_entries == entries and (ins.mnemonic, ins.bytes_hex) in (("pushal", "60"), ("popal", "61")):
+            # Both frames take the same physical stack accesses. Each owner
+            # still supplies its own EBP and continuation metadata below.
+            continue
         if fallthrough:
             # EBP uses the same hardware register on every path. Frame
             # publication and archived EBP are validated after decoding.
@@ -3985,7 +4008,9 @@ def _decode(batch, bodies, decoded, terminal_cells):
         if restores_bp and fallthrough:
             if rows[ins.end_address][0].is_ret:
                 continue
-            if next_entries == entries and _shared_aligned_seh_return(rows, shared, ins.end_address, entries):
+            if next_entries == entries and (
+                    _shared_aligned_seh_return(rows, shared, ins.end_address, entries)
+                    or _shared_stack_cleanup_return(rows, shared, ins.end_address, entries)):
                 continue
         shared_issues.append(f"Overlapping native entries at {pc:#x}: {ins.bytes_hex} {ins.mnemonic} {ins.op_str}"
                              f" in {list(map(hex, sorted(entries)))}, following owners {list(map(hex, sorted(next_entries)))}")
@@ -4561,6 +4586,9 @@ def _validate_ordinary_instruction(instruction, row):
         return
     if instruction.mnemonic not in _DIRECT and instruction.mnemonic not in ("push", "pop"):
         raise ValueError(f"Unsupported native instruction at {row.address:#x}: {instruction.mnemonic}")
+    if instruction.mnemonic in _CMOV32 and (any(row.prefix) or len(row.bytes)!=3 or
+            any(arg.type!=X86_OP_REG or arg.size!=4 for arg in row.operands)):
+        raise ValueError(f"Unsupported native conditional move at {row.address:#x}: {row.op_str}")
     if flags := _STACK_FLAGS.get(instruction.mnemonic):
         if instruction.bytes_hex != flags[1]:
             raise ValueError(f"Unsupported native flag stack encoding at {row.address:#x}")
@@ -4857,8 +4885,11 @@ def _closed_edges(rows, owner, scopes, indirect, external_calls, terminal_calls,
         elif pc in computed:
             edges = computed[pc] + computed_tails.get(pc, ())
         elif inst.is_branch:
-            unsupported_counter = inst.mnemonic in _COUNTER_BRANCHES and not (
-                inst.mnemonic == "jecxz" and len(row.bytes) == 2 and row.bytes[0] == 0xe3)
+            supported_counter = len(row.bytes)==2 and (
+                (inst.mnemonic,row.bytes[0])==("jecxz",0xe3)
+                or (inst.mnemonic,row.bytes[0])==("loop",0xe2)
+                and pc not in tails and fallthrough in scopes[function])
+            unsupported_counter = inst.mnemonic in _COUNTER_BRANCHES and not supported_counter
             if unsupported_counter or (pc not in tails and inst.jump_target not in scopes[function]):
                 edge_issues.append(f"Unsupported native branch at {pc:#x}")
                 continue
@@ -5992,7 +6023,16 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         if tracked:
             lines.append(f" mov {base_slot},ebp")
         target_base = frame_bases.get(target)
-        if target_base == _FRAME_FROM_GPR or (dynamic and target_base is None):
+        if target_base == _FRAME_FROM_GPR:
+            entry = rows[target][0]
+            # As for a direct call from a frameless routine, the conventional
+            # prologue saves the live caller's EBP on the original stack.
+            # A frameless tail may otherwise replace it with a stale
+            # publication from a completed callee and has no local to restore.
+            if tracked or entry.end_address not in frame_setups or (
+                    entry.mnemonic, entry.op_str) != ("push", "ebp"):
+                lines.append(f" mov ebp,[r14+{published_bp_at}]")
+        elif dynamic and target_base is None:
             lines.append(f" mov ebp,[r14+{published_bp_at}]")
         elif target_base == _FRAME_FROM_SEH and not tracked:
             lines.append(f" mov ebp,[r14+{published_seh_at}]")
@@ -6121,6 +6161,8 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         if a in leaf_save_af:
             # Preserve all incoming flags until a faulting operand succeeds.
             result += [" pushfq", " pop r13"]
+        if i.is_stack_jump:
+            result += [*mark(a), " mov r10d,[r15+r12]", " lea r12d,[r12+4]"]
         if a in pose_integer:
             if pose_integer[a]:
                 result.append(pose_integer[a])
@@ -6183,8 +6225,11 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
             result += [advance, f" mov {cursor},{cursor_reg}"]
             if i.call_target is not None:
                 if base := call_frame_bases.get(a):
-                    published_at = published_seh_at if base == _FRAME_FROM_SEH else published_bp_at
-                    result.append(f" mov ebp,[r14+{published_at}]")
+                    if base == _FRAME_PUBLISH_LIVE_SEH:
+                        result.append(f" mov [r14+{published_seh_at}],ebp")
+                    else:
+                        published_at = published_seh_at if base == _FRAME_FROM_SEH else published_bp_at
+                        result.append(f" mov ebp,[r14+{published_at}]")
                 # This is the same return address the guest stack now contains.
                 result.append(f" jmp {call_entry(i.call_target, stack_return)}")
             else:
@@ -6254,12 +6299,17 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                            " push r11", " popfq", f" jmp {target}"]
             elif a in retry_exits:
                 result.extend(_retry_exit_lines(a, target, loc(after)))
+            elif i.mnemonic == "loop":
+                # The unprefixed Xbox form decrements ECX without changing EFLAGS.
+                done = f"counter_done_{a:08X}"
+                result += [" lea ecx,[rcx-1]", f" jecxz {done}", f" jmp {target}",
+                           f"{done}:", f" jmp {loc(after)}"]
             elif i.mnemonic == "jecxz":
                 # The native target may be outside the count branch's rel8 range.
                 taken = f"counter_zero_{a:08X}"
                 result += [f" jecxz {taken}", f" jmp {loc(after)}", f"{taken}:", f" jmp {target}"]
             else:
-                result += [f" {row.mnemonic} {target}"]
+                result += [f" {i.mnemonic if i.is_stack_jump else row.mnemonic} {target}"]
         elif i.is_ret or a in implicit_returns:
             function = owner[a]
             if i.is_ret:
@@ -7229,15 +7279,45 @@ def _argument_sp_delta(body, rows, scope, pc, return_pc):
     )
     from tools.recomp.lifter import Lifter
 
+    def stack_reservation(ins):
+        if (ins.mnemonic == "sub" and len(ins.operands) == 2
+                and ins.operands[0].type == "reg" and ins.operands[0].reg == "esp"
+                and ins.operands[1].type == "imm"):
+            size = ins.operands[1].imm
+            if 0 < size < 0x80000000 and size % 4 == 0:
+                return size
+        return 0
+
+    lifter = Lifter()
+    lifter.architectural_flags = lifter.needs_cf = True
+    reservation_patterns = None
+    reservations = Counter()
     fp_stack_reference = re.compile(rf"    g_fp_instruction_pointer = 0x([0-9A-F]{{8}})u; "
                                     rf".* g_fp_data_pointer = {stack_address}; .*")
     fp_stack_sites = set()
     exception_head_store = "MEM32(XBOX_FS_BASE) = esp;"
     exception_head_writes = 0
-    arg_lines = iter(arg_run[1].splitlines())
-    for line in arg_lines:
+    arg_source = arg_run[1].splitlines()
+    arg_lines = iter(enumerate(arg_source))
+    for index, line in arg_lines:
         if re.fullmatch(r"    PUSH32\(esp, [^;\n]+\);", line):
             count += 1
+        elif line.startswith("    _cf = (int)((uint32_t)(esp) < "):
+            if reservation_patterns is None:
+                reservation_patterns = {}
+                for address in scope:
+                    ins = rows[address][0]
+                    if size := stack_reservation(ins):
+                        source, carry, *rest = lifter.lift_instruction(ins)
+                        reservation_patterns[carry] = size, source, rest
+            reservation = reservation_patterns.get(line.strip())
+            if reservation is None:
+                raise ValueError(f"Native indirect-call argument setup changed at {pc:#x}")
+            size, source, rest = reservation
+            if (index == 0 or arg_source[index - 1].strip() != source
+                    or [next(arg_lines, (-1, ""))[1].strip() for _ in rest] != rest):
+                raise ValueError(f"Native indirect-call argument setup changed at {pc:#x}")
+            reservations[size] += 1
         elif fp := fp_stack_reference.fullmatch(line):
             # Match both generated statements to the original x87
             # load/store. Neither operation moves the integer stack.
@@ -7248,9 +7328,7 @@ def _argument_sp_delta(body, rows, scope, pc, return_pc):
             if (ins.mnemonic not in ("fld", "fstp") or len(ins.operands) != 1
                     or ins.operands[0].type != "mem" or ins.operands[0].mem_base != "esp"):
                 raise ValueError(f"Native indirect-call argument setup changed at {pc:#x}")
-            lifter = Lifter()
-            lifter.architectural_flags = True
-            if lifter.lift_instruction(ins) != [line.strip(), next(arg_lines, "").strip()]:
+            if lifter.lift_instruction(ins) != [line.strip(), next(arg_lines, (-1, ""))[1].strip()]:
                 raise ValueError(f"Native indirect-call argument setup changed at {pc:#x}")
             fp_stack_sites.add(address)
         elif line == "    " + exception_head_store:
@@ -7263,11 +7341,12 @@ def _argument_sp_delta(body, rows, scope, pc, return_pc):
         elif (line and not line.startswith("    ") or
               re.search(r"\b(?:esp|g_esp|sp|goto|return|RECOMP_\w*CALL|recomp_cont_site)\b", line)
               or re.search(r"\bif\b", line) and not shift_guard.fullmatch(line)):
-            raise ValueError(f"Native indirect-call argument setup changed at {pc:#x}")
+            raise ValueError(f"Native indirect-call argument setup changed at {pc:#x}: {line.strip()}")
     previous = {rows[at][0].end_address: at for at in scope}
     taken_targets = {rows[at][0].jump_target for at in scope if rows[at][0].is_branch}
     cur = pc
-    remaining = count
+    remaining = count + reservations.total()
+    delta = 4 * (count + 1)
     while remaining:
         if cur in taken_targets:
             raise ValueError(f"Native indirect-call argument setup is branched at {pc:#x}")
@@ -7278,6 +7357,10 @@ def _argument_sp_delta(body, rows, scope, pc, return_pc):
         ins = rows[cur][0]
         if ins.mnemonic == "push":
             remaining -= 1
+        elif (size := stack_reservation(ins)) and reservations[size]:
+            reservations[size] -= 1
+            remaining -= 1
+            delta += size
         elif ins.is_call or ins.is_branch or ins.is_ret or {"esp", "sp"} & set(ins.regs_written):
             raise ValueError(f"Native indirect-call argument changes ESP at {pc:#x}")
         elif (ins.mnemonic == "mov" and ins.operands[0].type == "mem"
@@ -7288,7 +7371,7 @@ def _argument_sp_delta(body, rows, scope, pc, return_pc):
         raise ValueError(f"Native indirect-call argument setup leaves the stack prefix at {pc:#x}")
     if exception_head_writes:
         raise ValueError(f"Native indirect-call exception registration changed at {pc:#x}")
-    return 4 * (count + 1)
+    return delta
 
 
 def _divide_archive_fields(pc):
@@ -7846,8 +7929,13 @@ def _frame_sites(batch, rows, owner, bodies, indirect, scopes, shared, saved_cal
             raise ValueError(f"Native CRT frame does not inherit EBP at {function:#x}")
         owns_frame = translator._func_owns_a_frame(code)
         frame_writes = [ins for ins in code if {"ebp", "bp"}.intersection(ins.regs_written)]
-        private_writes = [ins for ins in frame_writes
-                          if (ins.mnemonic, ins.op_str) not in (("mov", "ebp, esp"), ("leave", ""), ("pop", "ebp"))]
+        private_writes = [
+            ins for ins in frame_writes
+            if (ins.mnemonic, ins.op_str) not in (("mov", "ebp, esp"), ("leave", ""), ("pop", "ebp"))
+            # The existing bank restore loads EBP from its guest stack slot,
+            # as POP EBP does. The call publication checks still apply.
+            and (ins.mnemonic,ins.bytes_hex) != ("popal","61")
+        ]
         if standard and private_writes:
             if _borrowed_call_frame(batch, function, body, private_writes):
                 private_frames.add(function)
@@ -8018,7 +8106,13 @@ def _frame_sites(batch, rows, owner, bodies, indirect, scopes, shared, saved_cal
         bind_seh = pc in indexed_call_targets or pc in object_call_targets or (
             inherited.intersection(targets) and (pc not in calls or private_writers.intersection(targets)))
         if bind_gpr or bind_seh:
-            bind_call(pc, (_FRAME_FROM_GPR if bind_gpr else 0) | (_FRAME_FROM_SEH if bind_seh else 0))
+            base = (_FRAME_FROM_GPR if bind_gpr else 0) | (_FRAME_FROM_SEH if bind_seh else 0)
+            if (base == _FRAME_FROM_SEH and ins.call_target in inherited
+                    and translator._recovered_cfg.get(ins.call_target, {}).get("imported_helper")):
+                # These raw guest helpers read their caller's current EBP.
+                # A nonstandard prologue may never have published that value.
+                base = _FRAME_PUBLISH_LIVE_SEH
+            bind_call(pc,base)
         if ins.is_branch and pc not in tails and ins.jump_target in inherited:
             origins = shared.get(pc, (owner[pc],))
             if any(ins.jump_target not in scopes[fn] for fn in origins):
@@ -9035,7 +9129,7 @@ def generate(batch, destination, roots, bodies, *, decoded=None, indirect=None, 
         if pc in packet_trailers:
             for slot in range(len(_SINGLE_CONSTANT_PACKET_WORDS)):
                 accesses[_packet_trailer_label(pc, slot)] = pc
-        if (memory or pc in divides or instruction.is_call or instruction.is_ret
+        if (memory or pc in divides or instruction.is_call or instruction.is_ret or instruction.is_stack_jump
                 or row.mnemonic in ("push", "pop", "leave") or row.mnemonic in _STACK_FLAGS):
             accesses[name] = pc
 
@@ -9252,6 +9346,8 @@ def generate(batch, destination, roots, bodies, *, decoded=None, indirect=None, 
                                         if owner[pc] in standard_frames],
         "inherited_frame_calls": [hex(pc) for pc, base in sorted(call_frame_bases.items()) if base & _FRAME_FROM_SEH],
         "published_frame_calls": [hex(pc) for pc, base in sorted(call_frame_bases.items()) if base & _FRAME_FROM_GPR],
+        "live_imported_frame_calls": [hex(pc) for pc, base in sorted(call_frame_bases.items())
+                                      if base == _FRAME_PUBLISH_LIVE_SEH],
         "preserved_frame_calls": [hex(pc) for pc, base in sorted(call_frame_bases.items()) if not base],
         "frameless_integer_functions": [hex(fn) for fn in sorted(integer_leaves)],
         "frameless_sse_functions": [hex(fn) for fn in sorted(sse_leaves)],

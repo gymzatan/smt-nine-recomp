@@ -1,4 +1,4 @@
-"""Build Japanese NINE, optionally with Chinese, from a retail ISO or extracted folder."""
+"""Build NINE from retail game data, with optional Chinese and English."""
 from pathlib import Path
 import argparse
 import configparser
@@ -10,11 +10,13 @@ import time
 from common import ROOT, digest, required_program, run, visual_studio
 
 
-def build(iso, jobs, resume=False, with_chinese=False, update=False):
+def build(iso, jobs, resume=False, with_chinese=False, update=False, *, english_patch=None):
     start = time.monotonic()
     os.environ['PYTHONUTF8']='1'
     if os.name != 'nt':
         raise RuntimeError('The native release currently requires Windows x64.')
+    if update and english_patch is not None:
+        raise ValueError('--update does not use --english-patch; import it in Config')
     from extract_iso import extract, input_record, verify_existing
     japanese,chinese = ROOT/'data/japanese',ROOT/'data/chinese'
     progress_path=ROOT/'build/progress.json'
@@ -46,6 +48,10 @@ def build(iso, jobs, resume=False, with_chinese=False, update=False):
         progress={**input_record(iso),'with_chinese':with_chinese,'completed':{}}
     if not resume and not update and (japanese.exists() or chinese.exists()):
         raise ValueError('A full source build needs an empty data directory; use a clean checkout or preserve and move your existing data first.')
+    if english_patch is not None:
+        sys.path.insert(0,str(ROOT))
+        from import_language import check_english_patch
+        xdelta=check_english_patch(progress.get('iso_sha256'),english_patch)
     subtitle_tools = {name:str(required_program(name)) for name in ('ffmpeg','ffprobe')} if with_chinese and not update else {}
     rustup = required_program('rustup')
     cmake,ninja,environment = visual_studio()
@@ -143,6 +149,10 @@ def build(iso, jobs, resume=False, with_chinese=False, update=False):
              'config_sha256':digest(ROOT/'Config.exe'),'updater_sha256':digest(ROOT/'Updater.exe'),'source':'Retail ISO or extracted folder plus repository source/translation inputs and declared build dependencies',
              'with_chinese':with_chinese,'program_update':update,**subtitle_tools,'python':sys.version,'gameplay_validation':'Build completion is not a full-playthrough claim.'}
     (ROOT/'build/completion.json').write_text(json.dumps(receipt,indent=2)+'\n')
+    if english_patch is not None:
+        print('Installing English. See runtime/languages/English.import.log for native build progress.',flush=True)
+        run([sys.executable,ROOT/'import_language.py','--iso',iso,'--english-patch',english_patch,
+             '--xdelta',xdelta,'--id','English'],cwd=ROOT)
     print('Build complete. Open Config.exe, then smt9_recomp.exe.',flush=True)
 
 
@@ -153,11 +163,13 @@ if __name__ == '__main__':
     parser.add_argument('--resume',action='store_true',help='Resume an interrupted build in the same unchanged checkout')
     parser.add_argument('--update',action='store_true',help='Rebuild programs in place using verified installed resources; no ISO or resource regeneration')
     parser.add_argument('--with-chinese',action='store_true',help='Also build Chinese game resources, fonts and subtitled movies (requires SimSun, SimHei and FFmpeg/FFprobe)')
+    parser.add_argument('--english-patch',type=Path,help='Install the recommended English .xdelta patch after building the game (requires the matching Japanese XISO and xdelta3 on PATH)')
     args=parser.parse_args()
     if not 1<=args.jobs<=32:
         parser.error('--jobs must be between 1 and 32')
-    if args.update and (args.iso or args.resume):
-        parser.error('--update does not use --iso or --resume')
+    if args.update and (args.iso or args.resume or args.english_patch):
+        parser.error('--update does not use --iso, --resume or --english-patch')
     if not args.update and not args.iso:
         parser.error('--iso is required for a full build or --resume')
-    build(args.iso.resolve() if args.iso else None,args.jobs,args.resume,args.with_chinese,args.update)
+    build(args.iso.resolve() if args.iso else None,args.jobs,args.resume,args.with_chinese,args.update,
+          english_patch=args.english_patch.resolve() if args.english_patch else None)

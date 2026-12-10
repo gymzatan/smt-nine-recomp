@@ -1404,6 +1404,7 @@ class Lifter:
         # Addresses loaded as immediates into a register inside the current
         # function, used to resolve `jmp <reg>`. See _lift_jmp.
         self.imm_code_refs = set()
+        self.register_jump_targets = {}
         self.sti_addresses = set()
         self.sti_shadow_instructions = set()
         self.sti_shadow_release_addresses = set()
@@ -1613,7 +1614,10 @@ class Lifter:
         if m in ("ret", "retn", "retf"):
             return self._lift_ret(insn, ops)
         if m == "jmp":
-            return self._lift_jmp(insn, ops)
+            body = self._lift_jmp(insn, ops)
+            if insn.is_stack_jump:
+                return ["esp += 4; /* pop the proven branch target */", *body]
+            return body
         if insn.is_cond_jump:
             return self._lift_jcc(insn)
 
@@ -2616,6 +2620,9 @@ class Lifter:
 
     def _is_external_target(self, addr):
         """Check if a jump target is outside the current function."""
+        local_addresses = getattr(self, "imported_control_addresses", None)
+        if local_addresses is not None:
+            return addr not in local_addresses
         return not (self.func_start <= addr < self.func_end)
 
     def _read_jump_table(self, table_va, max_entries=256):
@@ -2775,9 +2782,9 @@ class Lifter:
             #
             # The targets are labels in this function, so this is a goto, and
             # the same shape the memory-operand switch above emits.
-            if ops[0].type == "reg" and self.imm_code_refs:
-                inside = sorted(t for t in self.imm_code_refs
-                                if self.func_start <= t < self.func_end)
+            if ops[0].type == "reg":
+                candidates = self.register_jump_targets.get(insn.address,self.imm_code_refs)
+                inside = sorted(t for t in candidates if self.func_start <= t < self.func_end)
                 if inside:
                     target_expr = _fmt_operand_read(ops[0])
                     lines = [f"{{ uint32_t _jt = {target_expr};"

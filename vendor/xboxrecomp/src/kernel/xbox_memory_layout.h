@@ -258,7 +258,11 @@ void xbox_WatchInit(void);
 /** Base VA for kernel data exports (XboxHardwareInfo, XboxKrnlVersion, etc.)
  *  These are kernel exports that are DATA, not functions. The game reads
  *  their thunk entries and dereferences them to access the data. */
-#define XBOX_KERNEL_DATA_BASE   0x00740000
+/* Process-owned memory starts after the image and keeps the original
+ * Xbox VA layout when the title fits below the default runtime region. */
+#define XBOX_RUNTIME_DEFAULT_BASE 0x00700000u
+extern uint32_t g_xbox_runtime_base;
+#define XBOX_KERNEL_DATA_BASE   (g_xbox_runtime_base + 0x40000u)
 #define XBOX_KERNEL_DATA_SIZE   4096   /* 4 KB - plenty for all data exports */
 
 /* Offsets within the kernel data area */
@@ -410,7 +414,8 @@ int xbox_RestoreWorkerStackUsage(const uint32_t *);
 extern RECOMP_TLS uint32_t g_fs_base;
 #define XBOX_FS_BASE        g_fs_base
 
-#define XBOX_STACK_BASE     0x00780000
+#define XBOX_RUNTIME_STACK_OFFSET 0x80000u
+#define XBOX_STACK_BASE     (g_xbox_runtime_base + XBOX_RUNTIME_STACK_OFFSET)
 
 /** Initial ESP value (top of stack, 16-byte aligned). */
 #define XBOX_STACK_TOP      (XBOX_STACK_BASE + XBOX_STACK_SIZE - 16)
@@ -439,7 +444,7 @@ extern RECOMP_TLS uint32_t g_fs_base;
  * adding it changes nothing for them.
  */
 #define XBOX_WORKER_STACK_SIZE   (256 * 1024)
-#define XBOX_WORKER_STACK_BASE   XBOX_STACK_BASE             /* 0x00780000 */
+#define XBOX_WORKER_STACK_BASE   XBOX_STACK_BASE
 #define XBOX_WORKER_STACK_COUNT  16                          /* 4 MB total */
 #define XBOX_WORKER_STACK_END    (XBOX_WORKER_STACK_BASE + \
                                   XBOX_WORKER_STACK_SIZE * XBOX_WORKER_STACK_COUNT)
@@ -453,7 +458,7 @@ extern RECOMP_TLS uint32_t g_fs_base;
  * ================================================================ */
 
 /** Base VA of the dynamic heap area (above stack). */
-#define XBOX_HEAP_BASE      (XBOX_STACK_BASE + XBOX_STACK_SIZE)  /* 0x00F80000 */
+#define XBOX_HEAP_BASE      (XBOX_STACK_BASE + XBOX_STACK_SIZE)
 
 /** Exclusive top of the dynamic heap: the end of RAM for this run. Runtime,
  *  not a macro, because RAM size is now configurable (retail 64 MB vs devkit

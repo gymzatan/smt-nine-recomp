@@ -54,6 +54,10 @@ class Instruction:
         return self.mnemonic == "jmp"
 
     @property
+    def is_stack_jump(self):
+        return self.is_jump and self.bytes_hex == "c3"
+
+    @property
     def is_cond_jump(self):
         return self.mnemonic in COND_JUMPS
 
@@ -248,7 +252,7 @@ class Disassembler:
         return [decoded[a] for a in sorted(decoded)]
 
     def disassemble_cfg(self, raw_bytes, start_va, end_va, entry_points,
-                        stop_addresses=None, stop_mnemonics=(), *, stop_after=None):
+                        stop_addresses=None, stop_mnemonics=(), *, stop_after=None, stack_jumps=None):
         """Decode reachable instruction streams from an explicit worklist."""
         size = end_va - start_va
         if size <= 0 or size > len(raw_bytes):
@@ -268,6 +272,11 @@ class Disassembler:
                 if cs_insn.address >= end_va or cs_insn.address in decoded:
                     break
                 insn = self._decode_instruction(cs_insn)
+                if stack_jumps and insn.address in stack_jumps:
+                    if insn.bytes_hex != "c3":
+                        raise ValueError(f"Stack branch encoding changed at {insn.address:#x}")
+                    insn.mnemonic = "jmp"
+                    insn.jump_target = stack_jumps[insn.address]
                 decoded[insn.address] = insn
                 if stop_after is not None and stop_after(insn):
                     break
@@ -277,7 +286,8 @@ class Disassembler:
                     worklist.append(insn.jump_target)
                 if insn.is_jump:
                     if (insn.jump_target is not None
-                            and start_va <= insn.jump_target < end_va):
+                            and start_va <= insn.jump_target < end_va
+                            and not (insn.is_stack_jump and insn.jump_target in stop_addresses)):
                         worklist.append(insn.jump_target)
                     break
                 if insn.is_ret or insn.mnemonic in stop_mnemonics:

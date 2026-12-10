@@ -82,7 +82,20 @@ int nine_config_read(NineConfig *c,wchar_t *error,size_t count)
        !read_number(L"VSync",0,&c->vsync))
         return config_error(c,error,count,CE_NUMBERS);
     wchar_t language_id[NINE_LANGUAGE_ID+1];
-    if(GetPrivateProfileStringW(L"Display",L"Language",SMT9_DEFAULT_GAME_LANGUAGE_W,language_id,NINE_LANGUAGE_ID+1,SMT9_CONFIG_PATH_W)>=NINE_LANGUAGE_ID)
+    DWORD game_length=GetPrivateProfileStringW(L"Display",L"Language",L"",language_id,
+                                               NINE_LANGUAGE_ID+1,SMT9_CONFIG_PATH_W);
+    if(!game_length){
+        // A nonempty default distinguishes a missing setting from an explicitly empty one.
+        game_length=GetPrivateProfileStringW(L"Display",L"Language",SMT9_DEFAULT_GAME_LANGUAGE_W,
+                                            language_id,NINE_LANGUAGE_ID+1,SMT9_CONFIG_PATH_W);
+#if !SMT9_WITH_CHINESE
+        NineLanguage english;
+        if(!wcscmp(language_id,SMT9_DEFAULT_GAME_LANGUAGE_W) &&
+           nine_language_resolve(L"English",&english,NULL,0) && english.default_english)
+            wcscpy_s(language_id,NINE_LANGUAGE_ID+1,english.id);
+#endif
+    }
+    if(game_length>=NINE_LANGUAGE_ID)
         return config_error(c,error,count,CE_GAME);
     wcscpy_s(c->language,NINE_LANGUAGE_ID,language_id);
     for(unsigned i=0;i<XBOX_BINDING_COUNT;i++)

@@ -3,7 +3,8 @@ typedef enum UiText {
     UI_TITLE,UI_BACKEND,UI_SCALE,UI_ASPECT,UI_GAME,UI_REFRESH,UI_SIZE,UI_HINT,
     UI_IMPORT,UI_SAVE,UI_CANCEL,UI_AUTO,UI_WIDE,UI_ULTRAWIDE,UI_IMPORT_TITLE,
     UI_ID,UI_NAME,UI_ID_HINT,UI_CHOOSE,UI_ID_ERROR,UI_DIALOG_ERROR,UI_START_ERROR,
-    UI_BUSY,UI_READY,UI_FAILED,UI_IMPORT_HELP,UI_LOG_ERROR,UI_INTEGER_ERROR,UI_CONTROLS,UI_CONTROLS_BODY,UI_CLOSE,UI_SIZE_CUSTOM,UI_FIXED_ASPECT,UI_GRAPHICS,UI_MULTI,UI_SINGLE,UI_VSYNC
+    UI_BUSY,UI_READY,UI_FAILED,UI_IMPORT_HELP,UI_LOG_ERROR,UI_INTEGER_ERROR,UI_CONTROLS,UI_CONTROLS_BODY,UI_CLOSE,UI_SIZE_CUSTOM,UI_FIXED_ASPECT,UI_GRAPHICS,UI_MULTI,UI_SINGLE,UI_VSYNC,
+    UI_ENGLISH_IMPORT_FILTER,UI_ENGLISH_ORIGINAL
 } UiText;
 static const wchar_t *const ui_ids[]={L"Chinese",L"Japanese",L"English"};
 static const wchar_t *const ui_text[][3]={
@@ -15,22 +16,22 @@ static const wchar_t *const ui_text[][3]={
     {L"画面刷新率",L"リフレッシュレート",L"Refresh rate"},
     {L"窗口尺寸",L"ウィンドウサイズ",L"Window size"},
     {L"游戏画面比例独立于窗口尺寸，多余区域留黑。\n固定宽高比：拖动窗口时保持所选尺寸的比例。\n保存后下次启动游戏时生效。",L"画面比率とウィンドウサイズは独立し、余白は黒になります。\n縦横比を固定すると、リサイズ時に選択したサイズの比率を維持します。\n保存した設定は次回のゲーム起動時に反映されます。",L"Game aspect and window size are independent; unused areas stay black.\nFixed Aspect Ratio preserves the chosen window shape when resizing.\nSaved settings apply on the next game launch."},
-    {L"导入或更新语言 ISO…",L"言語 ISO を追加・更新…",L"Import / update language ISO…"},
+    {L"导入或更新语言…",L"言語を追加・更新…",L"Import / update language…"},
     {L"保存",L"保存",L"Save"}, {L"取消",L"キャンセル",L"Cancel"},
     {L"自动（Vulkan → OpenGL → D3D12 → D3D11）",L"自動（Vulkan → OpenGL → D3D12 → D3D11）",L"Auto (Vulkan → OpenGL → D3D12 → D3D11)"},
     {L"16:9（宽屏）",L"16:9（ワイド）",L"16:9 (Widescreen)"},
     {L"21:9（超宽屏）",L"21:9（ウルトラワイド）",L"21:9 (Ultrawide)"},
     {L"导入或更新语言",L"言語の追加・更新",L"Import / update language"},
     {L"语言标识",L"言語 ID",L"Language ID"}, {L"显示名称",L"表示名",L"Display name"},
-    {L"更新已有语言时，保留相同标识。",L"更新する場合は同じ ID を使用してください。",L"Use the same ID when updating an existing language."},
-    {L"选择 ISO…",L"ISO を選択…",L"Choose ISO…"},
+    {L"English 默认使用 randomprojectsfactory 的 RC2 译本。",L"English の標準翻訳は randomprojectsfactory の RC2 です。",L"English defaults to the RC2 translation by randomprojectsfactory."},
+    {L"选择文件…",L"ファイルを選択…",L"Choose file…"},
     {L"请输入新的语言标识和显示名称。标识须以字母开头，只含字母、数字、下划线或连字符。",L"新しい言語 ID と表示名を入力してください。ID は英字で始め、英数字・_・- のみ使用できます。",L"Enter a new language ID and display name. The ID must start with a letter and contain only ASCII letters, digits, _ or -."},
     {L"无法打开语言名称窗口。",L"言語名のウィンドウを開けません。",L"Could not open the language name dialog."},
     {L"无法启动语言导入工具。",L"言語インポートツールを起動できません。",L"Could not start the language importer."},
     {L"正在提取素材并构建原生语言包，请稍候……",L"素材を展開し、ネイティブ言語パックを構築しています…",L"Extracting assets and building the native language package…"},
-    {L"导入完成。选择语言后点“保存”，下次启动生效。",L"追加が完了しました。言語を選んで保存すると次回起動時に反映されます。",L"Import complete. Select the game language and save to use it on the next launch."},
+    {L"导入完成。点击“保存”，下次启动时使用所选语言。",L"追加が完了しました。保存すると次回起動時に選択中の言語が使われます。",L"Import complete. Save to use the selected language on the next launch."},
     {L"导入失败，原有语言包保持。",L"インポートに失敗しました。既存の言語パックは保持されています。",L"Import failed. The existing language package is unchanged."},
-    {L"可导入翻译后的 ISO；更新时使用相同语言标识。",L"翻訳済み ISO を選択してください。更新時は同じ言語 ID を使用します。",L"Import a translated ISO. Keep the same language ID for updates."},
+    {L"可导入 RC2 英文补丁或已打补丁的 ISO。",L"RC2 英語パッチまたはパッチ適用済み ISO を追加できます。",L"Import the RC2 English patch or a patched ISO."},
     {L"导入失败，详情见 runtime/languages 下的导入日志。",L"インポートに失敗しました。runtime/languages 内のログを確認してください。",L"Import failed. See the import log under runtime/languages."},
     {L"窗口尺寸必须为整数。",L"ウィンドウサイズは整数で入力してください。",L"Window dimensions must be integers."},
     {L"操作说明",L"操作説明",L"Controls"},
@@ -43,5 +44,9 @@ static const wchar_t *const ui_text[][3]={
     {L"图形处理",L"描画処理",L"Graphics processing"},
     {L"多线程（默认）",L"マルチスレッド（標準）",L"Multithreaded (default)"},
     {L"单线程",L"シングルスレッド",L"Single-threaded"},
-    {L"垂直同步（VSync）",L"垂直同期（VSync）",L"Vertical synchronization (VSync)"}
+    {L"垂直同步（VSync）",L"垂直同期（VSync）",L"Vertical synchronization (VSync)"},
+    {L"RC2 英文补丁 (*.xdelta)\0*.xdelta\0RC2 Xbox ISO (*.iso)\0*.iso\0",
+     L"RC2 英語パッチ (*.xdelta)\0*.xdelta\0RC2 Xbox ISO (*.iso)\0*.iso\0",
+     L"RC2 English patch (*.xdelta)\0*.xdelta\0RC2 Xbox ISO (*.iso)\0*.iso\0"},
+    {L"选择与英文补丁匹配的原版日文 XISO",L"英語パッチに対応する日本語版のオリジナル XISO を選択",L"Choose the original Japanese XISO for the English patch"}
 };

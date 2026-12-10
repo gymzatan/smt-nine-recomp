@@ -1984,10 +1984,13 @@ class FunctionTranslator:
         if end <= start:
             return [], []
 
-        # Read bytes from XBE
-        raw_bytes = self._read_func_bytes(start, end)
-        if not raw_bytes:
-            return [], []
+        # An already recovered body can cross file sections or address
+        # gaps. Its decoded instructions own that mapping.
+        raw_bytes = None
+        if recovered is None:
+            raw_bytes = self._read_func_bytes(start, end)
+            if not raw_bytes:
+                return [], []
 
         # Set function bounds for the lifter
         self.lifter.func_start = start
@@ -2035,11 +2038,15 @@ class FunctionTranslator:
                      instructions, start, end, coalesced)
 
         self.lifter.imm_code_refs = imm_refs
+        self.lifter.register_jump_targets = recovered.get('register_jump_targets', {}) if recovered else {}
+        imported = recovered and recovered.get("imported_stack_jumps")
+        self.lifter.imported_control_addresses = ({ins.address for ins in instructions} if imported else None)
+        lower = min(start, instructions[0].address) if imported else start
 
         # Build basic blocks
         blocks = self.disasm.build_basic_blocks(
-            instructions, start, end,
-            extra_leaders=switch_leaders if switch_leaders else None,
+            instructions, lower, end,
+            extra_leaders=(set(switch_leaders) | {start}) if lower < start else switch_leaders or None,
             stop_mnemonics=("ud2", "hlt", "iret", "iretd")
             if coalesced else ("iret", "iretd"))
         block_starts = {block.start for block in blocks}
@@ -2507,6 +2514,8 @@ class FunctionTranslator:
             if insn.mnemonic == "jmp" and not insn.jump_target and insn.operands:
                 unseen_entries.update(self.lifter._analyze_switch_table(insn.operands))
         edge_vars, edge_sets, block_lines = [], [], {}
+        if blocks[0].start != start and self.lifter.imported_control_addresses is not None:
+            lines.append(f"    goto loc_{start:08X}; /* recovered entry */")
 
         for bb in blocks:
             # Emit label if this block is a branch target
@@ -2805,11 +2814,12 @@ class FunctionTranslator:
                     insn.call_target in self.lifter.manual_functions):
                 raise ValueError(f"Continuation has unsupported call at 0x{insn.address:08X}")
             if (insn.is_branch and insn.jump_target and
-                    not start <= insn.jump_target < end and
+                    self.lifter._is_external_target(insn.jump_target) and
                     insn.jump_target in self.lifter.manual_functions):
                 raise ValueError(f"Continuation has unsupported tail at 0x{insn.address:08X}")
         first_label = next(i for i, line in enumerate(lines)
-                           if re.match(r"^loc_[0-9A-F]+:", line))
+                           if re.match(r"^loc_[0-9A-F]+:", line)
+                           or line.endswith("/* recovered entry */"))
         locals_ = []
         for line in lines[:first_label]:
             match = re.match(r"\s+(uint32_t|int32_t|int|double)\s+(.+);", line)
@@ -2926,7 +2936,7 @@ class FunctionTranslator:
         # returns. Re-enter at the call itself, after condition/target reads.
         tail_insns = [insn for insn in instructions
                       if insn.is_branch and (insn.mnemonic == "jmp" or insn.is_cond_jump)
-                      and (not insn.jump_target or not start <= insn.jump_target < end)]
+                      and (not insn.jump_target or self.lifter._is_external_target(insn.jump_target))]
         tail_cursor = first_label
         for insn in tail_insns:
             if insn.jump_target:

@@ -1,6 +1,6 @@
 # SMT NINE Recomp
 
-《真·女神转生 NINE》原 Xbox 版的 Windows 原生静态重编译项目，基于 [xboxrecomp](https://github.com/sp00nznet/xboxrecomp)。使用者提供原始日版 ISO，在本地提取资源、生成游戏代码并编译程序。默认只构建日文，本项目中文翻译为可选项；英文通过 Config 导入使用者另行准备的已打补丁 ISO，不需要先构建中文。
+《真·女神转生 NINE》原 Xbox 版的 Windows 原生静态重编译项目，基于 [xboxrecomp](https://github.com/sp00nznet/xboxrecomp)。使用者提供原始日版 ISO，在本地提取资源、生成游戏代码并编译程序。基础构建提供日文，项目中文翻译可选。英文版通过 Config 导入 randomprojectsfactory 的补丁或已应用该补丁的 ISO。
 
 仓库只提供源码、重建规则、中文翻译与稳定身份。源码仓库与源码 ZIP 不包含原游戏、生成的游戏 C、微软字体、存档或外部英文翻译；GitHub 发行另提供已有安装使用的更新包；中文包包含中文运行镜像，日文包不包含。两者均不附原始 Media、日文镜像、设置和存档。
 
@@ -34,7 +34,7 @@ Config 提供 Auto、Vulkan、OpenGL、D3D12 和 D3D11。Auto 在初始化失败
 
 先安装 Windows x64、Python 3.14、Visual Studio 2022 C++ Build Tools（Windows SDK、CMake、Ninja）和 Rustup。只有选择中文构建时，才需要 PATH 中的 FFmpeg／FFprobe，以及 Windows 简体中文补充字体中的宋体和黑体。
 
-构建后两个 exe 均位于根目录：直接双击 `smt9_recomp.exe` 游玩，双击 `Config.exe` 设置，不需要启动 cmd。程序按 exe 所在目录定位资源，可将整个目录移动到其他盘符。默认构建采用英文设置界面和日文游戏；启用中文构建时，两者默认中文。已有设置不会被覆盖。
+构建后两个 exe 均位于根目录。双击 `smt9_recomp.exe` 游玩，双击 `Config.exe` 设置。程序按 exe 所在目录定位资源，整个目录可移到其他盘符。基础构建默认使用英文设置界面，游戏语言在通过校验的英文包导入完成后默认选英文，导入前默认日文。启用中文的构建默认使用中文。两种构建都优先使用已保存的游戏语言。
 
 ```bat
 setup.cmd
@@ -57,7 +57,13 @@ Config 在刷新率旁提供“**垂直同步（VSync）**”开关，默认关�
 
 Config 提供“**图形处理：多线程（默认）／单线程**”。多线程让有序图形命令处理与游戏执行并行；单线程在游戏线程中处理相同命令，方便对照和排查问题，不限制整个程序的 CPU 核心数。保存后重新启动游戏生效。
 
-Config 的界面语言与游戏语言独立，三种界面语言始终可用。游戏语言列表默认只有日文，启用中文构建才显示中文。只玩日文和英文时，使用默认构建后，选择“导入或更新语言 ISO…”（英文界面为 **Import or update language ISO…**），语言标识与显示名称填写 `English`，再选择已经打好英文补丁的 ISO；导入完成后选择新增语言并保存。本项目不分发英文翻译补丁。
+Config 的界面语言与游戏语言独立。**English** 默认采用 randomprojectsfactory 的 RC2 译本。在已经完成本地构建的源码目录打开 Config，选择「导入或更新语言…」，保留语言标识 **English**。导入会使用原构建环境编译英文版程序。可选上游 .xdelta 补丁，再选与补丁匹配的原版日文 XISO，此方式需要把 xdelta3 加到 PATH。也可直接选择符合上游校验值的 RC2 ISO。导入成功后 Config 会选中 English，保存即可在下次启动时使用。更新原有英文版时沿用 **English**，普通存档可以继续使用。导入其他译本时请使用独立标识。[英文补丁和校验值](https://github.com/randomprojectsfactory/shin-megami-tensei-nine-english/releases/tag/v1.0.0-rc.2)
+
+首次构建时也可直接安装英文。将 `xdelta3` 加到 PATH，并提供上游补丁和与它匹配的原版日文 XISO。
+
+```bat
+build.cmd --iso "D:\Games\Shin Megami Tensei - Nine (Japan).xiso.iso" --english-patch "D:\Games\SMT-NINE-English-RC2.xdelta"
+```
 
 完整的手柄／键盘逐键对应表、窗口操作和即时存档快捷键见[中文操作说明](docs/CONTROLS.zh-CN.md)，也可在 Config 中点击“操作说明”。
 

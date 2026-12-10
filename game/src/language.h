@@ -8,6 +8,7 @@ typedef struct NineLanguage {
     wchar_t directory[MAX_PATH], image[MAX_PATH], executable[MAX_PATH];
     unsigned font_pages;
     int external;
+    int default_english;
 } NineLanguage;
 int nine_language_id_valid(const wchar_t *id);
 int nine_language_resolve(const wchar_t *id,NineLanguage *language,wchar_t *error,size_t count);

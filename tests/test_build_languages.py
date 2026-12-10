@@ -25,6 +25,8 @@ def test_build_language_dependencies_and_resume(tmp_path,monkeypatch,chinese,dir
     iso=tmp_path/'original folder' if directory else write('disc.iso')
     if directory: iso.mkdir()
     source_record={'source_directory':str(iso.resolve())} if directory else {'iso_sha256':build.digest(iso)}
+    patch=write('English patch.xdelta') if not chinese and not directory else None
+    english_attempts=[]
     def tool(name):
         calls.append(name)
         assert chinese or name not in ('ffmpeg','ffprobe')
@@ -33,7 +35,15 @@ def test_build_language_dependencies_and_resume(tmp_path,monkeypatch,chinese,dir
     monkeypatch.setattr(build,'visual_studio',lambda:('cmake','ninja',{}))
     def run(command,**kwargs):
         text=' '.join(map(str,command));calls.append(text)
-        if 'build_native_fonts.py' in text:
+        if command[:2]==[sys.executable,tmp_path/'import_language.py']:
+            assert command[2:]==['--iso',iso,'--english-patch',patch,'--xdelta','xdelta3','--id','English']
+            assert kwargs=={'cwd':tmp_path}
+            assert (tmp_path/'build/completion.json').is_file()
+            assert (tmp_path/'smt9_recomp.exe').is_file()
+            english_attempts.append(command)
+            if len(english_attempts)==1:
+                raise subprocess.CalledProcessError(1,command)
+        elif 'build_native_fonts.py' in text:
             assert chinese;write('runtime/fonts/atlas.bin')
         elif 'build_subtitles.py' in text:
             assert chinese
@@ -77,7 +87,25 @@ def test_build_language_dependencies_and_resume(tmp_path,monkeypatch,chinese,dir
         'dependencies':SimpleNamespace(prepare=lambda:write('runtime/backends/backend.dll')),
     }
     for name,module in modules.items():monkeypatch.setitem(sys.modules,name,module)
-    build.build(iso,2,with_chinese=chinese)
+    if patch:
+        def check_patch(source_sha, candidate):
+            assert source_sha==source_record['iso_sha256']
+            if candidate!=patch:
+                raise ValueError('Wrong English patch')
+            return 'xdelta3'
+        monkeypatch.setitem(sys.modules,'import_language',SimpleNamespace(check_english_patch=check_patch))
+        with pytest.raises(ValueError,match='Wrong English patch'):
+            build.build(iso,2,english_patch=tmp_path/'other.xdelta')
+        assert not calls
+        with pytest.raises(subprocess.CalledProcessError):
+            build.build(iso,2,english_patch=patch)
+        build.build(iso,2,resume=True,english_patch=patch)
+        assert len(english_attempts)==2
+        assert calls.count('generation')==1
+        with pytest.raises(ValueError,match='--update does not use --english-patch'):
+            build.build(None,2,update=True,english_patch=patch)
+    else:
+        build.build(iso,2,with_chinese=chinese)
     assert (tmp_path/'data/chinese').exists()==chinese
     assert (tmp_path/'runtime/fonts').exists()==chinese
     assert (tmp_path/'runtime/native_game.xbe').exists()==chinese
@@ -221,6 +249,145 @@ def test_import_generation_uses_shared_native_plan(tmp_path,monkeypatch,chinese)
         importer.generate(package)
 
 
+def test_recommended_english_patch_uses_only_the_verified_disc_and_patch(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location('nine_english_patch', ROOT/'import_language.py')
+    importer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(importer)
+    japanese, patch, english = (tmp_path/name for name in ('retail.iso', 'english.xdelta', 'english.iso'))
+    japanese.write_bytes(b'retail')
+    patch.write_bytes(b'delta')
+    english.write_bytes(b'translated')
+    for name, path in (('SOURCE', japanese), ('PATCH', patch), ('IMAGE', english)):
+        monkeypatch.setattr(importer, 'ENGLISH_RC2_'+name, importer.digest(path))
+    english.unlink()
+    commands = []
+    tool = tmp_path/'xdelta3.exe'
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(importer.shutil, 'which', lambda name: './'+tool.name)
+    assert importer.check_english_patch(importer.digest(japanese), patch) == tool
+
+    def apply(command, *, check):
+        assert check
+        commands.append(command)
+        english.write_bytes(b'translated')
+
+    monkeypatch.setattr(importer.subprocess, 'run', apply)
+    importer.apply_english_patch(japanese, patch, english, tool)
+    assert commands == [[str(tool), '-d', '-s', str(japanese), str(patch), str(english)]]
+    assert japanese.read_bytes() == b'retail'
+    assert english.read_bytes() == b'translated'
+    japanese.write_bytes(b'different disc')
+    with pytest.raises(ValueError, match='requires the Japanese XISO'):
+        importer.apply_english_patch(japanese, patch, english, tool)
+    patch.write_bytes(b'different patch')
+    with pytest.raises(ValueError, match='Select SMT-NINE-English'):
+        importer.apply_english_patch(japanese, patch, english, tool)
+    assert len(commands) == 1
+
+
+def test_default_english_iso_cannot_replace_an_install_with_another_translation(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location('nine_english_iso', ROOT/'import_language.py')
+    importer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(importer)
+    monkeypatch.setattr(importer, 'ROOT', tmp_path)
+    languages = tmp_path/'runtime/languages'
+    languages.mkdir(parents=True)
+    registration = languages/'English.ini'
+    registration.write_bytes(b'previous installation')
+    image = tmp_path/'translated.iso'
+    image.write_bytes(b'other translation')
+    args = SimpleNamespace(iso=image, id='english', name=None, english_patch=None)
+    extracted = []
+
+    class ReachedExtraction(Exception):
+        pass
+
+    def extract(iso, package):
+        extracted.append((iso, package.name.split('-')[0]))
+        raise ReachedExtraction
+
+    monkeypatch.setattr(importer, 'extract_language_iso', extract)
+    with pytest.raises(ValueError, match='requires the verified randomprojectsfactory RC2 ISO'):
+        importer.run(args)
+    assert not extracted
+    assert list(languages.iterdir()) == [registration]
+    assert registration.read_bytes() == b'previous installation'
+
+    with pytest.raises(ReachedExtraction):
+        importer.run(SimpleNamespace(iso=image, id='Alternate', name=None, english_patch=None))
+    monkeypatch.setattr(importer, 'ENGLISH_RC2_IMAGE', importer.digest(image))
+    with pytest.raises(ReachedExtraction):
+        importer.run(args)
+    assert extracted == [(image, 'Alternate'), (image, 'English')]
+    assert args.name == 'English'
+    assert not (languages/'English.lock').exists()
+    assert registration.read_bytes() == b'previous installation'
+
+
+@pytest.mark.parametrize('upgrade',[False,True])
+@pytest.mark.parametrize('with_patch',[False,True])
+def test_recommended_english_is_registered_only_after_a_successful_build(tmp_path, monkeypatch, upgrade, with_patch):
+    spec = importlib.util.spec_from_file_location('nine_english_registration', ROOT/'import_language.py')
+    importer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(importer)
+    monkeypatch.setattr(importer, 'ROOT', tmp_path)
+
+    languages = tmp_path/'runtime/languages'
+    package = languages/'packages/English-rc2'
+    (package/'generated').mkdir(parents=True)
+    (package/'generated/receipt.json').write_text('{"native_plan":true}', encoding='utf-8')
+    (package/'default.xbe').write_bytes(b'rc2 source xbe')
+    (package/'native_game.xbe').write_bytes(b'rc2 native image')
+    registration = languages/'English.ini'
+    old_executable = languages/'packages/English-old/bin/smt9_recomp.exe'
+    if upgrade:
+        old_executable.parent.mkdir(parents=True)
+        old_executable.write_bytes(b'old English executable')
+        registration.write_text('[Language]\nState=Ready\nPackage=English-old\nFontPages=9\n', encoding='utf-16')
+    previous = registration.read_bytes() if upgrade else None
+
+    def current_registration():
+        return registration.read_bytes() if registration.exists() else None
+
+    def build(command, *, env):
+        assert current_registration() == previous
+        if '--build' in command:
+            raise RuntimeError('build interrupted')
+
+    monkeypatch.setitem(sys.modules, 'common', SimpleNamespace(
+        visual_studio=lambda: ('cmake', 'ninja', {}), run=build))
+    args = SimpleNamespace(id='English', name='English',
+                           iso=tmp_path/('Japanese.iso' if with_patch else 'English.iso'),
+                           english_patch=tmp_path/'English.xdelta' if with_patch else None)
+    with pytest.raises(RuntimeError, match='build interrupted'):
+        importer.build_package(args, package, {}, [9, 9], importer.ENGLISH_RC2_IMAGE)
+    assert current_registration() == previous
+
+    def successful_build(command, *, env):
+        assert current_registration() == previous
+        if '--build' in command:
+            executable = package/'bin/smt9_recomp.exe'
+            executable.parent.mkdir()
+            executable.write_bytes(b'rc2 executable')
+
+    monkeypatch.setattr(sys.modules['common'], 'run', successful_build)
+    importer.build_package(args, package, {}, [9, 9], importer.ENGLISH_RC2_IMAGE)
+
+    assert registration.read_text(encoding='utf-16').splitlines() == [
+        '[Language]', 'State=Ready', 'Package=English-rc2', 'Name=English', 'FontPages=9', 'DefaultEnglish=1']
+    receipt = json.loads((package/'receipt.json').read_text(encoding='utf-8'))
+    if with_patch:
+        assert receipt['iso_sha256'] == importer.ENGLISH_RC2_SOURCE
+        assert receipt['external_patch_sha256'] == importer.ENGLISH_RC2_PATCH
+        assert receipt['patched_iso_sha256'] == importer.ENGLISH_RC2_IMAGE
+    else:
+        assert receipt['iso_sha256'] == importer.ENGLISH_RC2_IMAGE
+        assert 'external_patch_sha256' not in receipt
+    assert not (languages/'English.pending').exists()
+    if upgrade:
+        assert old_executable.read_bytes() == b'old English executable'
+
+
 @pytest.mark.parametrize('chinese',[False,True])
 def test_native_language_selection_and_defaults(tmp_path,chinese):
     compiler=shutil.which('cl');assert compiler,'requires the existing MSVC environment'
@@ -235,7 +402,7 @@ def test_native_language_selection_and_defaults(tmp_path,chinese):
     (package/'bin').mkdir(parents=True)
     (package/'bin/smt9_recomp.exe').write_bytes(b'fixture')
     (package/'native_game.xbe').write_bytes(b'fixture')
-    (runtime/'languages/English.ini').write_text('[Language]\nState=Ready\nPackage=English-test\nName=English\nFontPages=9\n',encoding='utf-16')
+    (runtime/'languages/English.pending').write_text('[Language]\nState=Ready\nPackage=English-test\nName=English\nFontPages=9\n',encoding='utf-16')
     source=tmp_path/'probe.c'
     source.write_text(r'''
 #include "config.h"
@@ -247,6 +414,25 @@ int main(void) {
     _set_error_mode(_OUT_TO_STDERR);_set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
     assert(nine_paths_init());
     NineConfig config;wchar_t error[256];assert(nine_config_read(&config,error,256));
+    assert(!wcscmp(config.language,SMT9_WITH_CHINESE?L"Chinese":L"Japanese"));
+    wchar_t pending[MAX_PATH],ready[MAX_PATH];
+    swprintf_s(pending,MAX_PATH,L"%s/English.pending",SMT9_LANGUAGES_DIR_W);
+    swprintf_s(ready,MAX_PATH,L"%s/English.ini",SMT9_LANGUAGES_DIR_W);
+    assert(MoveFileW(pending,ready));
+    assert(nine_config_read(&config,error,256));
+    assert(!wcscmp(config.language,SMT9_WITH_CHINESE?L"Chinese":L"Japanese"));
+    NineLanguage legacy;
+    assert(nine_language_resolve(L"English",&legacy,error,256) && !legacy.default_english);
+    assert(WritePrivateProfileStringW(L"Display",L"Language",L"English",SMT9_CONFIG_PATH_W));
+    assert(nine_config_read(&config,error,256) && !wcscmp(config.language,L"English"));
+    assert(WritePrivateProfileStringW(L"Display",L"Language",NULL,SMT9_CONFIG_PATH_W));
+    assert(WritePrivateProfileStringW(L"Language",L"DefaultEnglish",L"1",ready));
+    assert(nine_config_read(&config,error,256));
+    assert(!wcscmp(config.language,SMT9_WITH_CHINESE?L"Chinese":L"English"));
+    assert(WritePrivateProfileStringW(L"Display",L"Language",L"",SMT9_CONFIG_PATH_W));
+    assert(!nine_config_read(&config,error,256));
+    assert(WritePrivateProfileStringW(L"Display",L"Language",L"Japanese",SMT9_CONFIG_PATH_W));
+    assert(nine_config_read(&config,error,256) && !wcscmp(config.language,L"Japanese"));
     assert(config.multithreaded_graphics==1 && config.vsync==0);
     config.vsync=1;config.refresh_hz=60;assert(nine_config_write(&config,error,256));
     assert(nine_config_read(&config,error,256) && config.vsync==1 && config.refresh_hz==60);
@@ -260,13 +446,13 @@ int main(void) {
     assert(nine_config_read(&config,error,256) && config.multithreaded_graphics==0);
     config.multithreaded_graphics=1;assert(nine_config_write(&config,error,256));
     assert(nine_config_read(&config,error,256) && config.multithreaded_graphics==1);
-    assert(!wcscmp(config.language,SMT9_WITH_CHINESE?L"Chinese":L"Japanese"));
+    assert(!wcscmp(config.language,L"Japanese"));
     assert(!wcscmp(config.interface_language,SMT9_WITH_CHINESE?L"Chinese":L"English"));
     NineLanguage item,languages[8];unsigned count=nine_language_list(languages,8);
     assert(count==(SMT9_WITH_CHINESE?3:2));
     assert(nine_language_resolve(L"Chinese",&item,error,256)==SMT9_WITH_CHINESE);
     assert(nine_language_resolve(L"Japanese",&item,error,256)&&item.font_pages==9&&!item.external);
-    assert(nine_language_resolve(L"English",&item,error,256)&&item.font_pages==9&&item.external);
+    assert(nine_language_resolve(L"English",&item,error,256)&&item.font_pages==9&&item.external&&item.default_english);
     wcscpy_s(config.language,NINE_LANGUAGE_ID,L"English");
     wcscpy_s(config.interface_language,16,L"Japanese");
     assert(nine_config_write(&config,error,256));assert(nine_config_read(&config,error,256));
