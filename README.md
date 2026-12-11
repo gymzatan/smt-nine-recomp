@@ -1,6 +1,6 @@
 # SMT NINE Recomp
 
-A native Windows port of **Shin Megami Tensei NINE** for the original Xbox, built with [xboxrecomp](https://github.com/sp00nznet/xboxrecomp). Game code is statically translated from your Japanese retail disc and compiled locally. The base build provides Japanese and can also include Chinese. The English option uses the RC2 translation by randomprojectsfactory, which you can install during the first build or import through Config.
+A native Windows port of **Shin Megami Tensei NINE** for the original Xbox, built with [xboxrecomp](https://github.com/sp00nznet/xboxrecomp). Game code is statically translated from your Japanese retail disc and compiled locally. The base build provides Japanese and can also include Chinese. The English option uses the RC3 translation by randomprojectsfactory, which you can install during the first build or import through Config.
 
 This repository contains project source, configuration, patch rules and Chinese translation inputs. Supply your own supported Japanese ISO. Game executables, disc assets, generated game C, Microsoft fonts, saves and external translations are excluded from the repository and source archive. Separate release update assets contain programs for existing installations and, only for Chinese-enabled installations, the Chinese runtime image. Original Media, Japanese game images, settings and saves are excluded.
 
@@ -61,12 +61,12 @@ Config offers **Vertical synchronization (VSync)** beside the refresh-rate setti
 
 Config also offers **Graphics processing: Multithreaded (default) / Single-threaded**. Multithreaded processing runs the ordered graphics-command consumer alongside game execution. Single-threaded processing runs the same consumer on the game thread for comparison and troubleshooting; it does not set whole-process CPU affinity. Save and restart the game to apply it.
 
-The default **English** game translation is the RC2 patch by randomprojectsfactory. In a locally built source checkout, open Config, choose **Import / update language…** and keep the language ID **English**. The importer builds the translated Windows executable with the tools from the original build. Select the upstream .xdelta patch, then the matching Japanese XISO. This route requires xdelta3 on PATH. You can also select the verified RC2 ISO. Once the import succeeds, Config selects English for you. Click **Save** and restart the game. Reuse **English** to update an existing English install and keep your ordinary saves. Use a separate ID for another translation. [English patch and checksums](https://github.com/randomprojectsfactory/shin-megami-tensei-nine-english/releases/tag/v1.0.0-rc.2)
+The default **English** game translation is the RC3 patch by randomprojectsfactory. In a locally built source checkout, open Config, choose **Import / update language…** and keep the language ID **English**. The importer builds the translated Windows executable with the tools from the original build. Select the upstream .xdelta patch, then the matching Japanese XISO. This route requires xdelta3 on PATH. You can also select the verified RC3 ISO. Once the import succeeds, Config selects English for you. Click **Save** and restart the game. To update an existing English install and keep your ordinary saves, reuse **English** and apply the new patch to the original Japanese XISO. Use a separate ID for another translation. [English patch and checksums](https://github.com/randomprojectsfactory/shin-megami-tensei-nine-english/releases/tag/v1.0.0-rc.3)
 
 To install English during the first build, put `xdelta3` on PATH and pass the downloaded patch alongside the matching Japanese XISO.
 
 ```bat
-build.cmd --iso "D:\Games\Shin Megami Tensei - Nine (Japan).xiso.iso" --english-patch "D:\Games\SMT-NINE-English-RC2.xdelta"
+build.cmd --iso "D:\Games\Shin Megami Tensei - Nine (Japan).xiso.iso" --english-patch "D:\Games\SMT-NINE-English-RC3.xdelta"
 ```
 
 ## Repository layout

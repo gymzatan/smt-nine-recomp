@@ -16,9 +16,9 @@ import traceback
 import uuid
 
 ROOT = Path(__file__).resolve().parent
-ENGLISH_RC2_SOURCE = '9f040606b4af02a9d8a32d3d0175da189f3556b0c2541d953a39c69bca8c2521'
-ENGLISH_RC2_PATCH = '4eca786539131f2633e9fe3c48ffc2c1971c92909b8f2c018d6d116ddb37e8b9'
-ENGLISH_RC2_IMAGE = '656f7388482dfb2ea6875593893c11dda3f0b626b0d06b0aacf8d492a04b1cc1'
+ENGLISH_RC3_SOURCE = '9f040606b4af02a9d8a32d3d0175da189f3556b0c2541d953a39c69bca8c2521'
+ENGLISH_RC3_PATCH = '61729d907700fbd5d2ee048c3bbc8b6d09daed1fda2c526e92b5c31719b4be7d'
+ENGLISH_RC3_IMAGE = 'f30c8dc6eefcf7811afb4a30c792737bb77b2de5418c68419b2eea1e43ec1961'
 
 sys.path.insert(0, str(ROOT / 'vendor/xboxrecomp'))
 from tools.xiso.xdvdfs import Xiso
@@ -34,10 +34,10 @@ def digest(path):
 
 
 def check_english_patch(source_sha, patch, xdelta=None):
-    if digest(patch) != ENGLISH_RC2_PATCH:
-        raise ValueError('Select SMT-NINE-English-RC2.xdelta from the translation project release.')
-    if source_sha != ENGLISH_RC2_SOURCE:
-        raise ValueError('The English patch requires the Japanese XISO whose SHA-256 begins 9f040606. See the RC2 release for the full checksum.')
+    if digest(patch) != ENGLISH_RC3_PATCH:
+        raise ValueError('Select SMT-NINE-English-RC3.xdelta from the translation project release.')
+    if source_sha != ENGLISH_RC3_SOURCE:
+        raise ValueError('The English patch requires the Japanese XISO whose SHA-256 begins 9f040606. See the RC3 release for the full checksum.')
     executable = xdelta or shutil.which('xdelta3')
     if executable is None:
         raise ValueError('Install xdelta3 and add it to PATH, or import the already patched ISO.')
@@ -49,8 +49,8 @@ def apply_english_patch(source, patch, output, xdelta):
     print('Applying the English translation to a temporary image.',flush=True)
     subprocess.run([str(executable),'-d','-s',str(source.resolve()),str(patch.resolve()),str(output)],
                    check=True)
-    if digest(output) != ENGLISH_RC2_IMAGE:
-        raise ValueError('The patched English image differs from the published RC2 checksum.')
+    if digest(output) != ENGLISH_RC3_IMAGE:
+        raise ValueError('The patched English image differs from the published RC3 checksum.')
 
 
 def register_imported_helpers(batch, dispatch, additions):
@@ -349,16 +349,16 @@ def build_package(args,package,generation,fonts,image_sha):
     print('Building imported native executable.',flush=True)
     build_run(imported_build_configuration(package,args.id,cmake,ninja),env=environment)
     build_run([cmake,'--build',build,'--target','smt9_recomp','--parallel','4'],env=environment)
-    input_sha=ENGLISH_RC2_SOURCE if args.english_patch else image_sha
+    input_sha=ENGLISH_RC3_SOURCE if args.english_patch else image_sha
     receipt={'language':args.id,'name':args.name,'iso':str(args.iso.resolve()),'iso_sha256':input_sha,
         'source_xbe_sha256':digest(package/'default.xbe'),'native_xbe_sha256':digest(package/'native_game.xbe'),
         'executable_sha256':digest(binary/'smt9_recomp.exe'),'font_pages':fonts[0],**generation}
     if args.english_patch:
-        receipt.update(patched_iso_sha256=image_sha,external_patch_sha256=ENGLISH_RC2_PATCH)
+        receipt.update(patched_iso_sha256=image_sha,external_patch_sha256=ENGLISH_RC3_PATCH)
     (package/'receipt.json').write_text(json.dumps(receipt,indent=2),encoding='utf-8')
     pending=languages/(args.id+'.pending')
     registration = f'[Language]\nState=Ready\nPackage={package.name}\nName={args.name}\nFontPages={fonts[0]}\n'
-    if args.id == 'English' and image_sha == ENGLISH_RC2_IMAGE:
+    if args.id == 'English' and image_sha == ENGLISH_RC3_IMAGE:
         registration += 'DefaultEnglish=1\n'
     pending.write_text(registration, encoding='utf-16')
     os.replace(pending,languages/(args.id+'.ini'))
@@ -399,8 +399,8 @@ def run(args):
         raise ValueError('Invalid language display name.')
     if not args.english_patch:
         image_sha = digest(args.iso)
-        if args.id == 'English' and image_sha != ENGLISH_RC2_IMAGE:
-            raise ValueError('English requires the verified randomprojectsfactory RC2 ISO or its .xdelta patch. Use a different language ID for another translation.')
+        if args.id == 'English' and image_sha != ENGLISH_RC3_IMAGE:
+            raise ValueError('English requires the verified randomprojectsfactory RC3 ISO or its .xdelta patch. Use a different language ID for another translation.')
     languages = ROOT/'runtime/languages'
     languages.mkdir(parents=True,exist_ok=True)
     lock = languages/(args.id+'.lock')
@@ -413,7 +413,7 @@ def run(args):
                 scratch = stack.enter_context(tempfile.TemporaryDirectory(prefix='english-image-',dir=languages))
                 image = Path(scratch)/'english.iso'
                 apply_english_patch(args.iso,args.english_patch,image,args.xdelta)
-                image_sha = ENGLISH_RC2_IMAGE
+                image_sha = ENGLISH_RC3_IMAGE
             package.mkdir(parents=True)
             print('Extracting language ISO:',image,flush=True)
             extract_language_iso(image,package)
@@ -437,7 +437,7 @@ def run(args):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--iso',type=Path,required=True,help='Patched game ISO (verified RC2 for the English ID), or the original Japanese XISO with --english-patch')
+    parser.add_argument('--iso',type=Path,required=True,help='Patched game ISO (verified RC3 for the English ID), or the original Japanese XISO with --english-patch')
     parser.add_argument('--english-patch',type=Path,help='The recommended SMT NINE English patch from randomprojectsfactory')
     parser.add_argument('--xdelta',type=Path,help='Path to xdelta3.exe when it is not on PATH')
     parser.add_argument('--id',default='English')

@@ -57,12 +57,12 @@ Config 在刷新率旁提供“**垂直同步（VSync）**”开关，默认关�
 
 Config 提供“**图形处理：多线程（默认）／单线程**”。多线程让有序图形命令处理与游戏执行并行；单线程在游戏线程中处理相同命令，方便对照和排查问题，不限制整个程序的 CPU 核心数。保存后重新启动游戏生效。
 
-Config 的界面语言与游戏语言独立。**English** 默认采用 randomprojectsfactory 的 RC2 译本。在已经完成本地构建的源码目录打开 Config，选择「导入或更新语言…」，保留语言标识 **English**。导入会使用原构建环境编译英文版程序。可选上游 .xdelta 补丁，再选与补丁匹配的原版日文 XISO，此方式需要把 xdelta3 加到 PATH。也可直接选择符合上游校验值的 RC2 ISO。导入成功后 Config 会选中 English，保存即可在下次启动时使用。更新原有英文版时沿用 **English**，普通存档可以继续使用。导入其他译本时请使用独立标识。[英文补丁和校验值](https://github.com/randomprojectsfactory/shin-megami-tensei-nine-english/releases/tag/v1.0.0-rc.2)
+Config 的界面语言与游戏语言独立。**English** 默认采用 randomprojectsfactory 的 RC3 译本。在已经完成本地构建的源码目录打开 Config，选择「导入或更新语言…」，保留语言标识 **English**。导入会使用原构建环境编译英文版程序。可选上游 .xdelta 补丁，再选与补丁匹配的原版日文 XISO，此方式需要把 xdelta3 加到 PATH。也可直接选择符合上游校验值的 RC3 ISO。导入成功后 Config 会选中 English，保存即可在下次启动时使用。更新原有英文版时沿用 **English**，对原版日文 XISO 应用新补丁，普通存档可以继续使用。导入其他译本时请使用独立标识。[英文补丁和校验值](https://github.com/randomprojectsfactory/shin-megami-tensei-nine-english/releases/tag/v1.0.0-rc.3)
 
 首次构建时也可直接安装英文。将 `xdelta3` 加到 PATH，并提供上游补丁和与它匹配的原版日文 XISO。
 
 ```bat
-build.cmd --iso "D:\Games\Shin Megami Tensei - Nine (Japan).xiso.iso" --english-patch "D:\Games\SMT-NINE-English-RC2.xdelta"
+build.cmd --iso "D:\Games\Shin Megami Tensei - Nine (Japan).xiso.iso" --english-patch "D:\Games\SMT-NINE-English-RC3.xdelta"
 ```
 
 完整的手柄／键盘逐键对应表、窗口操作和即时存档快捷键见[中文操作说明](docs/CONTROLS.zh-CN.md)，也可在 Config 中点击“操作说明”。

@@ -5686,6 +5686,33 @@ def test_native_shared_register_bank_keeps_both_frame_owners(generator):
     assert list(rows[second+1][1].bytes) == [0x61]
 
 
+def test_native_shared_conditional_moves_preserve_both_entries(generator, tmp_path, monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    native = generator.native_x64_group
+    first, second, shared_start = 0x1000, 0x1004, 0x1008
+    raw = bytes.fromhex("39d0 eb04 39cb eb00 0f45d7 0f47c2 0f45c1 c3")
+    end = first + len(raw)
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", first, len(raw), 0, len(raw), True)])
+    functions = {
+        pc: {"address": pc, "end": end, "name": f"sub_{pc:08X}", "edits": []}
+        for pc in (first, second)
+    }
+    translator = FunctionTranslator(raw, functions, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=functions, translator=translator)
+    roots = set(functions)
+    decoded = native.discover(batch, roots, functions)
+    bodies = {pc: translator.translate_function(pc, functions[pc]) for pc in roots}
+    _, _, _, _, shared, _ = native._decode(batch, bodies, decoded, ())
+    assert all(shared[pc] == roots for pc in (shared_start, shared_start + 3, shared_start + 6))
+
+    native.generate(batch, tmp_path, roots, bodies, decoded=decoded)
+    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    for mnemonic in ("cmovne edx, edi", "cmova eax, edx", "cmovne eax, ecx"):
+        assert asm.splitlines().count(f" {mnemonic}") == 1
+
+
 @pytest.mark.parametrize("argument_bytes",[8,1])
 def test_native_shared_integer_x87_and_stack_cleanup(generator,argument_bytes):
     from tools.recomp.disasm import Disassembler

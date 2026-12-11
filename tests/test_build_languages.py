@@ -258,7 +258,7 @@ def test_recommended_english_patch_uses_only_the_verified_disc_and_patch(tmp_pat
     patch.write_bytes(b'delta')
     english.write_bytes(b'translated')
     for name, path in (('SOURCE', japanese), ('PATCH', patch), ('IMAGE', english)):
-        monkeypatch.setattr(importer, 'ENGLISH_RC2_'+name, importer.digest(path))
+        monkeypatch.setattr(importer, 'ENGLISH_RC3_'+name, importer.digest(path))
     english.unlink()
     commands = []
     tool = tmp_path/'xdelta3.exe'
@@ -307,7 +307,7 @@ def test_default_english_iso_cannot_replace_an_install_with_another_translation(
         raise ReachedExtraction
 
     monkeypatch.setattr(importer, 'extract_language_iso', extract)
-    with pytest.raises(ValueError, match='requires the verified randomprojectsfactory RC2 ISO'):
+    with pytest.raises(ValueError, match='requires the verified randomprojectsfactory RC3 ISO'):
         importer.run(args)
     assert not extracted
     assert list(languages.iterdir()) == [registration]
@@ -315,7 +315,7 @@ def test_default_english_iso_cannot_replace_an_install_with_another_translation(
 
     with pytest.raises(ReachedExtraction):
         importer.run(SimpleNamespace(iso=image, id='Alternate', name=None, english_patch=None))
-    monkeypatch.setattr(importer, 'ENGLISH_RC2_IMAGE', importer.digest(image))
+    monkeypatch.setattr(importer, 'ENGLISH_RC3_IMAGE', importer.digest(image))
     with pytest.raises(ReachedExtraction):
         importer.run(args)
     assert extracted == [(image, 'Alternate'), (image, 'English')]
@@ -360,7 +360,7 @@ def test_recommended_english_is_registered_only_after_a_successful_build(tmp_pat
                            iso=tmp_path/('Japanese.iso' if with_patch else 'English.iso'),
                            english_patch=tmp_path/'English.xdelta' if with_patch else None)
     with pytest.raises(RuntimeError, match='build interrupted'):
-        importer.build_package(args, package, {}, [9, 9], importer.ENGLISH_RC2_IMAGE)
+        importer.build_package(args, package, {}, [9, 9], importer.ENGLISH_RC3_IMAGE)
     assert current_registration() == previous
 
     def successful_build(command, *, env):
@@ -371,17 +371,17 @@ def test_recommended_english_is_registered_only_after_a_successful_build(tmp_pat
             executable.write_bytes(b'rc2 executable')
 
     monkeypatch.setattr(sys.modules['common'], 'run', successful_build)
-    importer.build_package(args, package, {}, [9, 9], importer.ENGLISH_RC2_IMAGE)
+    importer.build_package(args, package, {}, [9, 9], importer.ENGLISH_RC3_IMAGE)
 
     assert registration.read_text(encoding='utf-16').splitlines() == [
         '[Language]', 'State=Ready', 'Package=English-rc2', 'Name=English', 'FontPages=9', 'DefaultEnglish=1']
     receipt = json.loads((package/'receipt.json').read_text(encoding='utf-8'))
     if with_patch:
-        assert receipt['iso_sha256'] == importer.ENGLISH_RC2_SOURCE
-        assert receipt['external_patch_sha256'] == importer.ENGLISH_RC2_PATCH
-        assert receipt['patched_iso_sha256'] == importer.ENGLISH_RC2_IMAGE
+        assert receipt['iso_sha256'] == importer.ENGLISH_RC3_SOURCE
+        assert receipt['external_patch_sha256'] == importer.ENGLISH_RC3_PATCH
+        assert receipt['patched_iso_sha256'] == importer.ENGLISH_RC3_IMAGE
     else:
-        assert receipt['iso_sha256'] == importer.ENGLISH_RC2_IMAGE
+        assert receipt['iso_sha256'] == importer.ENGLISH_RC3_IMAGE
         assert 'external_patch_sha256' not in receipt
     assert not (languages/'English.pending').exists()
     if upgrade:

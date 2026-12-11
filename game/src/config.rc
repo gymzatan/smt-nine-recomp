@@ -30,7 +30,7 @@ BEGIN
     EDITTEXT 104,194,236,56,14,ES_NUMBER | WS_TABSTOP
     CONTROL "固定窗口宽高比（Fixed Aspect Ratio）",132,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,12,259,276,14
     LTEXT "宽屏增加场景两侧视野，界面保持比例。\n窗口尺寸独立于游戏画面比例，多余区域留黑。\n设置在下次启动游戏时生效。",129,12,281,276,40
-    LTEXT "可导入 RC2 英文补丁或已打补丁的 ISO。",109,12,327,276,16
+    LTEXT "可导入 RC3 英文补丁或已打补丁的 ISO。",109,12,327,276,16
     PUSHBUTTON "存档文件夹",115,12,351,276,18
     PUSHBUTTON "操作说明",111,12,377,82,18
     PUSHBUTTON "按键设置",113,100,377,58,18
@@ -46,7 +46,7 @@ BEGIN
     EDITTEXT 201,90,12,196,18,ES_AUTOHSCROLL | WS_TABSTOP
     LTEXT "显示名称",204,12,44,72,12
     EDITTEXT 202,90,40,196,18,ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "English 默认使用 randomprojectsfactory 的 RC2 译本。",205,12,66,274,12
+    LTEXT "English 默认使用 randomprojectsfactory 的 RC3 译本。",205,12,66,274,12
     DEFPUSHBUTTON "选择文件…",IDOK,140,87,72,20
     PUSHBUTTON "取消",IDCANCEL,220,87,66,20
 END

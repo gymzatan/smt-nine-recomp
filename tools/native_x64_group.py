@@ -3981,6 +3981,12 @@ def _decode(batch, bodies, decoded, terminal_cells):
             if ins.jump_target in bodies or all(ins.jump_target in scopes[fn] for fn in entries):
                 continue
             raise ValueError(f"Native shared branch needs its logical entry at {pc:#x}")
+        if (next_entries == entries and ins.mnemonic in _CMOV32 and pc not in bodies
+                and not {"esp", "ebp"}.intersection(ins.regs_written)):
+            # A register-only conditional move uses the flags of whichever
+            # frame reached it and falls through in exactly the same scopes.
+            _validate_ordinary_instruction(ins, row)
+            continue
         if next_entries == entries and (ins.mnemonic, ins.bytes_hex) in (("pushal", "60"), ("popal", "61")):
             # Both frames take the same physical stack accesses. Each owner
             # still supplies its own EBP and continuation metadata below.
