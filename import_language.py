@@ -126,6 +126,41 @@ def _recover_imported_cfg(batch, virtual, address, end, limit, executable, appen
         entries.update(missing)
 
 
+def _imported_transfer_targets(translator, instructions, limit, appended):
+    """Collect extension entries without narrowing register dispatch."""
+    local = {ins.address for ins in instructions}
+    preceding = {ins.end_address:ins for ins in instructions}
+    indirect = False
+    for instruction in instructions:
+        target = instruction.call_target
+        if instruction.is_call and target is None:
+            indirect = True
+        if instruction.is_branch and instruction.jump_target not in local:
+            target = instruction.jump_target
+        if (target is None and (instruction.is_call or instruction.mnemonic=='jmp')
+            and instruction.operands and instruction.operands[0].type=='reg'):
+            # Register the reachable immediate entry without restricting
+            # the existing register-indirect call or jump dispatch.
+            previous = preceding.get(instruction.address)
+            if (previous and previous.mnemonic=='mov' and len(previous.operands)==2
+                and previous.operands[0].type=='reg'
+                and previous.operands[0].reg==instruction.operands[0].reg
+                and previous.operands[1].type=='imm'):
+                candidate = previous.operands[1].imm
+                if any(lo<=candidate<hi for lo,hi in appended):
+                    target = candidate
+        if target is not None:
+            yield target
+    if indirect and appended:
+        # The translator also proves calls through a saved pointer that is
+        # reloaded before the caller prepares its arguments.
+        _, calls = translator._indirect_code_refs(
+            instructions, min(local), limit, proof_mode=True, return_call_refs=True)
+        for target in sorted(calls):
+            if any(lo<=target<hi for lo,hi in appended):
+                yield target
+
+
 def prepare_imported_code(image, original):
     """Resolve translated functions and reachable code caves with the existing CFG."""
     source, baseline = image.read_bytes(), original.read_bytes()
@@ -208,25 +243,8 @@ def prepare_imported_code(image, original):
                 batch.translator._recovered_cfg[address] = graph
                 instructions = graph['instructions']
 
-        local = {ins.address for ins in instructions}
-        preceding = {ins.end_address:ins for ins in instructions}
-        for instruction in instructions:
-            target = instruction.call_target
-            if instruction.is_branch and instruction.jump_target not in local:
-                target = instruction.jump_target
-            if (target is None and (instruction.is_call or instruction.mnemonic=='jmp')
-                and instruction.operands and instruction.operands[0].type=='reg'):
-                # Register the reachable immediate entry without restricting
-                # the existing register-indirect call or jump dispatch.
-                previous = preceding.get(instruction.address)
-                if (previous and previous.mnemonic=='mov' and len(previous.operands)==2
-                    and previous.operands[0].type=='reg'
-                    and previous.operands[0].reg==instruction.operands[0].reg
-                    and previous.operands[1].type=='imm'):
-                    candidate = previous.operands[1].imm
-                    if any(lo<=candidate<hi for lo,hi in appended):
-                        target = candidate
-            if target is None or target in batch.func_db:
+        for target in _imported_transfer_targets(batch.translator, instructions, virtual_end, appended):
+            if target in batch.func_db:
                 continue
             limit = next((hi for lo,hi in executable if lo<=target<hi),None)
             if limit is None:

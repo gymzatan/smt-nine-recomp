@@ -322,6 +322,29 @@ static int stack_operand(const ZydisDecodedInstruction *instruction, const Zydis
     return 1;
 }
 
+static int emit_stack_bank(NativeBlockWriter *writer, int push, Smt9NativeBlockSize *block, uint32_t pc)
+{
+    static const ZydisRegister bank[] = {
+        ZYDIS_REGISTER_EAX, ZYDIS_REGISTER_ECX, ZYDIS_REGISTER_EDX, ZYDIS_REGISTER_EBX,
+        ZYDIS_REGISTER_R12D, ZYDIS_REGISTER_EBP, ZYDIS_REGISTER_ESI, ZYDIS_REGISTER_EDI
+    };
+    const ZydisRegister sp = ZYDIS_REGISTER_R12D;
+    /* Keep the original ESP live through every faultable access. POPAD
+       skips the saved stack pointer without reading that slot. */
+    for (int i = 0; i < 8; ++i) {
+        const ZydisRegister reg = bank[push ? i : 7 - i];
+        if (!push && reg == sp)
+            continue;
+        const ZydisEncoderOperand value = native_register(reg);
+        ZydisEncoderOperand slot = stack_slot(sp, 4);
+        slot.mem.displacement = push ? -4 * (i + 1) : 4 * i;
+        if (!emit_stack_copy(writer, push ? slot : value, push ? value : slot,
+                             ZYDIS_REGISTER_NONE, block, pc))
+            return 0;
+    }
+    return emit_stack_pointer(writer, sp, sp, push ? -32 : 32);
+}
+
 static int emit_stack_operation(NativeBlockWriter *writer, const ZydisDecodedInstruction *instruction,
                                 const ZydisDecodedOperand *operand, Smt9NativeBlockSize *block, uint32_t pc)
 {
@@ -784,7 +807,18 @@ int smt9_compile_native_block(uint32_t pc, const uint8_t *guest, size_t readable
                                                  &instruction, operands)))
             return 0;
         const uint32_t current = pc + (uint32_t)offset;
+        const int pushad = instruction.mnemonic == ZYDIS_MNEMONIC_PUSHAD;
+        const int popad = instruction.mnemonic == ZYDIS_MNEMONIC_POPAD;
+        /* End at an instruction boundary before exhausting the fault map. */
+        const unsigned accesses = pushad ? 8 : popad ? 7 : 2;
+        if (block.fault_count + accesses > sizeof block.faults / sizeof *block.faults)
+            break;
         offset += instruction.length;
+        if (pushad || popad) {
+            if (instruction.operand_width != 32 || !emit_stack_bank(&writer, pushad, &block, current))
+                return 0;
+            continue;
+        }
         const uint32_t next = pc + (uint32_t)offset;
         if (instruction.mnemonic == ZYDIS_MNEMONIC_PUSH || instruction.mnemonic == ZYDIS_MNEMONIC_POP ||
             instruction.mnemonic == ZYDIS_MNEMONIC_LEAVE) {

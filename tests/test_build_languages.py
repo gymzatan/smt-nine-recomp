@@ -215,6 +215,29 @@ def test_import_refresh_uses_generator_and_preserves_failed_sources(tmp_path,mon
     assert list(package.glob('source-update-*'))==[]
 
 
+def test_imported_dialogue_callback_registration(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    import import_language as importer
+    from tools.recomp.translator import FunctionTranslator
+
+    translator = FunctionTranslator(b"", {})
+    def targets(code, sections=((0x2000, 0x2100),)):
+        raw = bytes.fromhex(code)
+        instructions = translator.disasm.disassemble_function(raw, 0x1000, 0x1000 + len(raw))
+        return set(importer._imported_transfer_targets(translator, instructions, 0x3000, sections))
+
+    # Save a callback to a local slot, reload EDX, prepare arguments and CALL EDX.
+    store = "c7442408 10200000 "
+    reload = "8b542408 "
+    call = "83ec04 51 ff74242c 50 ffd2 c3"
+    assert targets(store + reload + call) == {0x2010}
+    assert targets(store + reload + call, ((0x2100, 0x2200),)) == set()
+    assert targets(store + "89442408 " + reload + call) == set()
+    assert targets(store + reload + "b200 " + call) == set()
+    assert targets(store + reload + "ffd1 " + call) == set()
+    assert targets("ba10200000 ffe2") == {0x2010}
+
+
 @pytest.mark.parametrize('chinese',[False,True])
 def test_import_generation_uses_shared_native_plan(tmp_path,monkeypatch,chinese):
     sys.path.insert(0,str(ROOT))

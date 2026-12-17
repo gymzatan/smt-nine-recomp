@@ -168,6 +168,9 @@ if(SMT9_NATIVE_EXECUTION)
     target_include_directories(smt9_native_blocks PRIVATE "${SMT9_RECOMP_GEN_DIR}"
         "${XBOXRECOMP_DIR}/src/kernel" "${XBOXRECOMP_DIR}/src")
     target_link_libraries(smt9_native_blocks PRIVATE Zydis)
+    add_executable(native_stack_bank_test EXCLUDE_FROM_ALL tests/native_stack_bank_test.c src/native_block_win64.asm)
+    target_include_directories(native_stack_bank_test PRIVATE src "${XBOXRECOMP_DIR}/src/kernel")
+    target_link_libraries(native_stack_bank_test PRIVATE smt9_native_blocks)
     target_sources(${PROJECT_NAME} PRIVATE src/native_group_runtime.c)
     target_sources(smt9_native_matrix PRIVATE
         "${SMT9_RECOMP_GEN_DIR}/native_group/group.asm" src/native_block_win64.asm)

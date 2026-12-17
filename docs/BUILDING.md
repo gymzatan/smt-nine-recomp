@@ -137,7 +137,7 @@ The default English translation is RC3 by randomprojectsfactory. Import it from 
 
 For a first build, use `build.cmd --iso "<matching Japanese XISO>" --english-patch "<downloaded RC3 .xdelta>"` with `xdelta3` on PATH. The command checks both inputs before starting the build and runs the same English importer after building the base game. If interrupted, add `--resume` to the same command to reuse the completed base build phases. The English importer writes its progress to `runtime/languages/English.import.log`.
 
-The initial Japanese build supplies the shared native code and tools for language import. Imported executables inherit Chinese support from the base build's CMake cache. The importer accepts appended translation sections that preserve the original executable layout. The runtime allocates its private kernel data, main stack and heap beyond the loaded image when the added sections occupy their usual addresses. Other translated ISOs can use their own language IDs.
+The initial Japanese build supplies the shared native code and tools for language import. Imported executables inherit Chinese support from the base build's CMake cache. The importer accepts appended translation sections that preserve the original executable layout. It registers indirect calls into these sections when the translator can trace the target through a stack slot or register. Calls still use the live address. Both generated code and runtime blocks preserve the original stack pointer on PUSHAD and skip its saved slot on POPAD. The runtime allocates its private kernel data, main stack and heap beyond the loaded image when the added sections occupy their usual addresses. Other translated ISOs can use their own language IDs.
 
 ## Local files
 
