@@ -49,6 +49,7 @@
 #include <d3d11.h>
 #include "nv2a_vulkan.h"
 #include <stdint.h>
+#include <string.h>
 #include <windows.h>
 
 #ifdef __cplusplus
@@ -238,6 +239,8 @@ typedef struct NV2AVshProgram {
     uint16_t            inputs_read;
     uint16_t            constant_count; /* Prefix covering every constant operand. */
     uint16_t            diffuse_constant; /* Direct oD0 source slot plus one, or zero. */
+    uint32_t            direct_constants[NV2A_VS_MAX_CONSTANTS/32];
+    uint8_t             relative_constants;
 } NV2AVshProgram;
 
 /* ================================================================
@@ -280,12 +283,27 @@ typedef struct NV2AVSConstants {
  * Must be called after D3D11 device creation.
  */
 HRESULT d3d8_vsh_init(void);
-const char *d3d8_vsh_geometry_source(void);
-const char *d3d8_vsh_smooth_triangle_source(void);
-char *d3d8_vsh_program_strip_source(void);
-char *d3d8_vsh_depth_guard_source(void);
+const char *d3d8_vsh_geometry_source(int packed_clip);
+const char *d3d8_vsh_smooth_triangle_source(int packed_clip);
+char *d3d8_vsh_program_strip_source(int packed_clip);
+char *d3d8_vsh_depth_guard_source(int packed_clip);
 char *d3d8_vsh_fixed_source(int direct_fill);
-NvkShader *d3d8_vsh_vulkan_program(const DWORD *microcode,int length,uint64_t revision,uint32_t *inputs,unsigned *constant_count,unsigned *diffuse_constant);
+
+typedef struct NV2AVshConstantLayout {
+    uint16_t prefix_count;
+    uint16_t packed_count; /* Zero when the vertex program addresses the original register bank. */
+    uint8_t registers[NV2A_VS_MAX_CONSTANTS];
+} NV2AVshConstantLayout;
+
+NvkShader *d3d8_vsh_vulkan_program(const DWORD *microcode,int length,uint32_t hash,
+    uint32_t *inputs,const NV2AVshConstantLayout **layout,unsigned *diffuse_constant);
+
+static inline void d3d8_vsh_pack_constants(NV2AVSConstants *packed,const float *constants,
+                                          const NV2AVshConstantLayout *layout)
+{
+    for(unsigned i=0;i<layout->packed_count;i++)
+        memcpy(packed->c[i],constants+4*layout->registers[i],sizeof packed->c[i]);
+}
 
 typedef struct NV2ANativeGeometry {
     float screen[4], bounds[4], tex_scale[4][4], fog[4];
@@ -309,7 +327,7 @@ typedef struct NV2ANativeFixed {
     float specular_second[4],back_specular_second[4];
 } NV2ANativeFixed;
 HRESULT d3d8_vsh_bind_geometry(const float *constants,const NV2ANativeGeometry *geometry,unsigned kind);
-HRESULT d3d8_vsh_bind_native(const DWORD *microcode, int length, uint64_t revision, const float *constants, const NV2ANativeGeometry *geometry, D3D11_PRIMITIVE_TOPOLOGY topology, uint32_t *inputs_read);
+HRESULT d3d8_vsh_bind_native(const DWORD *microcode, int length, uint32_t hash, const float *constants, const NV2ANativeGeometry *geometry, D3D11_PRIMITIVE_TOPOLOGY topology, uint32_t *inputs_read);
 HRESULT d3d8_vsh_bind_fixed(const float *constants, const NV2ANativeGeometry *geometry, const NV2ANativeFixed *fixed, D3D11_PRIMITIVE_TOPOLOGY topology);
 
 /**

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <math.h>
 #include "nv2a_vsh_interp.h"
+#include "nv2a_combiner.h"
 #include "xbox_memory_layout.h"
 #include "smt9_scan_stage.h"
 #include "../../vendor/xboxrecomp/src/d3d/d3d8_internal.h"
@@ -1094,6 +1095,85 @@ static int check_fifo_packets(NV2AState *gpu,uint8_t *ram,uint8_t *ramin)
     return 0;
 }
 
+/* Reuse the channel and FIFO established by check_fifo_packets. */
+static void check_vertex_constant_packets(NV2AState *gpu, uint8_t *ram, uint8_t *ramin)
+{
+    uint32_t *object = (uint32_t *)(ramin + 0x100);
+    const uint32_t limit = object[1];
+    static const unsigned rows[] = {
+        NV_IGRAPH_XF_XFCTX_TG0MAT, NV_IGRAPH_XF_XFCTX_TG1MAT,
+        NV_IGRAPH_XF_XFCTX_TG2MAT, NV_IGRAPH_XF_XFCTX_TG3MAT,
+        NV_IGRAPH_XF_XFCTX_VPOFF, NV_IGRAPH_XF_XFCTX_VPSCL
+    };
+    uint32_t *r = gpu->pfifo.regs, *q = (uint32_t *)ram;
+    gpu->pfifo.method_consumer = nv2a_pb_exec_method;
+    for (unsigned packet = 0; packet < 6; ++packet) {
+        const unsigned method = packet < 4 ? NV097_SET_TEXGEN_PLANE_S + packet * 64 :
+            packet == 4 ? NV097_SET_VIEWPORT_OFFSET : NV097_SET_VIEWPORT_SCALE;
+        const unsigned count = packet < 4 ? 16 : 4;
+        q[0] = (count << 18) | (3 << 13) | method;
+        for (unsigned split = 1; split <= count; ++split) {
+            for (unsigned i = 0; i < count; ++i) {
+                q[i + 1] = 0x7fc00000u | (packet << 12) | (split << 5) | i;
+                nv2a_vsh_constant_component(rows[packet] + i / 4, i % 4, 0);
+            }
+            const uint32_t reserved = 0x00030002u;
+            r[NV_PFIFO_CACHE1_DMA_STATE] = reserved;
+            r[NV_PFIFO_CACHE1_DMA_GET] = 0;
+            for (unsigned end = split; ; end = count) {
+                /* Every split ends on the last complete word of the mapping. */
+                object[1] = 4 * (end + 1) - 1;
+                r[NV_PFIFO_CACHE1_DMA_PUT] = 4 * (end + 1);
+                nv2a_fifo_run(gpu);
+                assert(r[NV_PFIFO_CACHE1_DMA_GET] == 4 * (end + 1));
+                assert(r[NV_PFIFO_CACHE1_DMA_DCOUNT] == end);
+                assert(r[NV_PFIFO_CACHE1_DMA_DATA_SHADOW] == q[end]);
+                assert(r[NV_PFIFO_CACHE1_DMA_STATE] ==
+                       (reserved | ((count - end) << 18) | (3u << 13) | (method + 4 * end)));
+                for (unsigned i = 0; i < count; ++i) {
+                    uint32_t bits;
+                    memcpy(&bits, nv2a_vsh_constant(rows[packet] + i / 4) + i % 4, 4);
+                    assert(bits == (i < end ? q[i + 1] : 0));
+                }
+                if (end == count) break;
+            }
+        }
+    }
+    object[1] = limit;
+}
+
+/* Continue with the original FIFO mapping and Kelvin object on channel 3. */
+static void check_row_context(NV2AState *gpu, uint8_t *ram)
+{
+    uint32_t *r = gpu->pfifo.regs, *pg = gpu->pgraph.regs, *q = (uint32_t *)ram;
+    pgraph_method(gpu, 0, NV_SET_OBJECT, 0x200);
+    pg[NV_PGRAPH_CTX_CACHE2] = 0x1234;
+    pg[NV_PGRAPH_CTX_CACHE2 + 3 * 4] = 0x5678;
+    pg[NV_PGRAPH_CTX_SWITCH2] = 0;
+    const unsigned channel[] = { 3, 3, 0 };
+    for (unsigned i = 0; i < 3; ++i) {
+        q[5 * i] = (4u << 18) | (channel[i] << 13) | NV097_SET_VIEWPORT_OFFSET;
+        for (unsigned j = 1; j <= 4; ++j)
+            q[5 * i + j] = 0x3f800000u + 4 * i + j;
+    }
+    r[NV_PFIFO_CACHE1_DMA_STATE] = 0;
+    r[NV_PFIFO_CACHE1_DMA_GET] = 0;
+    r[NV_PFIFO_CACHE1_DMA_PUT] = 12 * 4;
+    r[NV_PFIFO_CACHE1_PULL0] = 0;
+    nv2a_fifo_run(gpu);
+    assert(r[NV_PFIFO_CACHE1_DMA_GET] == 4 && !pg[NV_PGRAPH_CTX_SWITCH2]);
+
+    r[NV_PFIFO_CACHE1_PULL0] = NV_PFIFO_CACHE1_PULL0_ACCESS;
+    nv2a_fifo_run(gpu);
+    assert(r[NV_PFIFO_CACHE1_DMA_GET] == 12 * 4 && pg[NV_PGRAPH_CTX_SWITCH2] == 0x1234);
+    assert(r[NV_PFIFO_CACHE1_DMA_DCOUNT] == 1);
+    pg[NV_PGRAPH_CTX_CACHE2] = 0x9abc;
+    r[NV_PFIFO_CACHE1_DMA_PUT] = 15 * 4;
+    nv2a_fifo_run(gpu);
+    assert(r[NV_PFIFO_CACHE1_DMA_GET] == 15 * 4 && pg[NV_PGRAPH_CTX_SWITCH2] == 0x9abc);
+    assert(!memcmp(nv2a_vsh_constant(NV_IGRAPH_XF_XFCTX_VPOFF), q + 11, 4 * sizeof(*q)));
+}
+
 static volatile uint32_t s_packet_checksum;
 static int consume_packet_benchmark(uint32_t subchannel,uint32_t method,uint32_t parameter,uint8_t *output)
 {
@@ -1429,8 +1509,21 @@ static int check_native_constants(NV2AState *gpu,uint8_t *ram,uint8_t *ramin,con
     return 0;
 }
 
+static void check_combiner_channels(void)
+{
+    for (unsigned i = 0; i < 256; ++i) {
+        const uint32_t a = (i + 127) & 255, g = 255 - i, b = i ^ 0x55;
+        const float expected[] = {i / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f};
+        float result[6] = {-1, 0, 0, 0, 0, -2};
+        nv2a_rc_unpack((a << 24) | (i << 16) | (g << 8) | b, result + 1);
+        assert(!memcmp(result + 1, expected, sizeof expected));
+        assert(result[0] == -1 && result[5] == -2);
+    }
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--register-masks"))) check_combiner_channels();
     check_register_masks();
     if(argc==3 && !strcmp(argv[1],"--direct-vulkan")){extern int check_direct_vulkan(const char *);return check_direct_vulkan(argv[2]);}
     if(argc==2 && !strcmp(argv[1],"--native-window-render"))return check_native_window_render();
@@ -1459,7 +1552,12 @@ int main(int argc, char **argv)
     }
     if(argc==2 && !strcmp(argv[1],"--fifo-worker")) return check_fifo_worker(gpu,ram,ramin);
     if(argc==2 && !strcmp(argv[1],"--fifo-packet-benchmark")) return benchmark_fifo_packets(gpu,ram,ramin);
-    if(argc==2 && !strcmp(argv[1],"--fifo-packets")) return check_fifo_packets(gpu,ram,ramin);
+    if(argc==2 && !strcmp(argv[1],"--fifo-packets")) {
+        check_fifo_packets(gpu,ram,ramin);
+        check_vertex_constant_packets(gpu,ram,ramin);
+        check_row_context(gpu,ram);
+        return 0;
+    }
     if(argc==2 && (!strcmp(argv[1],"--native-constants") || !strncmp(argv[1],"--reject-native-constant-",25)))
         return check_native_constants(gpu,ram,ramin,argv[1]);
     if(argc==2 && !strcmp(argv[1],"--vblank-clock")) return check_vblank_clock(gpu);
@@ -1736,6 +1834,21 @@ int main(int argc, char **argv)
     assert(ldl_le_p(ram + 0x3F8) == 0xA5A5A5A5);
     assert(gpu->pgraph.regs[NV_PGRAPH_SEMAPHOREOFFSET] == 0x1FC);
     assert(nv_dma_span(gpu, 0x300, 0x1FF, 1) == ram + 0x3FF);
+    /* The final vertex format and viewport words border PGRAPH-owned state. */
+    const uint32_t inputs[] = {
+        NV097_SET_TEXGEN_PLANE_S + 252, NV097_SET_VIEWPORT_OFFSET + 12,
+        NV097_SET_VIEWPORT_SCALE + 12, NV097_SET_VERTEX_DATA_ARRAY_OFFSET + 60,
+        NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 60
+    };
+    for (unsigned i = 0; i < sizeof inputs / sizeof inputs[0]; ++i) {
+        const unsigned prior = calls;
+        pgraph_method_in_published_context(gpu, 0, inputs[i], 0xAB00 + i);
+        assert(calls == prior + 1 && methods[prior] == inputs[i] && parameters[prior] == 0xAB00 + i);
+    }
+    const unsigned before_ambient = calls;
+    pgraph_method(gpu, 0, NV097_SET_BACK_SCENE_AMBIENT_COLOR, 0x3F800000);
+    assert(calls == before_ambient && gpu->pgraph.ltctxa[NV_IGRAPH_XF_LTCTXA_BR_AMB][0] == 0x3F800000);
+    pgraph_method(gpu, 0, NV097_SET_BACK_SCENE_AMBIENT_COLOR, 0);
     /* A colour clear uses a distinct, nonzero object base. Low physical
      * offsets must never be mistaken for addresses in the XBE image. */
     g_xbox_mem_offset = (ptrdiff_t)ram - (ptrdiff_t)0x80000000u;
@@ -1804,6 +1917,10 @@ int main(int argc, char **argv)
     vertex_b[0] = 2 | (0x600u << 20); vertex_b[1] = 0xFF; vertex_b[2] = 0;
     vertex_a[0] = 2 | (0x800u << 20); vertex_a[1] = 0xFF; vertex_a[2] = 0;
     texture_b[0] = 2 | (0xA00u << 20); texture_b[1] = 0xFF; texture_b[2] = 0;
+    /* XY arrays run through the fixed transform. Use screen coordinates and neutral modulation. */
+    for (unsigned i = 0; i < 16; ++i)
+        pgraph_method(gpu, 0, NV097_SET_COMPOSITE_MATRIX + i * 4, i % 5 == 0 ? 0x3F800000 : 0);
+    pgraph_method(gpu, 0, NV097_SET_DIFFUSE_COLOR4UB, 0xFFFFFFFF);
     const float positions[6] = {0, 0, 8, 0, 0, 8};
     memcpy(ram + 0x620, positions, sizeof(positions));
     memset(ram + 0x820, 0, sizeof(positions));
@@ -1987,6 +2104,21 @@ int main(int argc, char **argv)
     pgraph_method(gpu, 0, NV097_SET_FOG_GEN_MODE, NV097_SET_FOG_GEN_MODE_V_SPEC_ALPHA);
     assert(GET_MASK(gpu->pgraph.regs[NV_PGRAPH_CSV0_D], NV_PGRAPH_CSV0_D_FOGGENMODE) ==
            NV_PGRAPH_CSV0_D_FOGGENMODE_SPEC_ALPHA);
+    /* The renderer and the published PGRAPH path share the same input rows. */
+    const unsigned plane_bases[] = {NV_IGRAPH_XF_XFCTX_TG0MAT, NV_IGRAPH_XF_XFCTX_TG1MAT,
+                                    NV_IGRAPH_XF_XFCTX_TG2MAT, NV_IGRAPH_XF_XFCTX_TG3MAT};
+    for (unsigned i = 0; i < 64; ++i) {
+        const unsigned method = NV097_SET_TEXGEN_PLANE_S + i * 4;
+        const float *component = nv2a_vsh_constant(plane_bases[i / 16] + (i / 4) % 4) + i % 4;
+        uint32_t saved, actual;
+        memcpy(&saved, component, 4);
+        pgraph_method(gpu, 0, method, 0x7FC00001u + i);
+        memcpy(&actual, component, 4);
+        assert(actual == 0x7FC00001u + i);
+        nv2a_pb_exec_method(0, method, saved, 0);
+        memcpy(&actual, component, 4);
+        assert(actual == saved);
+    }
     pgraph_method(gpu, 0, NV097_SET_TEXGEN_PLANE_S + 64 + 20, 0x40200000);
     assert(nv2a_vsh_constant(NV_IGRAPH_XF_XFCTX_TG0MAT + 8 + 1)[1] == 2.5f);
     pgraph_method(gpu, 0, NV097_SET_MODEL_VIEW_MATRIX, 0xC69F3E14);
@@ -2086,6 +2218,11 @@ int main(int argc, char **argv)
     pgraph_method(gpu, 0, NV097_SET_TRANSFORM_PROGRAM_CXT_WRITE_EN, 0);
     nv2a_vsh_set_instruction(0, program);
     nv2a_vsh_set_instruction(1, program + 4);
+    /* Constant 2 aliases the composite Z row. Restore it and the W word
+     * modified by the matrix upload test before reuse in fixed mode. */
+    pgraph_method(gpu, 0, NV097_SET_COMPOSITE_MATRIX + 8 * 4, 0);
+    pgraph_method(gpu, 0, NV097_SET_COMPOSITE_MATRIX + 10 * 4, 0x3F800000);
+    pgraph_method(gpu, 0, NV097_SET_COMPOSITE_MATRIX + 15 * 4, 0x3F800000);
     /* NV97 quads use their fourth colour regardless of the selection bit. */
     const float quad[8] = {0, 0, 8, 0, 8, 8, 0, 8};
     memcpy(ram + 0xC20, quad, sizeof(quad));

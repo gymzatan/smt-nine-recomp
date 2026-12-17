@@ -666,6 +666,27 @@ def test_jump_table_case_can_recover_register_continuation():
     assert f"goto loc_{continuation:08X};" in code
 
 
+def test_recovered_cfg_can_span_separate_file_sections(monkeypatch):
+    target = BASE + 0x900
+    jump = b"\xe9" + (target - BASE - 5).to_bytes(4, "little", signed=True)
+    subject = translator(jump, [])
+    # The recovered branch and return are file-backed, but the intervening
+    # virtual distance exceeds the length of the whole source file.
+    subject.xbe_data = subject.xbe_data[:0x100] + b"\xc3"
+    monkeypatch.setattr(config, "_SECTIONS", [
+        config.Section(".text", BASE, 0x100, 0, 0x100, True),
+        config.Section(".extra", target, 1, 0x100, 1, True),
+    ])
+    subject._recovered_cfg[BASE] = {
+        "end": target + 1,
+        "instructions": (subject.disasm.disassemble_function(jump, BASE, BASE + len(jump))
+                         + subject.disasm.disassemble_function(b"\xc3", target, target + 1)),
+        "jump_tables": {},
+    }
+    body = subject.translate_function(BASE, subject.func_db[BASE])
+    assert f"goto loc_{target:08X};" in body
+
+
 def test_recovered_cfg_does_not_rediscover_omitted_jump_table():
     case = BASE + 7
     table = BASE + 0x100

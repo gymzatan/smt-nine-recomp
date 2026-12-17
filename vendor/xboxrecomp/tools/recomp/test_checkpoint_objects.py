@@ -582,7 +582,7 @@ static void close_owned_wait_source(void) {
     uint32_t token=MEM32(0x20070);
     if(!bridge_resolve_handle(token))return;
     assert(t_kernel_wait && t_kernel_wait->object_count==1);
-    MEM32(0x2007c)=MEM32(t_kernel_wait->object_tokens_va);
+    MEM32(0x2007c)=*kernel_wait_tokens(t_kernel_wait);
     assert(MEM32(0x2007c)!=token && xbox_NtClose(bridge_take_handle(token))==0);
     if(wait_owner_hot)MEM32(0x20080)=t_kernel_wait->object_tokens_va;
     SetEvent(wait_owner_ready);
@@ -728,6 +728,58 @@ static void verify_original_file_policy_bounds(void) {
 static HANDLE shadow_event(void) {HANDLE h=CreateEventW(NULL,TRUE,FALSE,NULL);assert(h);return h;}
 static int shadow_alive(HANDLE h) {DWORD f;return GetHandleInformation(h,&f)!=0;}
 static void shadow_empty(void) {for(unsigned i=0;i<KE_SHADOW_SIZE;i++)if(g_ke_shadow[i].in_use)ke_shadow_remove(g_ke_shadow[i].guest_va);}
+static CheckpointCompare actual_compare;
+static unsigned identity_checks;
+static NTSTATUS NTAPI count_identity_checks(HANDLE a,HANDLE b) {
+    ++identity_checks;
+    return actual_compare(a,b);
+}
+static int verify_close_identity(void) {
+    ke_shadow_init();assert(checkpoint_native_init());
+    HANDLE directory=0;
+    assert(ke_native_directory(&directory)>=0 && ke_shadow_insert(0x1000,directory));
+    g_ke_shadow[0].object_type=XBOX_KERNEL_DATA_BASE+KDATA_OBJ_DIR_TYPE;
+    HANDLE event=CreateEventW(0,FALSE,TRUE,0),alias=0,limited=0;
+    assert(event && ke_shadow_insert(0x2000,event));
+    GuestKernelWait wait={0};uint32_t token;
+    assert(!t_kernel_wait);t_kernel_wait=&wait;
+    assert(!xbox_kernel_wait_acquire(1,&event,&alias,&token));
+    assert(DuplicateHandle(GetCurrentProcess(),event,GetCurrentProcess(),&limited,SYNCHRONIZE,FALSE,0));
+    actual_compare=checkpoint_native.compare;checkpoint_native.compare=count_identity_checks;
+    const unsigned kinds[]={KDATA_EVENT_OBJ_TYPE,KDATA_TIMER_OBJ_TYPE,KDATA_IO_COMPLETION_TYPE,KDATA_FILE_OBJ_TYPE};
+    const unsigned flags[]={1,1,3,4};
+    for(unsigned i=0;i<4;i++) {
+        KE_SHADOW_SLOT *slot=&g_ke_shadow[1];slot->object_type=XBOX_KERNEL_DATA_BASE+kinds[i];slot->in_use=flags[i];
+        identity_checks=0;
+        assert(ke_object_for_handle_typed(alias,0,&wait)==0x2000);
+        assert(identity_checks==1);
+        assert(ke_object_for_handle_typed(limited,0,&wait)==0x2000);
+        assert(identity_checks==3);
+        assert(!ke_object_for_handle_typed(alias,g_ke_shadow[0].object_type,&wait));
+        assert(ke_object_for_handle(alias)==0x2000);
+    }
+    assert(ke_object_for_handle_typed(directory,0,&wait)==0x1000);
+    assert(WaitForSingleObject(event,0)==WAIT_OBJECT_0 && WaitForSingleObject(alias,0)==WAIT_TIMEOUT);
+    g_ke_shadow[1].object_type=0;g_ke_shadow[1].in_use=1;
+    identity_checks=0;
+    xbox_kernel_wait_release_objects(1,&token);
+    assert(!identity_checks && !bridge_resolve_handle(token) && !wait.object_count);
+    assert(!xbox_kernel_wait_acquire(1,&limited,&alias,&token));
+    g_ke_shadow[1].object_type=XBOX_KERNEL_DATA_BASE+KDATA_EVENT_OBJ_TYPE;
+    assert(ke_object_for_handle_typed(alias,0,&wait)==0x2000);
+    HANDLE different=shadow_event();
+    g_ke_shadow[1].object_type=0;
+    xbox_kernel_wait_release_objects(1,&token);
+    g_ke_shadow[1].object_type=XBOX_KERNEL_DATA_BASE+KDATA_EVENT_OBJ_TYPE;
+    assert(!xbox_kernel_wait_acquire(1,&different,&alias,&token));
+    assert(!ke_object_for_handle_typed(alias,0,&wait));
+    xbox_kernel_wait_release_objects(1,&token);
+    assert(CloseHandle(different) && CloseHandle(limited));
+    t_kernel_wait=0;
+    checkpoint_native.compare=actual_compare;
+    shadow_empty();return 0;
+}
+
 static int verify_shadow_insert(const char *mode) {
  ke_shadow_init();assert(!g_ke_shadow[0].in_use);
  HANDLE a=shadow_event(),b=shadow_event(),c=shadow_event();
@@ -778,6 +830,7 @@ static ULONG network_attributes(HANDLE handle) {
 }
 
 int main(int argc,char **argv) {
+    if(argc==2 && !strcmp(argv[1],"close_identity"))return verify_close_identity();
     if(argc==2 && !strcmp(argv[1],"bound_basic"))return bound_basic(argv[1]);
 
     if(argc==2 && (!strcmp(argv[1],"shadow_semantic") || !strcmp(argv[1],"shadow_type")))return verify_shadow_insert(argv[1]);
@@ -1470,7 +1523,9 @@ int main(int argc,char **argv) {
                 xbox_CheckpointFreeThreads(prepared);
                 assert(xbox_CheckpointLoadObjects(objects,roots,count));
                 fclose(memory);fclose(threads);fclose(objects);
-                assert(xbox_HeapBlockSize(MEM32(0x20080))>=4);
+                uint32_t retained=MEM32(0x20080);
+                assert(retained==MEM32(0x2007c) && bridge_resolve_handle(retained));
+                assert(s_handle_private[retained & BRIDGE_HANDLE_MASK]);
                 worker=bridge_read_handle(0x20044);CloseHandle(roots[0].handle);
                 xbox_CheckpointEnd();
             }
@@ -1497,7 +1552,7 @@ int main(int argc,char **argv) {
         if(!timer_wait)assert(SetEvent(bridge_resolve_handle(MEM32(0x2007c))));
         assert(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0 && MEM32(0x20074)==0 && MEM32(0x20078)==1);
         assert(!bridge_resolve_handle(MEM32(0x2007c)));
-        if(wait_owner_hot)assert(!xbox_HeapBlockSize(MEM32(0x20080)));
+        if(wait_owner_hot)assert(!bridge_resolve_handle(MEM32(0x20080)));
         cleanup();return 0;
     }
 
@@ -1742,13 +1797,13 @@ int main(int argc,char **argv) {
         kernel_wait_enter(&wait,0);recomp_cont_site(&wait.frame,(8ULL<<32)|wait.frame.function);
         HANDLE event=CreateEventW(NULL,TRUE,TRUE,NULL),owned;uint32_t token=0;assert(event);
         assert(!xbox_kernel_wait_acquire(1,&event,&owned,&token));
-        uint32_t storage=wait.object_tokens_va;assert(storage && BRIDGE_MEM32(storage)==token);
+        uint32_t storage=wait.object_tokens_va;assert(storage==token && *kernel_wait_tokens(&wait)==token);
         assert(!xbox_NtClose(event));
         assert(!recomp_cont_enter(&owner,0x12000,owner_locals,1));recomp_cont_site(&owner,(1ULL<<32)|0x12010);
         assert(!recomp_cont_enter(&helper,0x13000,NULL,0));recomp_cont_site(&helper,(1ULL<<32)|0x13010);
         recomp_cont_prepare_transfer(owner_ebp,0x14000);
         assert(!recomp_cont_active() && !t_kernel_wait && bridge_resolve_handle(token)==owned);
-        assert(WaitForSingleObject(owned,0)==WAIT_OBJECT_0 && BRIDGE_MEM32(storage)==token);
+        assert(WaitForSingleObject(owned,0)==WAIT_OBJECT_0 && s_handle_private[token & BRIDGE_HANDLE_MASK]);
         assert(recomp_cont_enter(&root,0x11000,root_locals,1)==((1ULL<<32)|0x11010));
         kernel_wait_enter(&wait,0);assert(wait.restoring==3 && wait.object_tokens_va==storage);
         assert(recomp_cont_enter(&owner,0x12000,owner_locals,1)==((7ULL<<32)|0x14000));
@@ -3109,6 +3164,12 @@ def test_original_file_policy_keeps_live_slots_packed_and_reuses_retired_tail(na
         capture_output=True,text=True,errors='replace',timeout=60)
     assert result.returncode==0,result.stdout+result.stderr
     assert '[FILE POLICY] packed/reuse/close-source/tail/full16384/overflow passed' in result.stderr
+
+
+def test_close_identity_preserves_aliases_and_auto_event_state(native_objects):
+    executable,_=native_objects
+    result=subprocess.run([str(executable),'close_identity'],capture_output=True,text=True,errors='replace')
+    assert result.returncode==0,result.stdout+result.stderr
 
 
 def test_original_shadow_insert_preserves_identity_holes_and_handle_ownership(native_objects):

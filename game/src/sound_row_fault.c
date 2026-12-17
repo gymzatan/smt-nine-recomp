@@ -4,16 +4,19 @@
 
 extern const unsigned char smt9_sound_row_table_access[];
 extern const unsigned char smt9_sound_row_argument_access[];
+extern const unsigned char smt9_sound_wait_table_access[], smt9_sound_wait_argument_access[];
 extern const unsigned char smt9_sound_first_row_table_access[], smt9_sound_first_row_argument_access[];
 
 extern const unsigned char smt9_sound_poll_thread[], smt9_sound_poll_pending[], smt9_sound_first_argument[];
 extern uint32_t smt9_cmp32_flags(uint32_t, uint32_t);
 
 int smt9_sound_lookup_materialize_fault(CONTEXT *context) {
-    const int at_table = (context->Rip == (uintptr_t)smt9_sound_row_table_access ||
-                          context->Rip == (uintptr_t)smt9_sound_first_row_table_access);
-    const int at_argument = (context->Rip == (uintptr_t)smt9_sound_row_argument_access ||
-                             context->Rip == (uintptr_t)smt9_sound_first_row_argument_access);
+    const int row_table = context->Rip == (uintptr_t)smt9_sound_row_table_access ||
+                          context->Rip == (uintptr_t)smt9_sound_wait_table_access;
+    const int row_argument = context->Rip == (uintptr_t)smt9_sound_row_argument_access ||
+                             context->Rip == (uintptr_t)smt9_sound_wait_argument_access;
+    const int at_table = row_table || context->Rip == (uintptr_t)smt9_sound_first_row_table_access;
+    const int at_argument = row_argument || context->Rip == (uintptr_t)smt9_sound_first_row_argument_access;
     if (context->Rip == (uintptr_t)smt9_sound_first_argument) {
         context->R12 = 0;
         return 0; /* The initial partial comparison is already visible. */
@@ -38,13 +41,27 @@ int smt9_sound_lookup_materialize_fault(CONTEXT *context) {
         return 0;
 
     RecompGprState *registers = (RecompGprState *)(uintptr_t)context->Rbx;
+    if (row_table) {
+        /* Retry the identical table MOV at the entry that reloads ESP after
+         * the handler returns. The continuation has already been published. */
+        context->Rip = (uintptr_t)smt9_sound_first_row_table_access;
+        context->R15 = 0;
+    } else if (row_argument) {
+        /* Keep the live argument address and retry just its MOV. The
+         * interrupted scan must observe the thread again on a miss. */
+        context->Rip = (uintptr_t)smt9_sound_first_row_argument_access;
+        context->R15 = 0;
+    }
     const uint32_t address = (uint32_t)context->R10;
     const uint32_t add_status = context->EFlags & 0x8d5u;
     registers->r_eax = address;
     registers->r_eflags = (registers->r_eflags & ~0x8d5u) | add_status;
+    /* A faulting table MOV leaves the previous key in R11D. At the
+     * argument MOV it already contains the new key. A second table
+     * fault still respects the first handler's edits with R12 clear. */
     const uint32_t row_value = (uint32_t)context->R11;
     if (at_argument || context->R12)
-        registers->r_ecx = at_argument ? row_value : (uint32_t)context->Rdx;
+        registers->r_ecx = row_value;
     context->R12 = 0;
 
     /* _flags stays unchanged. The five remaining 32-bit fields have the

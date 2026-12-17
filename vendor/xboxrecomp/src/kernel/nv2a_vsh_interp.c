@@ -34,6 +34,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 static uint32_t s_program[NV2A_VSH_SLOTS][4];
 static float    s_const[NV2A_VSH_CONSTANTS][4];
@@ -44,9 +47,16 @@ static uint32_t s_cxt_write;
 static Nv2aVshInstruction s_decoded[NV2A_VSH_SLOTS];
 static uint8_t s_decoded_dirty[NV2A_VSH_SLOTS];
 static uint32_t s_decoded_first=NV2A_VSH_SLOTS, s_decoded_limit;
+typedef struct {
+    uint32_t inputs, hash;
+    int length, writes_constants, hash_valid;
+    uint32_t words[NV2A_VSH_SLOTS][4];
+} VshProgram;
+static VshProgram s_recent[2];
+static unsigned s_active;
 static struct {
-    uint32_t start, inputs;
-    int length, writes_constants, valid;
+    uint32_t start;
+    int valid;
     uint64_t revision;
 } s_program_info;
 typedef struct VshCheckpoint {
@@ -86,10 +96,11 @@ static uint32_t field(const uint32_t *ins, int dw, int lo, int width)
 
 static uint32_t instruction_inputs(const Nv2aVshInstruction *ins)
 {
-    for (unsigned which = 0; which < 3; ++which)
-        if ((ins->sources_used & (1u << which)) && ins->source[which].mux == 2)
-            return 1u << ins->input;
-    return 0;
+    /* All three operands share the input index. */
+    const unsigned inputs = (ins->source[0].mux == 2) |
+                            ((ins->source[1].mux == 2) << 1) |
+                            ((ins->source[2].mux == 2) << 2);
+    return (ins->sources_used & inputs) ? 1u << ins->input : 0;
 }
 static inline void decode_program_fields(const uint32_t ins[4], Nv2aVshInstruction *d)
 {
@@ -103,10 +114,11 @@ static inline void decode_program_fields(const uint32_t ins[4], Nv2aVshInstructi
     d->source[0].mux = (uint8_t)field(ins, 2, 26, 2);
     d->source[1].mux = (uint8_t)field(ins, 2, 11, 2);
     d->source[2].mux = (uint8_t)field(ins, 3, 28, 2);
-    /* Operands consumed by run_mac/run_ilu; reserved MACs retain A. */
-    d->sources_used = d->mac ? 1 : 0;
-    if (d->mac == 2 || (d->mac >= 4 && d->mac <= 12)) d->sources_used |= 2;
-    if (d->mac == 3 || d->mac == 4 || d->ilu) d->sources_used |= 4;
+    /* Bits 0, 1, 2 select A, B, C. ARL and reserved MACs read only A. */
+    static const uint8_t mac_sources[16] = {
+        0, 1, 3, 5, 7, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1
+    };
+    d->sources_used = mac_sources[d->mac] | (d->ilu ? 4u : 0u);
     d->inputs_read = instruction_inputs(d);
 }
 
@@ -151,9 +163,37 @@ static void update_decoded(void)
 }
 
 
-static void update_program_info(void)
+uint32_t nv2a_vsh_hash(const void *data, size_t len)
 {
-    if(s_program_info.valid && s_program_info.start==s_start_slot)return;
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t h = 0x811c9dc5;
+    size_t i;
+    for (i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 0x01000193;
+    }
+    return h;
+}
+
+static VshProgram *update_program_info(void)
+{
+    if(s_program_info.valid && s_program_info.start==s_start_slot)return &s_recent[s_active];
+    s_program_info.start=s_start_slot;
+    ++s_program_info.revision;
+    s_program_info.valid=1;
+
+    /* A complete match includes FINAL, so the stored length is authoritative.
+     * Ignore trailing slots, but never compare past the end of program RAM. */
+    uint32_t available=s_start_slot<NV2A_VSH_SLOTS ? NV2A_VSH_SLOTS-s_start_slot : 0;
+    for(unsigned i=0;i<2;++i) {
+        VshProgram *entry=&s_recent[s_active ^ i];
+        if(entry->length && (uint32_t)entry->length<=available &&
+           !memcmp(entry->words,s_program[s_start_slot],(size_t)entry->length*sizeof *s_program)) {
+            s_active^=i;
+            return entry;
+        }
+    }
+
     uint32_t inputs=0;
     int length=0,writes_constants=0;
     for(uint32_t slot=s_start_slot;slot<NV2A_VSH_SLOTS;++slot) {
@@ -168,27 +208,35 @@ static void update_program_info(void)
             break;
         }
     }
-    s_program_info.start=s_start_slot;
-    s_program_info.inputs=inputs;
-    s_program_info.length=length;
-    s_program_info.writes_constants=writes_constants;
-    ++s_program_info.revision;
-    s_program_info.valid=1;
+    s_active^=1;
+    VshProgram *entry=&s_recent[s_active];
+    entry->inputs=inputs;
+    entry->length=length;
+    entry->writes_constants=writes_constants;
+    entry->hash_valid=0;
+    if(length)memcpy(entry->words,s_program[s_start_slot],(size_t)length*sizeof *s_program);
+    return entry;
 }
 
 uint32_t nv2a_vsh_inputs_used(void)
 {
-    update_program_info();
-    return s_program_info.inputs;
+    return update_program_info()->inputs;
 }
 
-const uint32_t *nv2a_vsh_program(int *length, uint32_t *inputs, uint64_t *revision)
+const uint32_t *nv2a_vsh_program(int *length, uint32_t *inputs, uint64_t *revision, uint32_t *hash)
 {
-    update_program_info();
-    if(!s_program_info.length || (s_cxt_write && s_program_info.writes_constants))return NULL;
-    *length=s_program_info.length;
-    if(inputs)*inputs=s_program_info.inputs;
+    VshProgram *entry=update_program_info();
+    if(!entry->length || (s_cxt_write && entry->writes_constants))return NULL;
+    *length=entry->length;
+    if(inputs)*inputs=entry->inputs;
     if(revision)*revision=s_program_info.revision;
+    if(hash) {
+        if(!entry->hash_valid) {
+            entry->hash=nv2a_vsh_hash(entry->words,(size_t)entry->length*sizeof *s_program);
+            entry->hash_valid=1;
+        }
+        *hash=entry->hash;
+    }
     return s_program[s_start_slot];
 }
 
@@ -228,7 +276,8 @@ void nv2a_vsh_program_words(const uint32_t *words, uint32_t count)
         nv2a_vsh_program_word(*words++);
         --count;
     }
-    /* Equal complete words need no stores or dirty work, but consume the cursor. */
+    /* Keep the existing bulk comparison on hosts without x64 SSE2. */
+#if !defined(_M_X64) && !defined(__x86_64__)
     if (s_load_slot < NV2A_VSH_SLOTS) {
         uint32_t equal_words = count & ~3u;
         uint32_t available_words = (NV2A_VSH_SLOTS - s_load_slot) * 4;
@@ -240,20 +289,43 @@ void nv2a_vsh_program_words(const uint32_t *words, uint32_t count)
             count -= equal_words;
         }
     }
-    while (count >= 4 && s_load_slot < NV2A_VSH_SLOTS) {
-        uint32_t *instruction = s_program[s_load_slot];
-        int changed = 0;
-        /* Preserve ordered reads and writes for overlapping internal input. */
-        for (unsigned i = 0; i < 4; i++) {
-            if (instruction[i] != words[i]) {
-                instruction[i] = words[i];
-                changed = 1;
+#endif
+    if (count >= 4 && s_load_slot < NV2A_VSH_SLOTS) {
+        const uint32_t available = NV2A_VSH_SLOTS - s_load_slot;
+        const uint32_t slots = count / 4 < available ? count / 4 : available;
+        uint32_t (*dst)[4] = &s_program[s_load_slot];
+        uint32_t (*const limit)[4] = dst + slots;
+#if defined(_M_X64) || defined(__x86_64__)
+        /* Both cursors advance by one instruction. Only a source immediately
+         * behind the destination can read a word just written in this row. */
+        const int forward_overlap = (uintptr_t)dst - (uintptr_t)words < sizeof *dst;
+#endif
+        count -= slots * 4;
+        for (; dst != limit; ++dst, ++s_load_slot, words += 4) {
+            uint32_t *instruction = *dst;
+#if defined(_M_X64) || defined(__x86_64__)
+            const __m128i old_words = _mm_loadu_si128((const __m128i *)instruction);
+            const __m128i new_words = _mm_loadu_si128((const __m128i *)words);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi32(old_words, new_words)) == 0xFFFF)
+                continue;
+            if (forward_overlap) {
+                for (unsigned i = 0; i < 4; i++)
+                    if (instruction[i] != words[i]) instruction[i] = words[i];
+            } else {
+                _mm_storeu_si128((__m128i *)instruction, new_words);
             }
+            mark_program_slot_dirty(s_load_slot);
+#else
+            int changed = 0;
+            for (unsigned i = 0; i < 4; i++) {
+                if (instruction[i] != words[i]) {
+                    instruction[i] = words[i];
+                    changed = 1;
+                }
+            }
+            if (changed) mark_program_slot_dirty(s_load_slot);
+#endif
         }
-        if (changed) mark_program_slot_dirty(s_load_slot);
-        ++s_load_slot;
-        words += 4;
-        count -= 4;
     }
     for (uint32_t i = 0; i < count; ++i) nv2a_vsh_program_word(words[i]);
 }

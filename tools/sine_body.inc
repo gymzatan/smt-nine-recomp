@@ -62,34 +62,29 @@ gsp_crt_AC76 LABEL BYTE
  jne gsp_sine_policy_nonzero
  mov edx,1eh
  mov ecx,5341c4h
-;23E49B normal policy tail.
- mov DWORD PTR [r14+616],0
+; R9D holds the last completed comparison or AND through both return
+; reads. Only the callback crosses a host boundary with this value.
 PUBLIC gsp_crt_E49B
 gsp_crt_E49B LABEL BYTE
  mov ax,WORD PTR [r15+r12]
  movzx r9d,ax
- mov [r14+608],r9d
- mov [r14+612],r9d
- mov DWORD PTR [r14+616],1
  cmp ax,27fh
  je gsp_sine_return_value
  and ax,20h
  movzx r9d,ax
- mov [r14+612],r9d
- mov DWORD PTR [r14+616],2
  je gsp_sine_restore_cw
  fwait
  fnstsw ax
  and ax,20h
  movzx r9d,ax
- mov [r14+612],r9d
- mov DWORD PTR [r14+616],2
  je gsp_sine_restore_cw
 PUBLIC gsp_sine_unsupported_callback
 gsp_sine_unsupported_callback::
+ mov [r14+608],r9d
  mov DWORD PTR [r14+40],23e4b4h
  mov DWORD PTR [r14+44],3
  mov [r14+576],r11d
+ movzx r13d,r13b
  mov [r14+580],r13d
  mov [r14+584],r8d
  ret
@@ -100,13 +95,9 @@ gsp_crt_E4C0 LABEL BYTE
  jmp gsp_sine_return_value
 gsp_sine_policy_nonzero:
 ;23E48E normal policy bypass path.
- mov DWORD PTR [r14+616],0
 PUBLIC gsp_crt_E48E
 gsp_crt_E48E LABEL BYTE
  movzx r9d,WORD PTR [r15+r12]
- mov [r14+608],r9d
- mov [r14+612],r9d
- mov DWORD PTR [r14+616],1
  cmp r9w,27fh
  je gsp_sine_return_value
 PUBLIC gsp_crt_E496
@@ -135,6 +126,7 @@ gsp_sine_unsupported_nonfinite::
  mov DWORD PTR [r14+40],23e447h
  mov DWORD PTR [r14+44],1
  mov [r14+576],r11d
+ movzx r13d,r13b
  mov [r14+580],r13d
  mov [r14+584],r8d
  ret
@@ -169,6 +161,7 @@ gsp_reduce_loop:
  mov DWORD PTR [r14+40],23ac76h
  mov DWORD PTR [r14+44],2
  mov [r14+576],r11d
+ movzx r13d,r13b
  mov [r14+580],r13d
  mov [r14+584],r8d
  mov [r14+588],r10d

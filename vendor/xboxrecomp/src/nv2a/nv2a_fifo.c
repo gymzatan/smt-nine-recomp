@@ -19,6 +19,7 @@
 #include "kernel/kernel.h"
 #include "kernel/nv2a_progress.h"
 #include "kernel/nv2a_vsh_interp.h"
+#include "kernel/nv2a_combiner.h"
 extern int nv2a_pb_exec_method(uint32_t, uint32_t, uint32_t, uint8_t *);
 extern void nv2a_pb_index_words(const uint32_t *,uint32_t);
 extern void nv2a_pb_exec_vertex_format(uint32_t,uint32_t,uint32_t);
@@ -38,6 +39,12 @@ void nv2a_fifo_wake_worker(void)
     SetEvent(s_fifo_wake);
 }
 
+static void nv2a_fifo_kick_worker(NV2AState *d)
+{
+    if (nv2a_fifo_publish(d,NV2A_FIFO_WORK_PENDING))
+        nv2a_fifo_wake_worker();
+}
+
 /* The original PFIFO queue is the work queue. Submission only wakes its
  * single consumer; GET still advances inside the original parser. */
 void nv2a_fifo_kick(NV2AState *d)
@@ -46,8 +53,7 @@ void nv2a_fifo_kick(NV2AState *d)
         nv2a_fifo_run(d);
         return;
     }
-    if (nv2a_fifo_publish(d,NV2A_FIFO_WORK_PENDING))
-        nv2a_fifo_wake_worker();
+    nv2a_fifo_kick_worker(d);
 }
 
 #if defined(_WIN32)
@@ -212,13 +218,31 @@ uint64_t user_read(void *opaque, hwaddr addr, unsigned size)
     return value;
 }
 
+static void user_publish_put_worker(NV2AState *d, uint32_t value)
+{
+    WriteRelease((volatile LONG *)&d->pfifo.regs[NV_PFIFO_CACHE1_DMA_PUT], (LONG)value);
+    nv2a_fifo_kick_worker(d);
+}
+
+/* Channel zero, width four and the register offset were checked by the
+ * native caller. Keep the worker-only path separate from the synchronous
+ * parser, which can use host floating point. */
+int nv2a_user_put_worker(uint32_t value)
+{
+    NV2AState *d = g_nv2a;
+    if (!d->pfifo.thread.thread)
+        return 0;
+    user_register(d, NV_USER_DMA_PUT, 4);
+    user_publish_put_worker(d, value);
+    return 1;
+}
+
 void user_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 {
     NV2AState *d = opaque;
     uint32_t reg = user_register(d, addr, size);
     if (reg == NV_PFIFO_CACHE1_DMA_PUT && d->pfifo.thread.thread) {
-        WriteRelease((volatile LONG *)&d->pfifo.regs[reg], (LONG)value);
-        nv2a_fifo_kick(d);
+        user_publish_put_worker(d, (uint32_t)value);
         return;
     }
     qemu_mutex_lock(&d->pfifo.lock);
@@ -425,8 +449,20 @@ int consume_native_program(NV2AState *d,const uint8_t *dma,hwaddr extent,
     return 1;
 }
 
+/* Only complete, aligned rows stay within a single register family.
+ * Their Kelvin context is selected before dispatching the row. */
+static inline bool constant_packet(uint32_t method, uint32_t count)
+{
+    if (count == 8)
+        return !(method & 31) && nv2a_combiner_register(method);
+    if (count == 4)
+        return method == NV097_SET_VIEWPORT_OFFSET || method == NV097_SET_VIEWPORT_SCALE;
+    return count == 16 && method >= NV097_SET_TEXGEN_PLANE_S &&
+           method < NV097_SET_TEXGEN_PLANE_S + 256 && !(method & 63);
+}
+
 enum MethodPacketPayload {
-    METHOD_PACKET_GENERAL, METHOD_PACKET_FORMAT, METHOD_PACKET_INLINE,
+    METHOD_PACKET_GENERAL, METHOD_PACKET_FORMAT, METHOD_PACKET_INLINE, METHOD_PACKET_CONSTANT_ROW,
     METHOD_PACKET_CURRENT_CONTEXT
 };
 
@@ -440,39 +476,62 @@ inline __attribute__((always_inline))
 #endif
 bool consume_method_packet(NV2AState *d, const uint8_t *dma,
     hwaddr dma_extent, uint32_t word, uint32_t next, uint32_t count,
-    uint32_t method, uint32_t subchannel, bool increment, enum MethodPacketPayload payload)
+    uint32_t method, uint32_t subchannel, bool increment, enum MethodPacketPayload payload,
+    bool context_published)
 {
     uint32_t *regs = d->pfifo.regs;
     uint32_t *state = &regs[NV_PFIFO_CACHE1_DMA_STATE];
     const uint32_t first_count = count;
+    /* Fixed Kelvin stores hold the device lock and cannot change pull
+     * access or trap a NOP. PUT can still advance asynchronously. */
+    const bool fixed = payload == METHOD_PACKET_FORMAT || payload == METHOD_PACKET_CONSTANT_ROW ||
+                       payload == METHOD_PACKET_INLINE;
     do {
-        if (!(regs[NV_PFIFO_CACHE1_PULL0] & NV_PFIFO_CACHE1_PULL0_ACCESS))
+        if (!fixed && !(regs[NV_PFIFO_CACHE1_PULL0] & NV_PFIFO_CACHE1_PULL0_ACCESS))
             return false;
         regs[NV_PFIFO_CACHE1_DMA_DATA_SHADOW] = word;
         regs[NV_PFIFO_CACHE1_STATUS] &= ~NV_PFIFO_CACHE1_STATUS_LOW_MARK;
-        if (payload == METHOD_PACKET_FORMAT && count != first_count)
+        if (payload == METHOD_PACKET_FORMAT)
             nv2a_pb_exec_vertex_format(subchannel, method, word);
-        else if (payload == METHOD_PACKET_INLINE && count != first_count)
+        else if (payload == METHOD_PACKET_CONSTANT_ROW) {
+            if (first_count == 8)
+                nv2a_pb_exec_combiner_register(subchannel, method, word, nv2a_combiner_register(method));
+            else
+                nv2a_pb_exec_vertex_input(subchannel, method, word, nv2a_vertex_input_slot(method));
+        } else if (payload == METHOD_PACKET_INLINE)
             nv2a_pb_exec_inline_word(subchannel, word);
-        else
-            consume_method(d, subchannel, method, word,
-                           payload == METHOD_PACKET_CURRENT_CONTEXT && count != first_count);
-        uint32_t next_state = *state;
-        if (increment) {
-            method = (method + 4) & NV_PFIFO_CACHE1_DMA_STATE_METHOD;
-            SET_MASK(next_state, NV_PFIFO_CACHE1_DMA_STATE_METHOD, method >> 2);
+        else {
+            consume_method(d, subchannel, method, word, context_published);
+            if (payload == METHOD_PACKET_CURRENT_CONTEXT)
+                context_published = true;
         }
-        SET_MASK(next_state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_COUNT, --count);
-        *state = next_state;
+        if (payload == METHOD_PACKET_FORMAT || payload == METHOD_PACKET_CONSTANT_ROW) {
+            /* These fixed Kelvin rows cannot cross the method field, and
+             * their native stores leave the DMA cursor alone. Advance both
+             * fields in place before exposing this word's GET. */
+            method += 4;
+            --count;
+            *state += 4u - (1u << 18);
+        } else {
+            uint32_t next_state = *state;
+            if (increment) {
+                method = (method + 4) & NV_PFIFO_CACHE1_DMA_STATE_METHOD;
+                SET_MASK(next_state, NV_PFIFO_CACHE1_DMA_STATE_METHOD, method >> 2);
+            }
+            SET_MASK(next_state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_COUNT, --count);
+            *state = next_state;
+        }
         regs[NV_PFIFO_CACHE1_DMA_DCOUNT]++;
         regs[NV_PFIFO_CACHE1_STATUS] |= NV_PFIFO_CACHE1_STATUS_LOW_MARK;
         WriteRelease((volatile LONG *)&regs[NV_PFIFO_CACHE1_DMA_GET], (LONG)next);
-        if (d->pgraph.waiting_for_nop)
+        if (!fixed && d->pgraph.waiting_for_nop)
             return false;
         if (!count || next == (uint32_t)ReadAcquire((volatile LONG *)&regs[NV_PFIFO_CACHE1_DMA_PUT]))
             break;
+        /* The first word was checked at entry. Adding four preserves
+         * alignment, even at wrap. Check each new word against the map. */
         uint32_t get = next;
-        if ((get & 3) || (hwaddr)get + 4 > dma_extent)
+        if ((hwaddr)get > dma_extent - 4)
             fifo_stop(d, "DMA read outside mapped data", get);
         word = ldl_le_p(dma + get);
         next = get + 4;
@@ -510,6 +569,11 @@ void nv2a_fifo_run(NV2AState *d)
     hwaddr dma_extent = memory_region_size(d->vram) - (hwaddr)(dma - d->vram_ptr);
     if (dma_length < dma_extent)
         dma_extent = dma_length + 1;
+    /* The worker and synchronous MMIO entry both hold the device lock.
+     * An external consumer may rewrite graphics registers. Never reuse
+     * its publication, even if the callback later installs the renderer. */
+    const uint32_t external_context = d->pfifo.method_consumer == nv2a_pb_exec_method ? 0 : 8;
+    uint32_t published_subchannel = 8;
     while (regs[NV_PFIFO_CACHE1_DMA_GET] != (uint32_t)ReadAcquire((volatile LONG *)&regs[NV_PFIFO_CACHE1_DMA_PUT])) {
         uint32_t get = regs[NV_PFIFO_CACHE1_DMA_GET];
         if ((get & 3) || (hwaddr)get + 4 > dma_extent)
@@ -522,29 +586,38 @@ void nv2a_fifo_run(NV2AState *d)
             uint32_t method = GET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD) << 2;
             uint32_t subchannel = GET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_SUBCHANNEL);
             bool increment = !GET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_TYPE);
+            bool context_published = published_subchannel == subchannel;
             if (count == 1) {
                 if (!consume_method_packet(d, dma, dma_extent, word, next, 1, method,
-                        subchannel, increment, METHOD_PACKET_GENERAL)) return;
+                        subchannel, increment, METHOD_PACKET_GENERAL, context_published)) return;
             } else if (((count == 16 && increment && method == NV097_SET_VERTEX_DATA_ARRAY_FORMAT) ||
+                        (increment && constant_packet(method, count)) ||
                         (!increment && method == NV097_INLINE_ARRAY)) &&
                 d->pfifo.method_consumer == nv2a_pb_exec_method &&
                 !d->pgraph.memory_to_memory.notify_pending &&
                 (d->pgraph.regs[NV_PGRAPH_CTX_CACHE1 + subchannel * 4] &
                  NV_PGRAPH_CTX_SWITCH1_GRCLASS) == NV_KELVIN_PRIMITIVE) {
-                /* The first word of each consumed portion publishes the
-                 * channel context. Later words leave that context unchanged. */
-                if (increment) {
+                /* These built-in stores need only the bound channel.
+                 * Select it once under the device lock, never on a
+                 * blocked pull or across FIFO runs. */
+                if (!(regs[NV_PFIFO_CACHE1_PULL0] & NV_PFIFO_CACHE1_PULL0_ACCESS))
+                    return;
+                if (!context_published)
+                    pgraph_publish_context(d, subchannel);
+                if (increment && method != NV097_SET_VERTEX_DATA_ARRAY_FORMAT) {
                     if (!consume_method_packet(d, dma, dma_extent, word, next,
-                            count, method, subchannel, true, METHOD_PACKET_FORMAT)) return;
+                            count, method, subchannel, true, METHOD_PACKET_CONSTANT_ROW, context_published)) return;
+                } else if (increment) {
+                    if (!consume_method_packet(d, dma, dma_extent, word, next,
+                            count, method, subchannel, true, METHOD_PACKET_FORMAT, context_published)) return;
                 } else if (!consume_method_packet(d, dma, dma_extent, word, next,
-                               count, method, subchannel, false, METHOD_PACKET_INLINE)) return;
+                               count, method, subchannel, false, METHOD_PACKET_INLINE, context_published)) return;
             } else if (d->pfifo.method_consumer == nv2a_pb_exec_method) {
-                /* The device lock excludes MMIO context edits within this
-                 * packet. A resumed fragment republishes its first word. */
                 if (!consume_method_packet(d, dma, dma_extent, word, next,
-                        count, method, subchannel, increment, METHOD_PACKET_CURRENT_CONTEXT)) return;
+                        count, method, subchannel, increment, METHOD_PACKET_CURRENT_CONTEXT, context_published)) return;
             } else if (!consume_method_packet(d, dma, dma_extent, word, next,
-                           count, method, subchannel, increment, METHOD_PACKET_GENERAL)) return;
+                           count, method, subchannel, increment, METHOD_PACKET_GENERAL, false)) return;
+            published_subchannel = subchannel | external_context;
             continue;
         } else if ((word & 0xA0030003u) == 0) {
             /* Both ordinary method headers share these zero bits. */
@@ -555,6 +628,8 @@ void nv2a_fifo_run(NV2AState *d)
             SET_MASK(*state, NV_PFIFO_CACHE1_DMA_STATE_METHOD_TYPE, word >> 30);
             regs[NV_PFIFO_CACHE1_DMA_DCOUNT] = 0;
         } else {
+            /* Native descriptors can publish the fixed subchannel zero. */
+            published_subchannel = 8;
             if (word == NV2A_NATIVE_CONSTANT_RANGE) {
                 if (!consume_native_constants(d,dma,dma_extent,get)) return;
                 continue;

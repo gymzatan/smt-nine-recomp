@@ -226,3 +226,51 @@ def test_real_generation_keeps_all_seventeen_constant_stack_pairs(tmp_path, monk
         for pair in constant_stack_fixture(row["name"]):
             assert pair["after"] in result
             assert pair["before"] not in result
+
+
+def test_sine_fault_operands_survive_until_both_guest_return_reads(tmp_path):
+    import os
+    import street_native_asm
+
+    root = Path(__file__).resolve().parents[1]
+    image = Path(os.environ.get("NINE_TEST_GAME_IMAGE", str(root / "runtime/native_game.xbe")))
+    if not image.is_file():
+        pytest.skip("requires the local game image")
+    street_native_asm.generate(image, tmp_path)
+    assembly = (tmp_path / "second_pass.asm").read_text()
+    for site in ("F52F4", "F5350"):
+        call = assembly.split(f"gsp_mem_000{site} LABEL BYTE\n")[1].split(" call sine_body")[0]
+        assert call.endswith(f" setc r13b\nPUBLIC grid_crt_begin_{site}\ngrid_crt_begin_{site} LABEL BYTE\n")
+    # R9D must still describe the last completed operation at the restore,
+    # POP and RET memory sites, including the alternate control-word path.
+    tail = assembly.split("gsp_crt_E49B LABEL BYTE\n")[1].split(" mov r10d,DWORD PTR [r15+r12]")[0]
+    assert [op.strip() for op in tail.splitlines() if "r9" in op] == [
+        "movzx r9d,ax", "movzx r9d,ax", "movzx r9d,ax",
+        "mov [r14+608],r9d", "movzx r9d,WORD PTR [r15+r12]", "cmp r9w,27fh",
+    ]
+    assert "gsp_sine_unsupported_callback::\n mov [r14+608],r9d" in tail
+    assert "gsp_crt_return_pop LABEL BYTE" in tail and "gsp_crt_return_ret LABEL BYTE" in tail
+
+
+def test_grid_poll_keeps_the_original_comparison_on_both_exits(tmp_path):
+    import os
+    import street_native_asm
+
+    root = Path(__file__).resolve().parents[1]
+    image = Path(os.environ.get("NINE_TEST_GAME_IMAGE", str(root / "runtime/native_game.xbe")))
+    if not image.is_file():
+        pytest.skip("requires the local game image")
+    street_native_asm.generate(image, tmp_path)
+    assembly = (tmp_path / "second_pass.asm").read_text()
+    for site, target, comparison in (
+        ("F5265", "F51C0", "edi,0A0h"), ("F5277", "F51B0", "eax,03Ch"),
+        ("F5402", "F52B0", "edi,0A0h"), ("F5410", "F52A1", "ecx,03Ch"),
+    ):
+        poll = assembly.split(f"gsp_{site}:", 1)[1].split(f" jmp gsp_{target}\n", 1)[0]
+        before, after = poll.split(" call grid_poll\n")
+        assert f" mov r13d,edx\n mov DWORD PTR [rsp+568],0{target}h" in before
+        assert f"gsp_poll_return_{site} LABEL BYTE\n test eax,eax\n jne poll_stop_{target}" in after
+        stop = assembly.split(f"poll_stop_{target}:\n", 1)[1].split(" jmp publish\n", 1)[0]
+        for exit_path in (after, stop):
+            assert exit_path.endswith(f" mov eax,[rsp+544]\n mov ecx,[rsp+548]\n mov edx,r13d\n cmp {comparison}\n")
+        assert "pushfq" not in poll and "[rsp+560]" not in poll + stop

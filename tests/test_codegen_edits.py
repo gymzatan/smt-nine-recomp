@@ -13,6 +13,7 @@ def test_native_group_exit_codes_are_distinct(generator):
         if name.endswith("_EXIT") and isinstance(value, int)
     }
     assert len(exit_codes) == len(set(exit_codes.values())), exit_codes
+    assert generator.native_x64_group._SOUND_SSE_IN_FRAME not in exit_codes.values()
 
 
 def test_model_flags_resume_at_full_site_and_keep_archived_names(generator):
@@ -154,6 +155,26 @@ def test_imported_helper_keeps_the_shared_dispatch_table_sorted(generator, monke
         generator._bind_imported_code(recipe, shared, (imported, set(), {helper: {}}, []), {})
 
 
+def test_imported_body_has_no_continuation_for_a_skipped_neighbor(generator,monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    start,call,target = 0x1000,0x1002,0x1008
+    raw = bytes.fromhex("eb05 e801000000 c3 c3")
+    rows = {start:{"start":f"{start:#x}","end":target},
+            target:{"start":f"{target:#x}","end":target+1}}
+    monkeypatch.setattr(generator.config,"_SECTIONS",
+                        [generator.config.Section(".text",start,len(raw),0,len(raw),True)])
+    translator = FunctionTranslator(raw,rows,seh_prolog=0,seh_epilog=0,continuations=True)
+    batch = SimpleNamespace(translator=translator,func_db=rows,
+                            translate_single=lambda pc:translator.translate_function(pc,rows[pc]))
+    assert f"cont_call_{call:08X}" in batch.translate_single(start)
+    reachable = generator.native_x64_group._decode_function(batch,start)
+    assert [ins.address for ins in reachable]==[start,0x1007]
+    body = generator._lift_imported_body(batch,start,reachable)
+    assert f"cont_call_{call:08X}" not in body
+    assert "loc_00001007" in body and not translator._recovered_cfg
+
+
 def test_native_plan_uses_imported_cave_and_discovers_its_callee(generator, monkeypatch):
     from struct import pack
     from tools.recomp.disasm import Disassembler
@@ -265,10 +286,37 @@ def test_native_private_ebp_survives_gpr_tail_and_deferred_frame(generator, monk
     tail_path = assembly.split("guest_00001100:", 1)[1].split("guest_00001200:", 1)[0]
     assert "mov ebp," not in call
     assert "mov ebp," in ret
-    assert (" push rax\n mov eax,r11d\n ror ax,8\n and al,8\n add al,078h\n"
-            " sahf\n pop rax\n") in ret
+    assert " add al,07Fh\n sahf\n mov rax,r11\n" in ret
+    assert " push rax" not in ret
     assert "popfq" not in ret
     assert "mov ebp," in tail_path
+
+
+def test_native_imported_helper_reads_the_live_caller_frame(generator,monkeypatch,tmp_path):
+    import re
+    from tools.recomp.translator import FunctionTranslator
+
+    caller,helper = 0x1000,0x1010
+    machine = bytes.fromhex("55 bd78563412 e805000000 5d c3 909090 d94508 ddd8 c3")
+    end = caller+len(machine)
+    rows = {pc:{"address":pc,"start":hex(pc),"end":stop,"edits":[]}
+            for pc,stop in ((caller,0x100d),(helper,end))}
+    monkeypatch.setattr(generator.config,"_SECTIONS",
+                        [generator.config.Section(".text",caller,len(machine),0,len(machine),True)])
+    translator = FunctionTranslator(machine,rows,seh_prolog=0,seh_epilog=0,continuations=True)
+    helper_instructions = translator.disasm.disassemble_function(machine[helper-caller:],helper,end)
+    translator._recovered_cfg[helper] = {"instructions":helper_instructions,"end":end,"jump_tables":{},
+                                         "imported_helper":True}
+    batch = SimpleNamespace(func_db=rows,translator=translator)
+    native = generator.native_x64_group
+    decoded = native.discover(batch,{caller},rows,imported_instructions={helper:helper_instructions})
+    bodies = {pc:translator.translate_function(pc,row) for pc,row in rows.items()}
+    scope = native.generate(batch,tmp_path,{caller},bodies,decoded=decoded)
+    assert scope["live_imported_frame_calls"]==["0x1006"]
+    asm = (tmp_path/"group.asm").read_text(encoding="utf-8")
+    call = asm.split("guest_00001006:",1)[1].split("guest_0000100B:",1)[0]
+    assert re.search(r" mov \[r14\+\d+\],ebp\n jmp guest_00001010",call)
+    assert " mov ebp,[r14+" not in call
 
 
 def test_native_frameless_standard_call_preserves_the_guest_stack_frame(generator, monkeypatch, tmp_path):
@@ -401,7 +449,8 @@ def test_native_shared_final_debug_byte_requires_each_c_frame_exit(generator, mo
     assembly = (tmp_path / "group.asm").read_text(encoding="utf-8")
     before_return = assembly.split(f"guest_{trap:08X}: ; int3", 1)[1].split(
         f" jmp return_from_shared_{trap:08X}", 1)[0]
-    assert before_return.count("pushfq") == 1
+    assert before_return.count(" mov r11,rax\n seto al\n lahf\n") == 1
+    assert "pushfq" not in before_return
     assert "lea r12d" not in before_return
     assert f"return_from_shared_{trap:08X}:" in assembly
 
@@ -574,15 +623,55 @@ def test_native_signed_divide_by_three_keeps_mid_instruction_group_entries(
     assembly = (tmp_path / "group.asm").read_text(encoding="utf-8")
     ordinary = assembly.partition("guest_00001002:")[2].partition("guest_00001003:")[0]
     if folded:
-        assert " imul rax,rax,055555556h\n" in ordinary
+        assert " movsxd r10,eax\n lahf\n seto al\n imul r11,r10,055555556h\n" in ordinary
+        assert " add al,07fh\n sahf\n mov eax,r11d\n" in ordinary
         assert " jmp native_divide_done_00001008\n" in ordinary
-        assert " popfq\nnative_divide_done_00001008:\nguest_0000100A:" in assembly
+        assert " sahf\n mov rax,r10\nnative_divide_done_00001008:\nguest_0000100A:" in assembly
     else:
         assert "native_divide_done_" not in assembly
     assert " jne guest_00001003" in assembly
     register = "ecx" if move == "b9" else "edx"
     assert f"native_access_00001008 LABEL BYTE\n idiv {register}\n" in assembly
     assert {"0x1002", "0x1003", "0x1008", "0x100a"} <= set(scope["integer_divides"]["0x1008"]["resume"])
+
+
+@pytest.mark.parametrize("division,following,trap_flags", [
+    ("f7f1", "3bc3", True),                  # DIV, CMP
+    ("f7f9", "8bcb 83f821", True),           # IDIV, MOV, CMP
+    ("f7f1", "b9ff0f0000 3bc1", True),       # voice mix
+    ("f7f1", "83d001", False),               # ADC reads carry
+    ("f7f1", "33c9 83f801", True),          # XOR then CMP, register operands only
+    ("f7f9", "23c6 8b08 3bc3", False),      # possible fault between AND and CMP
+    ("f7f9", "85c0", False),                 # TEST leaves AF undefined
+    ("f7f9", "8906 83f803", False),          # intervening faultable store
+    ("f7f1", "8b06 83f803", False),          # intervening faultable load
+    ("f739", "3bc3", False),                 # faultable divisor
+    ("f7f9", "", False),                     # return observes the flags
+])
+def test_native_divide_flags_follow_the_actual_continuation(
+        generator, monkeypatch, tmp_path, division, following, trap_flags):
+    from tools.recomp.translator import FunctionTranslator
+
+    start = 0x2A6AAB if following.startswith("b9") else 0x1000
+    code = bytes.fromhex(division + following + " c3")
+    row = {"address": start, "start": hex(start), "end": start + len(code), "edits": []}
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", start, len(code), 0, len(code), True)])
+    translator = FunctionTranslator(code, {start: row}, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db={start: row}, translator=translator)
+    generator.native_x64_group.generate(batch, tmp_path, start, {start: translator.translate_function(start, row)})
+    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    key = f"{start:08X}"
+    normal = asm.split(f"guest_{key}:", 1)[1].split(f"guest_{start+2:08X}:", 1)[0]
+    assert f"native_access_{key} LABEL BYTE" in normal
+    assert (" pushfq\n pop r11" in normal) == (not trap_flags)
+    assert (" sahf\n mov rax,r10" in normal) == (not trap_flags)
+    assert " popfq" not in normal
+    fault = asm.split(f"native_divide_exit_{key} LABEL BYTE\n", 1)[1].split(" jmp publish", 1)[0]
+    assert (" push r11\n popfq" in fault) == (not trap_flags)
+    table = (tmp_path / "fault_sites.inc").read_text(encoding="utf-8")
+    assert (f"{{native_access_{key}, native_divide_exit_{key}, 0, {start:#x}u, 0, 1, "
+            f"{int(not trap_flags)},") in table
 
 
 def test_native_shared_divide_keeps_each_frames_original_exception_range(generator, monkeypatch, tmp_path):
@@ -664,6 +753,8 @@ def test_native_runtime_dispatch_selects_registered_callers(
     assert "runtime_target_table LABEL BYTE" in assembly
     assert "runtime_return_table LABEL BYTE" in assembly
     assert "runtime_service_table LABEL BYTE" in assembly
+    if recursive:
+        assert "NATIVE_GROUP_LOG_LIMIT_BIAS_AT = 672," in (tmp_path / "fault_sites.inc").read_text()
     for address in returns:
         ret = int(address, 16)
         assert f" DD 0{ret:X}h,return_{ret:08X}-runtime_return_table" in assembly
@@ -672,11 +763,15 @@ def test_native_runtime_dispatch_selects_registered_callers(
         if recursive:
             key = f"{call:08X}"
             assert (f" mov r10,rcx\n mov r13,[r14+664]\n mov rcx,[r14+672]\n"
-                    f" not rcx\n lea rcx,[rcx+r13+1]\n jrcxz log_full_{key}\n mov rcx,r10\n"
+                    f" lea rcx,[rcx+r13]\n jrcxz log_full_{key}\n mov rcx,r10\n"
                     f" jmp log_ready_{key}\nlog_full_{key}:\n jmp grow_log_{key}\n"
                     f"log_ready_{key}:\n") in assembly
             assert f"grow_log_{key}:\n mov rcx,r10\n mov DWORD PTR [r14+40],0{call:X}h\n" in assembly
     assert " jne invalid_group_return\ndispatch_runtime_return:" in assembly
+    restore = " add al,07Fh\n sahf\n mov rax,r11\n"
+    assert f"return_to_host_with_flags:\n{restore} jmp return_to_host\n" in assembly
+    assert ("invalid_group_return:\n mov [r14+40],r10d\n mov DWORD PTR [r14+44],2\n"
+            f"{restore} jmp publish\n") in assembly
     for pc in sorted(targets):
         route = "runtime_fp_" if pc == leaf and floating else "icall_to_"
         assert f" DD 0{pc:X}h,{route}{pc:08X}-runtime_target_table" in assembly
@@ -701,6 +796,36 @@ def test_native_runtime_dispatch_selects_registered_callers(
         assert not any(instruction in thunk for instruction in ("fxsave", "fxrstor", "stmxcsr", "ldmxcsr"))
     expected_depth = 16 if recursive else 2
     assert f"#define NATIVE_GROUP_MAX_DEPTH {expected_depth}\n" in (tmp_path / "resume_sites.inc").read_text()
+
+
+def test_native_pc_lookup_places_service_returns_first(generator):
+    # These PCs collide in the final slot. The two service returns take
+    # slots 7 and 0 in PC order, followed by the displaced ordinary entry.
+    emit = generator.native_x64_group._emit_native_pc_lookup
+    routes = {29: "late", 8: "ordinary", 21: "early"}
+    args = ("guest_entry", "eax", "r13", "invalid_entry")
+    code, ordinary = emit(routes, *args)
+    preferred, data = emit(routes, *args, priority_pcs={29, 21})
+    assert preferred == code
+    assert ordinary[-1] == " DD 08h,ordinary-guest_entry_table"
+    assert data[2:] == [" DD 01Dh,late-guest_entry_table", " DD 08h,ordinary-guest_entry_table",
+                       " DQ 5 DUP(0)", " DD 015h,early-guest_entry_table"]
+    assert emit(dict(reversed(routes.items())), *args, priority_pcs={21, 29}) == (preferred, data)
+
+
+def test_native_pc_lookup_elides_probes_only_for_distinct_profiled_slots(generator):
+    emit = generator.native_x64_group._emit_native_pc_lookup
+    args = ("ret", "r10d", "r10", "invalid")
+    code, _ = emit({1: "first", 2: "second"}, *args, saved_at=32, profiled=True)
+    check = code.index(" cmp DWORD PTR [r9+r8*8],r10d")
+    assert code.index(" jz invalid") < check
+    assert code[check + 1] == " jne ret_absent" and " jmp ret_probe" not in code
+    assert code[code.index("ret_absent:") + 1:] == [" mov r8,[rsp+32]", " mov r9,[rsp+40]", " jmp invalid"]
+    # Both profiled multipliers place these two keys in the same slot.
+    routes = {1: "first", 12: "second"}
+    colliding = emit(routes, *args, profiled=True)
+    assert colliding == emit(routes, *args)
+    assert " jmp ret_probe" in colliding[0]
 
 
 def test_native_pc_lookup_preserves_runtime_operands(generator, tmp_path):
@@ -1088,6 +1213,55 @@ def test_native_double_shift_keeps_original_variable_count(generator, tmp_path, 
     assert "\n shld eax, ecx, cl\n" in asm
 
 
+def test_native_x87_clear_reuses_completed_producer_only_until_next_tag_write(
+        generator, tmp_path, monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    # A fault on the second FLD can see either the first FLD or the entry
+    # image. The second clear must survive the conditional path to RET.
+    start = 0x1000
+    raw = bytes.fromhex("0fefc0 d900 d901 7402 0f77 c3")
+    row = {"address": start, "name": "sub_00001000", "start": hex(start), "end": start + len(raw), "edits": []}
+    rows = {start: row}
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text", start, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=rows, translator=translator)
+    group = generator.native_x64_group
+    code = group.discover(batch, start, rows)
+    group.generate(batch, tmp_path, start, {start: translator.translate_function(start, row)}, decoded=code)
+    asm = (tmp_path / "group.asm").read_text()
+    faults = (tmp_path / "fault_sites.inc").read_text()
+    clear = f"mov WORD PTR [r14+{group._MMX_TAGS_AT}],0"
+    before, second = asm.split("native_fp_resume_00001005 LABEL BYTE")
+    assert clear not in before.split("native_access_00001003 LABEL BYTE")[1]
+    assert clear in second.split("native_fp_resume_00001007 LABEL BYTE")[0]
+    assert "{native_access_00001003, 0x1003u, 0x100u, 1}" in faults
+    assert "{native_access_00001005, 0x1005u, 0x101u, 0}" in faults
+    assert "native_fp_resume_00001005" in faults
+
+
+@pytest.mark.parametrize("prefix,from_address", [
+    ("d900 90909090", True),   # FLD [eax] or direct entry.
+    ("d9ee 90909090", False),  # FLDZ leaves the data pointer unchanged.
+    ("d900 7402 d901", False), # Either FLD can reach the next read.
+])
+def test_native_x87_address_identifies_only_one_completed_memory_op(
+        generator, monkeypatch, tmp_path, prefix, from_address):
+    raw = bytes.fromhex(prefix + " d902 c3")
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, {0x1000}, {0x1000: raw})
+    first, last = asm.split("native_fp_resume_00001006 LABEL BYTE")
+    first = first.split("guest_00001000:")[1]
+    if prefix.startswith("d900"):
+        assert " mov r9d,eax" in first
+    assert (" mov r8d," not in first) == from_address
+    assert " mov r8d," in last.split("guest_00001008:")[0]  # RET publishes the last producer.
+    table = (tmp_path / "fault_sites.inc").read_text()
+    site = next(line for line in table.splitlines() if line.startswith("  {native_access_00001006, 0, 0,"))
+    flags = int(site.split(", ")[6])
+    assert bool(flags & generator.native_x64_group._FAULT_FP_FROM_ADDRESS) == from_address
+
+
 def test_native_packed_arithmetic_and_conversions_keep_mmx_state(generator, tmp_path, monkeypatch):
     from tools.recomp.translator import FunctionTranslator
 
@@ -1200,6 +1374,63 @@ def test_native_retargeted_call_keeps_saved_pc_and_register_stack(generator, tmp
     for pc, push in ((replacement, True), (replacement + 1, False)):
         for label, _, _ in group._stack_bank_accesses(pc, push):
             assert label in asm and label in (tmp_path / "fault_sites.inc").read_text()
+
+
+@pytest.mark.parametrize("prefix,middle,reuse", [
+    ("9090", "833800 59 7502 90 c3", True),
+    ("740d", "833800 59 7502 90 c3", False),  # A second edge enters at the second service.
+    ("9090", "e809000000 909090", False),     # A nested call returns to the same depth.
+])
+def test_native_direct_service_chain_requires_unique_origin(
+        generator, tmp_path, monkeypatch, prefix, middle, reuse):
+    from tools.recomp.translator import FunctionTranslator
+
+    caller, helper, target = 0x1000, 0x1015, 0x1020
+    raw = bytes.fromhex(f"{prefix} e819000000 {middle} e80c000000 c3 c3").ljust(32, b"\x90") + b"\xc3"
+    rows = {pc: {"address": pc, "name": f"sub_{pc:08X}", "start": hex(pc), "end": end, "edits": []}
+            for pc, end in ((caller, helper), (helper, helper + 1), (target, target + 1))}
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text", caller, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=rows, translator=translator)
+    group = generator.native_x64_group
+    services = {target: rows[target]["name"]}
+    decoded = group.discover(batch, caller, rows, direct_services=services)
+    bodies = {pc: translator.translate_function(pc, rows[pc]) for pc in decoded}
+    group.generate(batch, tmp_path, caller, bodies, decoded=decoded, direct_services=services)
+    resume = (tmp_path / "resume_sites.inc").read_text()
+    assert "NATIVE_GROUP_SERVICE_CALL_COUNT 2u" in resume
+    assert ("[1] = 0x1007u," in resume) == reuse
+    assert ("NATIVE_GROUP_SERVICE_ORIGINS" in resume) == reuse
+
+
+def test_native_argument_hook_after_resident_import_restores_host_image(generator, tmp_path, monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    caller, target = 0x1000, 0x1010
+    raw = bytes.fromhex("d9e8 ddd8 ff1500300000 e801000000 c3 c3")
+    rows = {pc: {"address": pc, "name": f"sub_{pc:08X}", "start": hex(pc), "end": end, "edits": []}
+            for pc, end in ((caller, target), (target, caller + len(raw)))}
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text", caller, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=rows, translator=translator)
+    group = generator.native_x64_group
+    imports = {0x3000: "KeQuerySystemTime"}
+    decoded = group.discover(batch, caller, rows, kernel_imports=imports)
+    bodies = {pc: generator.lower_exception_continuation(
+        generator._recipe_body(translator.translate_function(pc, row), row)) for pc, row in rows.items()}
+    group.generate(batch, tmp_path, [caller], bodies, decoded=decoded,
+                   kernel_imports=imports, argument_hooks={target})
+    asm = (tmp_path / "group.asm").read_text()
+    assert "lea r11,guest_0000100A" in asm
+    assert "jmp argument_call_00001010" in asm.split("guest_0000100A:", 1)[1]
+    thunk = asm.split("native_apply_call_arguments PROC FRAME", 1)[1].split(
+        "native_apply_call_arguments ENDP", 1)[0]
+    assert "call load_import_sse" in thunk
+    assert thunk.index("mov [rsp+56],rcx") < thunk.index("call load_import_sse")
+    assert thunk.index("call load_import_sse") < thunk.index("fxsave [rsp+96]") < thunk.index("fxrstor [rax]")
+    assert "je native_apply_call_arguments_sse_live" in thunk
 
 
 def test_native_argument_hook_uses_pushed_return_for_known_direct_calls(generator, tmp_path, monkeypatch):
@@ -1355,9 +1586,11 @@ def test_native_pointer_tails_read_the_live_target_and_rebind_the_standard_frame
     for entry in (tail, method_tail):
         site = f"{entry + 3:08X}"
         owner = asm.split(f"guest_{site}:", 1)[1].split("\nALIGN", 1)[0]
-        assert f"native_access_{site} LABEL BYTE\n mov r11d,dword ptr [r15+r10]" in owner
-        assert f"computed_tail_{site}:\n push r10\n popfq\n mov [r14+48],r11d" in owner
+        assert (f"native_access_{site} LABEL BYTE\n mov r11d,dword ptr [r15+r10]\n"
+                " mov r10,rax\n seto al\n lahf\n") in owner
+        assert f"computed_tail_{site}:\n add al,07Fh\n sahf\n mov rax,r10\n mov [r14+48],r11d" in owner
         standard = owner.split(f"computed_{site}_00002100:", 1)[1].split(f"computed_{site}_00002200:", 1)[0]
+        assert f" je computed_tail_{site}\n add al,07Fh\n sahf\n mov rax,r10\n" in standard
         assert "mov ebp,[r14+" in standard
         unwind = asm.split(f"unwind_tail_{site}:", 1)[1].split(f"jmp return_from_{entry:08X}", 1)[0]
         assert f"02100h\n je restore_tail_base_{site}" in unwind
@@ -1379,6 +1612,20 @@ def test_native_return_restores_arithmetic_flags_until_guest_code_overwrites_the
         ("f6d8", False),  # NEG AL
         ("83d001", True),  # ADC EAX,1 reads CF
         ("40", True),  # INC EAX keeps CF
+        ("46 3bf7", False),  # INC ESI / CMP ESI,EDI in the volume loop
+        ("4f 89c1 83c204", False),  # DEC and MOV before ADD
+        ("6bc907 83f908", False),  # IMUL and CMP
+        ("40 83d001 83f800", True),  # ADC observes CF preserved by INC
+        ("ff00 83f800", True),  # INC [EAX] can fault
+        ("40 8b08 83f800", True),  # An intervening read can fault with CF live
+        ("0faf08 83f800", True),  # IMUL ECX,[EAX] can fault
+        ("33c9 83f801", False),  # XOR ECX,ECX then CMP EAX,1
+        ("23c6 3bce", False),  # AND EAX,ESI then CMP ECX,ESI
+        ("0bc7 83f804", False),  # OR EAX,EDI then CMP EAX,4
+        ("85c0 83f807", False),  # TEST then CMP
+        ("33c9 8b08 83f801", True),  # A read can fault before CMP
+        ("2306 3bce", True),  # AND EAX,[ESI] can fault
+        ("48 85c0", True),  # TEST does not define AF
         ("85c0", True),  # TEST EAX,EAX leaves AF undefined
         ("833800", True),  # CMP [EAX],0 can fault before flag updates
         ("89c9 8d5204 83f800", False),  # MOV and LEA can precede the overwrite
@@ -1407,6 +1654,17 @@ def test_native_return_restores_arithmetic_flags_until_guest_code_overwrites_the
     bodies = {pc: translator.translate_function(pc, row) for pc, row in rows.items()}
     native.generate(batch, tmp_path, start, bodies, decoded=decoded)
     assembly = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    # The frame can contain arbitrary guest control bits. Only OF and the
+    # five SAHF bits may reach the host before the guest EAX load.
+    entry = assembly.split("enter_registers:\n", 1)[1].split(" jmp r13", 1)[0]
+    assert entry.startswith(" mov ax,WORD PTR [r14+28]\n ror ax,8\n and al,8\n"
+                            " add al,078h\n sahf\n mov r10,[r14]\n mov eax,[r10+0]\n")
+    assert "popfq" not in entry
+    # ADD overwrites CF, PF, AF, ZF, SF and OF. All other host bits must match.
+    tail = assembly.split("leave_host:\n", 1)[1].split(" ret\n", 1)[0]
+    assert (" mov r13,[rsp+512]\n pushfq\n pop r11\n xor r11,r13\n"
+            " test r11,NOT 08D5h\n jz restore_host_stack\n push r13\n popfq\n"
+            "restore_host_stack:\n add rsp,") in tail
     for target, restore in targets:
         prefix = f"return_{target:08X}:\n"
         continuation = assembly.split(prefix, 1)[1].split(f" jmp guest_{target:08X}", 1)[0]
@@ -1414,18 +1672,11 @@ def test_native_return_restores_arithmetic_flags_until_guest_code_overwrites_the
         assert continuation.startswith(" mov [r14+")
 
 
-def test_native_wide_direct_return_indexes_only_after_checking_the_guest_word(generator, monkeypatch, tmp_path):
-    from struct import pack
+def _direct_return_assembly(generator, monkeypatch, tmp_path, roots, programs, *, trace_functions=None):
     from tools.recomp.translator import FunctionTranslator
 
-    start, narrow, wide = 0x1000, 0x2000, 0x2100
-    caller = bytearray()
-    for target in (*([wide] * 100), narrow, narrow):
-        after = start + len(caller) + 5
-        caller += b"\xe8" + pack("<i", target - after)
-    caller += b"\xc3"
-    programs = {start: caller, narrow: b"\x40\xc3", wide: b"\x40\xc3"}
-    code = bytearray(0x1200)
+    start = min(roots)
+    code = bytearray(max(pc + len(data) for pc, data in programs.items()) - start)
     rows = {}
     for pc, instructions in programs.items():
         code[pc-start:pc-start + len(instructions)] = instructions
@@ -1434,15 +1685,167 @@ def test_native_wide_direct_return_indexes_only_after_checking_the_guest_word(ge
     monkeypatch.setattr(generator.config, "_SECTIONS", [
         generator.config.Section(".text", start, len(code), 0, len(code), True),
     ])
-    translator = FunctionTranslator(bytes(code), rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    translator = FunctionTranslator(bytes(code), rows, seh_prolog=0, seh_epilog=0, continuations=True,
+                                    trace_functions=trace_functions)
     batch = SimpleNamespace(func_db=rows, translator=translator)
     native = generator.native_x64_group
-    decoded = native.discover(batch, start, rows)
+    decoded = native.discover(batch, roots, rows)
     bodies = {pc: translator.translate_function(pc, row) for pc, row in rows.items()}
-    native.generate(batch, tmp_path, start, bodies, decoded=decoded)
-    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    native.generate(batch, tmp_path, roots, bodies, decoded=decoded)
+    return (tmp_path / "group.asm").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("callee,frequent", [
+    (0x239CF5, (0x1A7165, 0x1A71C1)),
+    (0x23D189, (0x23AAC6, 0x23AB57)),
+    (0x220A9D, (0x1830F, 0x18441)),
+    (0x240A74, (0x241520, 0x2415A5)),
+    (0x2A51B2, (0x2A795B, 0x2A7A1C)),
+    (0x2A51E5, (0x2A7A02, 0x2A7A9A)),
+    (0x2F5530, (0x2FB445,)),
+    (0x2FF4C0, (0x2FFA03, 0x2FFC90)),
+])
+def test_native_frequent_returns_keep_first_and_validate_stack(generator, monkeypatch, tmp_path, callee, frequent):
+    from struct import pack
+
+    first = frequent[0] - 16
+    others = tuple(pc - 8 for pc in frequent)
+    destinations = (first, *others, *frequent)
+    programs = {pc - 5: b"\xe8" + pack("<i", callee - pc) + b"\xc3" for pc in destinations}
+    roots = set(programs)
+    programs[callee] = b"\xc3"
+    if callee < min(roots):
+        roots.add(callee)
+    native = generator.native_x64_group
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, roots, programs)
+    path = asm.split(f"return_from_{callee:08X}:\n", 1)[1].split(" jmp invalid_group_return", 1)[0]
+    checks = [path.index(" cmp r10d,DWORD PTR "), path.index(" jne invalid_group_return")]
+    for pc in (first, *frequent, *others):
+        checks.append(path.index(f" cmp r10d,{native.imm(pc)}\n je return_{pc:08X}"))
+    assert checks == sorted(checks) and path.count(" je return_") == len(destinations)
+
+
+def test_native_direct_return_preserves_independent_entry_and_live_flags(generator, monkeypatch, tmp_path):
+    from struct import pack
+
+    # JECXZ also reaches the recursive call's continuation without a return.
+    programs = {0x1000: bytes.fromhex("8d49ff e305 e8f6ffffff c3")}
+    for caller, tail in ((0x1100, "39c8 c3"), (0x1200, "c3")):
+        programs[caller] = b"\xe8" + pack("<i", 0x1000 - caller - 5) + bytes.fromhex(tail)
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, set(programs), programs)
+    dispatch = asm.split("return_from_00001000:\n", 1)[1].split(" jmp invalid_group_return", 1)[0]
+    for pc in (0x100A, 0x1105, 0x1205):
+        label = f"return_{pc:08X}"
+        assert asm.count(label + ":") == 1
+        assert dispatch.index(" jne invalid_group_return") < dispatch.index(" je " + label)
+        block = asm.split(label + ":\n", 1)[1].split(f"guest_{pc:08X}:", 1)[0]
+        assert block.startswith(" mov [r14+") and " jmp " not in block
+        assert (" sahf\n" in block) == (pc != 0x1105)
+        assert block.endswith(" mov rax,r11\n") and " push rax" not in block
+        assert (" add al,07Fh\n" in block) == (pc != 0x1105)
+    assert " mov r11,rax\n seto al\n lahf\nreturn_from_00001000:\n" in asm
+    assert " jmp return_from_00001000" not in asm
+    assert "guest_0000100A: ; ret" in asm
+
+
+@pytest.mark.parametrize("second_caller", [False, True])
+def test_native_flag_neutral_return_checks_follow_the_only_ret(generator, monkeypatch, tmp_path, second_caller):
+    programs = {0x1000: bytes.fromhex("8d49ff e305 e8f6ffffff c3")}
+    if second_caller:
+        programs[0x1100] = bytes.fromhex("e8fbfeffff c3")
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, set(programs), programs)
+    label = "return_from_00001000"
+    assert f" jmp {label}\n" not in asm
+    ret, checks = asm.split("guest_0000100A: ; ret", 1)[1].split(label + ":\n", 1)
+    assert " lea r12d,[r12+4]" in ret and " lahf" not in ret and " jmp " not in ret
+    checks = checks.split(label + "_invalid:\n", 1)[0]
+    native = generator.native_x64_group
+    # The empty record never matches. Only a failed journal lookup may
+    # test for a host exit, and only at the true start of the journal.
+    probe = checks.index(f" lea r13,[r13-{native._LOG_RECORD_BYTES}]\n mov ecx,DWORD PTR [r13]")
+    outer = checks.index(f" mov rcx,[r14+{native._LOG_BEGIN_AT}]")
+    assert probe < checks.rindex(f" jecxz {label}_journal") < outer
+    assert f" lea rcx,[r13+rcx+{native._LOG_RECORD_BYTES + 1}]\n jrcxz {label}_host\n jmp {label}_invalid" in checks
+    for pc in ([0x100A, 0x1105] if second_caller else [0x100A]):
+        match = checks.index(f" lea ecx,[r10-{generator.native_x64_group.imm(pc)}]")
+        assert outer < match < checks.index(f" jmp guest_{pc:08X}\n")
+        assert f"return_flags_ready_{pc:08X}" not in asm
+        assert f"return_{pc:08X}:" not in asm
+    assert " lahf" not in checks and " cmp " not in checks
+
+
+def test_native_traced_return_keeps_the_stack_observer(generator, monkeypatch, tmp_path):
+    programs = {0x1000: bytes.fromhex("8d49ff e305 e8f6ffffff c3")}
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, set(programs), programs,
+                                  trace_functions={0x1000})
+    checks = asm.split("return_from_00001000_guest:\n", 1)[1].split("return_from_00001000_invalid:", 1)[0]
+    assert " jmp return_flags_ready_0000100A\n" in checks and " jmp guest_0000100A" not in checks
+    observer = asm.split("return_flags_ready_0000100A:\n", 1)[1].split(" jmp guest_0000100A", 1)[0]
+    assert " jrcxz trace_skip_" in observer and " jmp publish" in observer
+
+
+def test_native_inner_return_cannot_exit_to_host(generator, monkeypatch, tmp_path):
+    # Recursion selects the growable journal. The leaf has no external entry.
+    programs = {0x1000: bytes.fromhex("8d49ff e305 e8f6ffffff e8f10f0000 c3"),
+                0x2000: bytes.fromhex("c3")}
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, {0x1000}, programs)
+    label = "return_from_00002000"
+    checks = asm.split(label + ":\n", 1)[1].split(label + "_invalid:\n", 1)[0]
+    assert f" jecxz {label}_journal\n jmp {label}_invalid" in checks
+    assert f" jecxz {label}_guest\n jmp {label}_invalid" in checks
+    assert "return_to_host" not in checks and f"{label}_host" not in checks
+
+
+@pytest.mark.parametrize("callers", [0, 1, 2])
+def test_native_multiple_returns_share_checks_at_last_return(generator, monkeypatch, tmp_path, callers):
+    # The conditional branch and the recursive call end at distinct RETs.
+    programs = {0x1000: bytes.fromhex("8d49ff e306 e8f6ffffff c3 c3")}
+    if callers >= 1:
+        programs[0x1100] = bytes.fromhex("e8fbfeffff c3")
+    if callers >= 2:
+        programs[0x1200] = bytes.fromhex("e8fbfdffff c3")
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, set(programs), programs)
+    jump = " jmp return_from_00001000\n"
+    label = "return_from_00001000:\n"
+    assert asm.count(jump) == asm.count(label) == 1
+    first, last = asm.split("guest_0000100A: ; ret", 1)[1].split("guest_0000100B: ; ret", 1)
+    assert jump in first
+    prefix, checks = last.split(label, 1)
+    assert " lea r12d,[r12+4]" in prefix and " jmp " not in prefix
+    assert (" lahf" in prefix) == (" lahf" in first) == (callers == 2)
+    assert " mov r13,[r14+" in checks
+
+
+def test_native_return_to_direct_call_reuses_slot_only_after_pop(generator, monkeypatch, tmp_path):
+    # JECXZ also reaches the second call without first freeing a slot.
+    programs = {0x1000: bytes.fromhex("8d49ff e305 e8f6ffffff e8f10f0000 c3"),
+                0x1100: bytes.fromhex("e8fbfeffff c3"), 0x1200: bytes.fromhex("e8fbfdffff c3"),
+                0x2000: b"\xc3"}
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, set(programs), programs)
+    ordinary = asm.split("guest_0000100A: ; call", 1)[1].split("return_0000100A:\n", 1)[0]
+    assert " jrcxz log_full_0000100A\n mov rcx,r10\n jmp log_ready_0000100A\n" in ordinary
+    assert "log_full_0000100A:\n jmp grow_log_0000100A\n" in ordinary
+    freed = asm.split("return_0000100A:\n", 1)[1].split("guest_memory_0000100A:", 1)[0]
+    assert freed.startswith(" mov [r14+664],r13\n add al,07Fh\n sahf\n mov rax,r11\nlog_ready_0000100A:\n")
+    assert "jrcxz" not in freed and "mov r13," not in freed
+
+
+@pytest.mark.parametrize("width", (64, 100))
+def test_native_wide_direct_return_indexes_only_after_checking_the_guest_word(generator, monkeypatch, tmp_path, width):
+    from struct import pack
+
+    start, narrow, wide = 0x1000, 0x2000, 0x2100
+    caller = bytearray()
+    for target in (*([wide] * width), narrow, narrow):
+        after = start + len(caller) + 5
+        caller += b"\xe8" + pack("<i", target - after)
+    caller += b"\xc3"
+    programs = {start: caller, narrow: b"\x40\xc3", wide: b"\x40\xc3"}
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, {start}, programs)
     narrow_path = asm.split("return_from_00002000:\n", 1)[1].split("return_from_00002100:", 1)[0]
-    assert " cmp r10d,011F9h\n je return_000011F9" in narrow_path
+    first_narrow = start + 5 * (width + 1)
+    word = generator.native_x64_group.imm(first_narrow)
+    assert f" cmp r10d,{word}\n je return_{first_narrow:08X}" in narrow_path
     assert "_index_" not in narrow_path
     wide_path = asm.split("return_from_00002100:\n", 1)[1].split("return_00001005:\n", 1)[0]
     guard = wide_path.index(" cmp r10d,DWORD PTR ")
@@ -1454,6 +1857,34 @@ def test_native_wide_direct_return_indexes_only_after_checking_the_guest_word(ge
     assert f" mov [rsp+{allocated - 16}],r8" in wide_path
     assert f" mov [rsp+{allocated - 8}],r9" in wide_path
     assert "return_from_00002100_index_table LABEL BYTE" in asm
+
+
+@pytest.mark.parametrize("width", (63, 64))
+def test_native_index_preserves_direct_profiled_returns(generator, monkeypatch, tmp_path, width):
+    from struct import pack
+
+    native = generator.native_x64_group
+    callee = 0x2100
+    destinations = [0x1005 + 8 * i for i in range(width)]
+    hot = (destinations[23], destinations[25])
+    monkeypatch.setitem(native._FREQUENT_RETURNS, callee, hot)
+    programs = {pc - 5: b"\xe8" + pack("<i", callee - pc) + b"\xc3" for pc in destinations}
+    roots = set(programs)
+    programs[callee] = b"\xc3"
+    asm = _direct_return_assembly(generator, monkeypatch, tmp_path, roots, programs)
+    path = asm.split("return_from_00002100:\n", 1)[1]
+    first = path.index(" jne invalid_group_return\n")
+    for pc in (destinations[0], *hot):
+        first = path.index(f" cmp r10d,{native.imm(pc)}\n je return_{pc:08X}\n", first)
+    lookup = " lea r9,return_from_00002100_index_table"
+    if width == 63:
+        assert lookup not in path and f" je return_{destinations[-1]:08X}\n" in path
+    else:
+        assert path.index(lookup) > first
+        table = path.split("return_from_00002100_index_table LABEL BYTE\n", 1)[1]
+        for pc in destinations:
+            assert (f",return_{pc:08X}-return_from_00002100_index_table" in table) == (
+                pc != destinations[0] and pc not in hot)
 
 
 def test_native_compare_exchange_keeps_the_atomic_write_and_retry(generator, tmp_path, monkeypatch):
@@ -1547,6 +1978,66 @@ def test_folded_displacement_stays_inside_the_win64_wrap_views(generator, encodi
         assert f"[r15 + {folded_address}]" in folded[1]
 
 
+@pytest.mark.parametrize("register_ops", ["", "d8c8 d8c8"])
+def test_native_rotation_bases_are_rebuilt_at_each_resume(generator, monkeypatch, tmp_path, register_ops):
+    from tools.recomp.translator import FunctionTranslator
+
+    native = generator.native_x64_group
+    entry = native._ROTATION_MATRIX
+    # Shortened matrix with one temporary on the stack and both pointer loads.
+    raw = bytes.fromhex(f"55 8bec 83ec10 8b450c d900 {register_ops} d95dfc 8b4508 d945fc {register_ops} d918 c9 c20800")
+    row = {"address": entry, "name": f"sub_{entry:08X}", "start": hex(entry),
+           "end": entry + len(raw), "edits": []}
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text", entry, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, {entry: row}, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db={entry: row}, translator=translator)
+    decoded = native.discover(batch, entry, batch.func_db)
+    bodies = {entry: translator.translate_function(entry, row)}
+    with pytest.raises(ValueError, match="Rotation matrix instruction sequence"):
+        native.generate(batch, tmp_path, entry, bodies, decoded=decoded, identity_ram=True)
+    code = decoded[entry]
+    monkeypatch.setattr(native, "_ROTATION_CODE", native._pose_code_digest(code))
+    reload = -6 if register_ops else -4
+    monkeypatch.setattr(native, "_ROTATION_OUTPUT", code[reload - 1].address)
+    edges = {ins.address: (ins.end_address,) for ins in code}
+    with pytest.raises(ValueError, match="Rotation matrix control flow"):
+        native._rotation_matrix_body(decoded, set(), {}, {**edges, 1: (code[4].address,)})
+    native.generate(batch, tmp_path, entry, bodies, decoded=decoded, identity_ram=True)
+    asm = (tmp_path / "group.asm").read_text()
+    hot = asm.split(f"guest_{code[3].address:08X}:")[1].split(f"guest_{code[-2].address:08X}:")[0]
+    assert hot.count(" lea r10,[r15+rbp]") == 1
+    assert hot.count(" lea r11,[r15+rax]") == 2
+    assert " fld dword ptr [r11]" in hot and " fstp dword ptr [r11]" in hot
+    assert " fstp dword ptr [r10 - 4]" in hot and " fld dword ptr [r10 - 4]" in hot
+    # Two consecutive FMULs. Direct resumption on the second FMUL or its
+    # following store must preserve the entry image until that op succeeds.
+    observers = {code[6].address, code[7].address} if register_ops else set()
+    # Only the reload after the base change defers its address here.
+    observers.update(ins.address for ins in code[reload + 1:-2])
+    assert hot.count(" mov r8d,0\n") == 1
+    assert hot.count(" lea r9d,[rbp-04h]") == 1
+    assert hot.count(" mov r9d,eax") == 2
+    for ins in code[4:-2]:
+        marker = f" mov r8d,{native.imm(ins.address)}\n" if ins.address in observers else ""
+        assert (f"native_fp_resume_{ins.address:08X} LABEL BYTE\n"
+                f" lea r10,[r15+rbp]\n lea r11,[r15+rax]\n{marker} jmp guest_{ins.address:08X}") in asm
+    table = (tmp_path / "fault_sites.inc").read_text().splitlines()
+    marked = {int(line.split(", ")[3][:-1], 16) for line in table
+              if line.startswith("  {native_access_") and line.count(",") >= 9
+              and int(line.split(", ")[6]) & native._FAULT_MATRIX_BASES}
+    assert marked == {ins.address for ins in code[3:-2] if ins.mnemonic != "fmul"}
+    marked_resumes = {int(line.split(", ")[3][:-1], 16) for line in table
+                      if line.startswith(("  {native_access_", "  {native_fp_")) and line.count(",") >= 9
+                      and int(line.split(", ")[6]) & native._FAULT_MATRIX_RESUME}
+    assert marked_resumes == observers
+    # Both register operations must retain the reload's data pointer.
+    for ins in code[reload + 1:-2]:
+        at = ins.address - min(observers)
+        distance = ins.address - code[reload].address
+        assert f"  [{at}] = {{{distance}, -4, 1}}," in table
+
+
 def test_native_identity_push_commits_esp_only_after_guest_store(generator, tmp_path, monkeypatch):
     from tools.recomp.translator import FunctionTranslator
 
@@ -1576,9 +2067,43 @@ def test_native_identity_push_commits_esp_only_after_guest_store(generator, tmp_
     read = asm.index("native_stack_input_00011001 LABEL BYTE")
     write = asm.index("native_access_00011001 LABEL BYTE")
     assert read < write
+    assert " mov r11d,dword ptr [r15 + r12 + 4]" in asm[read:write]
     for name in ("resume_sites.inc", "fault_sites.inc", "fp_sites.inc"):
         assert (ordinary / name).read_bytes() == (direct / name).read_bytes()
     assert " mov DWORD PTR [r15+r10],r12d\n mov r12d,r10d" in (ordinary / "group.asm").read_text()
+
+
+def test_native_stack_inputs_and_indirect_targets_use_the_mapped_operand(generator, tmp_path, monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    root, leaf = 0x11000, 0x11040
+    # PUSH [EBP+8], PUSH [abs], CALL [EAX+4], CALL [abs], ADD ESP,8, RET.
+    raw = bytes.fromhex("ff7508 ff35f0895400 ff5004 ff15c80d3800 83c408 c3")
+    image = raw.ljust(leaf - root, b"\x90") + b"\xc3"
+    rows = {pc: {"address": pc, "name": f"sub_{pc:08X}", "start": hex(pc), "end": end, "edits": []}
+            for pc, end in ((root, root + len(raw)), (leaf, leaf + 1))}
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text", root, len(image), 0, len(image), True)])
+    translator = FunctionTranslator(image, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=rows, translator=translator)
+    native = generator.native_x64_group
+    decoded = native.discover(batch, rows.keys(), rows, runtime_dispatch=True)
+    bodies = {pc: translator.translate_function(pc, row) for pc, row in rows.items()}
+    ordinary, direct = tmp_path / "ordinary", tmp_path / "direct"
+    for directory in (ordinary, direct):
+        directory.mkdir()
+        native.generate(batch, directory, rows.keys(), bodies, decoded=decoded, runtime_dispatch=True,
+                        runtime_entries={leaf}, identity_ram=directory == direct)
+    asm = (direct / "group.asm").read_text()
+    for pc, source, address in ((root, "stack_input", "r15 + rbp + 8"),
+                                (root + 3, "stack_input", "05489f0h"),
+                                (root + 9, "call_target", "r15 + rax + 4"),
+                                (root + 12, "call_target", "0380dc8h")):
+        read = asm.index(f"native_{source}_{pc:08X} LABEL BYTE\n mov r11d,dword ptr [{address}]")
+        write = asm.index(f"native_access_{pc:08X} LABEL BYTE")
+        assert read < write
+    for name in ("resume_sites.inc", "fault_sites.inc", "fp_sites.inc"):
+        assert (ordinary / name).read_bytes() == (direct / name).read_bytes()
 
 
 def test_native_x87_folds_displacement_before_publishing_fdp(generator, tmp_path, monkeypatch):
@@ -2159,6 +2684,30 @@ def test_indirect_argument_capture_preserves_x87_stack_arguments(generator):
         delta(source.replace("    PUSH32(esp, ecx);\n", ""), rows, rows.keys(), 0x1008, 0x100A)
 
 
+def test_indirect_argument_capture_counts_the_reserved_float_slots(generator):
+    from tools.recomp.disasm import Disassembler
+    from tools.recomp.translator import FunctionTranslator
+
+    start = 0x1000
+    code = bytes.fromhex(
+        "50 ff7520 ff751c 83ec10 db4518 d95c240c db4514 d95c2408 "
+        "db4510 d95c2404 db45f4 d91c24 89d9 b88b111500 ffd0 c3"
+    )
+    end = start + len(code)
+    rows = {start: {"start": hex(start), "end": end, "name": "sub_00001000"}}
+    translator = FunctionTranslator(code, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    instructions = Disassembler().disassemble_function(code, start, end)
+    by_pc = {ins.address: (ins, None) for ins in instructions}
+    call = instructions[-2]
+    translator._recovered_cfg[start] = {"instructions": instructions, "end": end, "jump_tables": {}}
+    body = translator.translate_function(start, rows[start])
+    delta = generator.native_x64_group._argument_sp_delta
+    assert delta(body, by_pc, by_pc.keys(), call.address, call.end_address) == 32
+    with pytest.raises(ValueError, match="argument setup changed"):
+        delta(body.replace("esp = esp - 0x10;", "esp = esp - 0x14;"),
+              by_pc, by_pc.keys(), call.address, call.end_address)
+
+
 def test_indirect_argument_capture_keeps_exception_head_and_unsigned_store(generator):
     from tools.recomp.disasm import Disassembler
     from tools.recomp.lifter import Lifter
@@ -2245,6 +2794,8 @@ def test_cpp_detached_indirect_call_preserves_legacy_parent_fields(generator, mo
     address_slots = re.findall(r'"_cont_esp_00001010", offsetof\(NativeGroupActivation, locals\[(\d+)\]\)',
                                metadata)
     assert len(target_slots) == len(address_slots) == 2
+    # The live binding reserves zero for an absent slot, including on shared entries.
+    assert all(0 < int(slot) <= 0xffff for slot in (*target_slots, *address_slots))
     assert target_slots[0] == address_slots[0]
     assert target_slots[1] != address_slots[1]
     assert "{0x1000u, 0x0u, 0x1010u," not in metadata
@@ -2524,6 +3075,9 @@ def test_shared_indirect_call_retains_each_owners_argument_boundary(generator, m
     asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
     assert "argument_boundary_0000100A_delta_4:\n lea r10d,[r12+4]" in asm
     assert "argument_boundary_0000100A_delta_8:\n lea r10d,[r12+8]" in asm
+    assert asm.count(" mov r13,QWORD PTR [g_icall_count]") == 1
+    assert asm.count(" inc QWORD PTR [g_icall_count]") == 1
+    assert " inc DWORD PTR [g_icall_" not in asm
 
 
 def test_native_inline_table_requires_all_pointer_slots_for_saved_tail_proof(generator):
@@ -2714,14 +3268,18 @@ def test_native_pose_reads_memory_before_staging_the_windows_comparison(generato
     assert convert.index(" call smt9_native_pose_extend") < convert.index(" ldmxcsr [rsp+176]")
 
 
-@pytest.mark.parametrize("operation,adjacent_status", [(1, True), (2, True), (2, False)])
+@pytest.mark.parametrize("operation,adjacent_status,following", [
+    (1, True, ""), (2, True, ""), (2, False, ""),
+    (1, True, "f6c444"), (2, True, "f6c405"), (2, False, "f6c405"),
+    (1, True, "0f92c1 f6c444"), (2, True, "f6c301"),
+])
 def test_native_pose_environment_sharing_preserves_an_independent_resume(
-        generator, monkeypatch, tmp_path, operation, adjacent_status):
+        generator, monkeypatch, tmp_path, operation, adjacent_status, following):
     from tools.recomp.translator import FunctionTranslator
 
     start, comparison = 0x1000, 0x1004
     gap = "" if adjacent_status else "90 "
-    raw = bytes.fromhex("d9442408 d85c240c " + gap + "dfe0 c3")
+    raw = bytes.fromhex("d9442408 d85c240c " + gap + "dfe0 " + following + " c3")
     status_pc = "00001008" if adjacent_status else "00001009"
     metadata = {start: {"address": start, "end": start + len(raw), "edits": []}}
     monkeypatch.setattr(generator.config, "_SECTIONS", [
@@ -2747,21 +3305,31 @@ def test_native_pose_environment_sharing_preserves_an_independent_resume(
     reuses_status = operation == 2 and adjacent_status
     restore = native._restore_arithmetic_flags("r11w", ax_overwritten=True) if reuses_status else (
         native._restore_arithmetic_flags("r11d", "r10"))
-    assert right.count("\n".join(restore)) == (2 if operation == 1 else 1)
-    assert " fldenv [rsp+520]\n" + "\n".join(restore) in right
+    if adjacent_status and following.startswith("f6c4"):
+        low_flags = " mov ax,r11w\n ror ax,8\n sahf"
+        assert right.count(low_flags) == (2 if operation == 1 else 1)
+        assert " add al,078h" not in right
+        assert " test ah," in code.split(f"guest_{status_pc}:", 1)[1]
+    else:
+        assert right.count("\n".join(restore)) == (2 if operation == 1 else 1)
+        assert " fldenv [rsp+520]\n" + "\n".join(restore) in right
     assert " pushfq\n" not in right
     resume = ("native_fp_resume_00001004 LABEL BYTE\n"
               "PUBLIC native_fp_00001004\nnative_fp_00001004 LABEL BYTE\n"
               " fwait\n fnstenv [rsp+520]\n pushfq\n pop r11\n")
     if operation == 1:
         assert resume + " mov BYTE PTR [rsp+548],0\n jmp native_pose_operand_00001004" in code
-        assert left.index("native_access_00001000 LABEL BYTE") < left.index(" fnstsw WORD PTR [rsp+550]")
-        assert " fld DWORD PTR [rsp+552]\n mov BYTE PTR [rsp+548],2" in left
+        assert left.index("native_access_00001000 LABEL BYTE") < left.index(" mov DWORD PTR [rsp+580],r13d")
+        assert " mov DWORD PTR [rsp+580],r13d\n mov BYTE PTR [rsp+548],2" in left
+        assert " fnstsw " not in left and " fld DWORD PTR " not in left
         assert " mov BYTE PTR [rsp+548],1\nnative_pose_finished_00001000:" in left
         hardware = right.split("native_pose_hardware_00001004:", 1)[1].split(
             "native_pose_special_operand_00001004:", 1)[0]
-        assert " fcomp DWORD PTR [rsp+552]" in hardware
-        assert all(op not in hardware for op in ("call", "fnstenv", "fldenv"))
+        push_left = " ffree st(7)\n fld DWORD PTR [rsp+580]\n"
+        assert " mov DWORD PTR [rsp+552],r13d\n" + push_left + " fcomp DWORD PTR [rsp+552]" in hardware
+        assert all(op not in hardware for op in ("call", "fnstsw", "fnstenv", "fldenv"))
+        special = right.split("native_pose_special_operand_00001004:", 1)[1]
+        assert special.startswith("\n fnstsw WORD PTR [rsp+550]\n" + push_left + " fnstenv [rsp+520]")
         assert right.index("native_access_00001004 LABEL BYTE") < right.index(" cmp BYTE PTR [rsp+548],2")
         staged = right.split("\nnative_pose_staged_00001004:", 1)[1]
         controlled = staged.index("\nnative_pose_compare_controlled_00001004:")
@@ -2832,8 +3400,9 @@ def test_native_pose_slot_reuse_preserves_load_and_compare_fault_sites(generator
     faults = (tmp_path / "fault_sites.inc").read_text(encoding="utf-8")
     hardware_load = code.split(f"native_pose_hardware_{sites[0]:08X}:", 1)[1].split(
         f"native_pose_staged_{sites[0]:08X}:", 1)[0]
-    assert " mov DWORD PTR [rsp+580],r13d\n ffree st(7)\n fld DWORD PTR [rsp+580]" in hardware_load
-    assert "[rsp+552]" not in hardware_load
+    assert "NATIVE_GROUP_POSE_SLOT_AT = 580," in faults
+    assert " mov DWORD PTR [rsp+580],r13d\n mov BYTE PTR [rsp+548],2" in hardware_load
+    assert all(op not in hardware_load for op in ("[rsp+552]", "fnstsw", "ffree", "fld "))
     for left, right in zip(sites[2::2], sites[3::2]):
         load = code.split(f"guest_{left:08X}:", 1)[1].split(f"guest_{right:08X}:", 1)[0]
         assert load.index(f"native_access_{left:08X} LABEL BYTE") < load.index(" cmp DWORD PTR [rsp+580],r13d")
@@ -2842,7 +3411,11 @@ def test_native_pose_slot_reuse_preserves_load_and_compare_fault_sites(generator
         compare = code.split(f"guest_{right:08X}:", 1)[1].split(f"guest_{right+4:08X}:", 1)[0]
         assert compare.index(f"native_access_{right:08X} LABEL BYTE") < compare.index(" cmp BYTE PTR [rsp+548],3")
         hot, staged = compare.split(f"native_pose_staged_{right:08X}:")
-        assert " fnstsw ax" in hot and " fldenv " not in hot
+        assert " mov r13w,ax\n" in hot and " fnstsw ax" not in hot and " fldenv " not in hot
+        status = right + 4
+        assert f"guest_{status:08X}: ; fnstsw ax\n mov ax,r13w\n" in code
+        assert (f"native_fp_resume_{status:08X} LABEL BYTE\n fnstsw ax\n"
+                f" jmp after_pose_status_{status:08X}\n") in code
         assert " fldenv [rsp+520]" in staged
         resume = code.split(f"native_fp_resume_{right:08X} LABEL BYTE", 1)[1].split(f" jmp guest_{right:08X}", 1)[0]
         assert " fnstenv [rsp+520]" in resume and " mov BYTE PTR [rsp+548],0" in resume
@@ -2850,29 +3423,57 @@ def test_native_pose_slot_reuse_preserves_load_and_compare_fault_sites(generator
         assert row.split(", ")[6] == "35"
 
 
+_POLL_CAPTURE = " mov r10,rax\n seto al\n lahf\n movzx r11d,ax\n mov rax,r10"
+
+
 def test_native_waiter_poll_publishes_only_an_eligible_handoff(generator):
     native = generator.native_x64_group
     stages, offsets = native._scan_abi()
     poll = native._poll_lines(0x1692A, 0x16920, "probe", lambda pc: "", stages, offsets)
+    assert poll[1:6] == _POLL_CAPTURE.splitlines()
     start = poll.index("waiters_probe:")
     assert poll[start + 1:start + 6] == [
-        " call native_scan_waiter_eligible", " test r10d,r10d", " jz resume_poll_full_probe",
+        " call native_scan_waiter_eligible", " test r10d,r10d", " jz resume_poll_probe",
         f" mov r13d,{stages['HANDOFF_READY']}", " jmp no_observation_probe",
     ]
     resume = poll.index("resume_poll_probe:")
     full = poll.index("resume_poll_full_probe:")
     assert poll[resume + 1:full] == [
         " test r11,r11", " js resume_poll_full_probe", " mov r13,rax", " mov eax,r11d",
-        " ror ax,8", " and al,8", " add al,078h", " sahf", " mov rax,r13", " jmp guest_00016920",
+        " add al,07Fh", " sahf", " mov rax,r13", " jmp guest_00016920",
     ]
     assert poll[full + 1:full + 5] == [
         f" btr r11,{native._POLL_FULL_FLAGS_BIT}", " push r11", " popfq", " jmp guest_00016920",
     ]
-    quiet = native._poll_lines(0x1692A, 0x16920, "probe", lambda pc: "", stages, offsets, flags_dead=True)
+    quiet = native._poll_lines(0x1692A, 0x16920, "probe", lambda pc: "", stages, offsets,
+                               flags_dead=True, waiter_clock=656)
     quiet_full = quiet.index("resume_poll_full_probe:")
-    assert quiet[:resume + 3] == poll[:resume + 3]
-    assert quiet[resume + 3:quiet_full] == [" jmp guest_00016920"]
-    assert quiet[quiet_full:] == poll[full:]
+    quiet_resume = quiet.index("resume_poll_probe:")
+    assert quiet[:quiet_resume + 2] == poll[:resume + 2]
+    assert quiet[quiet_resume + 2:quiet_full] == [" jns guest_00016920"]
+    assert quiet[quiet_full:quiet_full + 5] == poll[full:full + 5]
+    assert quiet[quiet.index("service_probe:"):] == poll[poll.index("service_probe:"):]
+    assert " call native_scan_gpu_post" not in quiet
+    assert " call native_scan_waiter_eligible" not in quiet
+    post = quiet.index(" jnz thread_scan_probe")
+    assert quiet[post + 1:post + 4] == [
+        " call native_scan_expand_flags", f" bts r11,{native._POLL_FULL_FLAGS_BIT}", " call native_scan_gpu_publish",
+    ]
+    clock = quiet.index("waiters_probe:")
+    assert quiet[clock + 1] == " smt9_waiter_clock_identity r14+656,r10,r13d,refresh_probe"
+    assert quiet[quiet.index("live_probe:") - 1] == " je resume_poll_probe"
+    assert " call native_scan_waiter_live" in quiet and " call native_scan_waiter_refresh" in quiet
+    assert poll[poll.index("service_probe:") + 1] == " call native_scan_expand_flags"
+    marker = f" bts r11,{native._POLL_FULL_FLAGS_BIT}"
+    marked = native._waiter_thunk(656)
+    assert marked[:6] == ["native_scan_expand_flags PROC", " test r11b,2", " jnz native_scan_flags_ready",
+                          " push rax", " mov eax,r11d", " add al,07Fh"]
+    assert marked[6:13] == [" sahf", " pop rax", " pushfq", " pop r11", "native_scan_flags_ready:",
+                            " ret", "native_scan_expand_flags ENDP"]
+    assert marker not in marked[:marked.index("native_scan_waiter_live::")]
+    assert marked.count(marker) == 2
+    for edge in (" jmp native_scan_waiter_live_gate", " call native_scan_waiter_read_clock"):
+        assert marked[marked.index(edge) - 1] == marker
     thunk = native._device_thunk(
         "probe", "smt9_scan_waiter_eligible", [], return_register="eax",
         guest_sse_only=True, fp_optional=True,
@@ -2896,7 +3497,7 @@ def test_native_gpu_poll_keeps_worker_requests_in_the_common_scan(generator):
     ]
     start = poll.index("gpu_probe:")
     assert poll[start + 1:start + 10] == [
-        " call native_scan_gpu_post", " test r10d,r10d", " jz gpu_sync_probe", " jns thread_scan_probe",
+        " call native_scan_gpu_post", " test r10d,r10d", " jg thread_scan_probe", " jz gpu_sync_probe",
         " call native_scan_gpu_wake", " jmp thread_scan_probe", "gpu_sync_probe:",
         f" mov r13d,{stages['GPU_SYNCHRONOUS']}", " jmp no_observation_probe",
     ]
@@ -2913,7 +3514,8 @@ def test_native_gpu_poll_keeps_worker_requests_in_the_common_scan(generator):
     ]
     assert leaf[9:] == [
         " ret", "native_scan_gpu_sync:", " xor r10d,r10d", " ret",
-        "native_scan_gpu_post_publish:", f" bts r11,{native._POLL_FULL_FLAGS_BIT}", " jmp native_scan_gpu_publish",
+        "native_scan_gpu_post_publish:", *native._expand_poll_flags("native_scan_gpu_post_ready"),
+        f" bts r11,{native._POLL_FULL_FLAGS_BIT}", " jmp native_scan_gpu_publish",
     ]
     assert not any("rsp" in line or "call " in line for line in leaf)
     assert not any(line.lstrip().startswith(
@@ -2933,26 +3535,39 @@ def test_native_gpu_poll_keeps_worker_requests_in_the_common_scan(generator):
     assert [line for line in thunk if line in steps] == steps
 
 
-@pytest.mark.parametrize(("origin", "target"), ((0x2F6E19, 0x2F6E00), (0x2F6F3B, 0x2F6F33)))
-def test_native_gpu_ring_poll_enters_thread_scan_when_progress_is_queued(generator, origin, target):
+@pytest.mark.parametrize(("origin", "target"), (
+    (0x2F6E19, 0x2F6E00), (0x2F6F3B, 0x2F6F33),
+    (0x1857A, 0x18557), (0x239D13, 0x239D0E), (0x241606, 0x240ADA),
+    (0x2F0FD6, 0x2F0F60), (0x2FFD4F, 0x2FFD40),
+))
+def test_native_gpu_poll_enters_thread_scan_when_progress_is_queued(generator, origin, target):
     native = generator.native_x64_group
     stages, offsets = native._scan_abi()
-    poll = native._poll_lines(origin, target, "ring", lambda pc: "", stages, offsets)
+    poll = native._poll_lines(origin, target, "ring", lambda pc: "", stages, offsets, waiter_clock=656)
     assert " call native_scan_gpu_post" not in poll
     start = poll.index("gpu_ring:")
-    assert poll[start + 1:start + 13] == [
+    assert poll[start + 1:start + 14] == [
         " mov r10,[g_nv2a]", " test r10,r10", " jz gpu_sync_ring",
         f" cmp QWORD PTR [r10+{native.imm(0x8510)}],0", " je gpu_sync_ring",
         f" test BYTE PTR [r10+{native.imm(0x8528)}],{native.imm(4)}", " jnz thread_scan_ring",
-        f" bts r11,{native._POLL_FULL_FLAGS_BIT}", " call native_scan_gpu_publish",
-        " test r10d,r10d", " jz gpu_sync_ring", " jns thread_scan_ring",
+        " call native_scan_expand_flags", f" bts r11,{native._POLL_FULL_FLAGS_BIT}", " call native_scan_gpu_publish",
+        " test r10d,r10d", " jg thread_scan_ring", " jz gpu_sync_ring",
     ]
     thread = poll.index("thread_scan_ring:")
     assert poll[thread + 1].startswith(" smt9_scan_pending r13,")
     assert " call native_scan_gpu_wake" in poll
 
-    compare = " cmp ecx, edi" if origin == 0x2F6E19 else " cmp eax, edi"
-    observed = native._poll_lines(origin, target, "ring", lambda pc: "", stages, offsets, flags_compare=compare)
+
+@pytest.mark.parametrize(("origin", "target", "compare"), (
+    (0x2F6E19, 0x2F6E00, " cmp ecx, edi"),
+    (0x2F6F3B, 0x2F6F33, " cmp eax, edi"),
+))
+def test_native_gpu_ring_poll_can_restore_original_compare(generator, origin, target, compare):
+    native = generator.native_x64_group
+    stages, offsets = native._scan_abi()
+
+    observed = native._poll_lines(origin, target, "ring", lambda pc: "", stages, offsets,
+                                  flags_compare=compare, waiter_clock=656)
     assert observed[1] == " xor r11d,r11d"
     assert observed[observed.index("resume_poll_ring:") + 3] == compare
     for edge in ("gpu_wake", "apc", "waiter", "service"):
@@ -2963,6 +3578,7 @@ def test_native_gpu_ring_poll_enters_thread_scan_when_progress_is_queued(generat
         ]
     other = native._poll_lines(origin, target, "ring", lambda pc: "", stages, offsets, flags_compare=" cmp edx, edi")
     assert other[1:3] == [" pushfq", " pop r11"]
+    assert other[other.index(" call native_scan_waiter_eligible") + 2] == " jz resume_poll_ring"
 
 
 @pytest.mark.parametrize(("origin", "target", "compare"), (
@@ -2970,21 +3586,627 @@ def test_native_gpu_ring_poll_enters_thread_scan_when_progress_is_queued(generat
     (0x2F6F3B, 0x2F6F33, " cmp eax, edi"),
     (0x2FCBAC, 0x2FCB80, " cmp edx, 010h"),
     (0x2FCC06, 0x2FCBC0, " cmp edi, 041760h"),
+    (0x2FB236, 0x2FB1D0, " cmp esi, 030bd20h"),
 ))
 def test_native_gpu_plain_publication_keeps_the_deferred_comparison(generator, origin, target, compare):
     native = generator.native_x64_group
     stages, offsets = native._scan_abi()
-    poll = native._poll_lines(origin, target, "probe", lambda pc: "", stages, offsets, flags_compare=compare)
+    poll = native._poll_lines(origin, target, "probe", lambda pc: "", stages, offsets,
+                              flags_compare=compare, waiter_clock=656)
+    resume = "resume_poll_full_probe" if origin == 0x2F6E19 else "resume_poll_probe"
+    # The resource loop has not been verified as read-only in this fixture.
+    if origin == 0x2F6E19:
+        assert poll[poll.index(" call native_scan_waiter_eligible") + 2] == f" jz {resume}"
+    else:
+        assert " smt9_waiter_clock_identity r14+656,r10,r13d,refresh_probe" in poll
+        assert " call native_scan_waiter_eligible" not in poll
+        assert f" je {resume}" in poll
     publish = poll.index(" call native_scan_gpu_publish")
     assert poll[publish - 1:publish + 4] == [
         " jnz thread_scan_probe", " call native_scan_gpu_publish",
-        " test r10d,r10d", " jz gpu_sync_probe", " jns thread_scan_probe",
+        " test r10d,r10d", " jg thread_scan_probe", " jz gpu_sync_probe",
     ]
     wake = poll.index(" call native_scan_gpu_wake")
     assert poll[wake - 4:wake + 1] == [
         " pushfq", " pop r11", "poll_flags_saved_gpu_wake_probe:",
         f" bts r11,{native._POLL_FULL_FLAGS_BIT}", " call native_scan_gpu_wake",
     ]
+
+
+
+def test_native_sound_scan_keeps_the_argument_until_an_observer(generator, tmp_path, monkeypatch):
+    from struct import pack
+    from tools.recomp.translator import FunctionTranslator
+
+    group = generator.native_x64_group
+    lookup = generator.sound_lookup
+    target = lookup.ADDRESS
+    recipe = json.loads((ROOT / "config/codegen.json").read_text())
+    roots = {int(pc, 16) for pc in recipe["native_entry_roots"]}
+    assert target in roots and target not in generator._native_direct_services(recipe, roots)
+
+    # Keep a recursive caller and a resident import, as in the title plan.
+    caller = target - 64
+    blob = bytes.fromhex("85e4 7505 e8f7ffffff d9e8 ddd8 ff1500300000 6a10")
+    blob += b"\xe8" + pack("<i", target - caller - len(blob) - 5) + b"\x59\xc3"
+    rows = {caller: {"address": caller, "start": hex(caller), "end": caller + len(blob),
+                     "edits": [], "name": f"sub_{caller:08X}"},
+            target: next(row for row in recipe["functions"] if row["address"] == target)}
+    raw = blob.ljust(target - caller, b"\x90") + bytes.fromhex(lookup.INSTRUCTIONS)
+    rows[target] = dict(rows[target], start=hex(target), end=caller + len(raw))
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", caller, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=rows, translator=translator)
+    imports = {0x3000: "KfLowerIrql"}
+    decoded = group.discover(batch, rows.keys(), rows, kernel_imports=imports)
+    bodies = {}
+    for pc in decoded:
+        lifted = generator._recipe_body(translator.translate_function(pc, rows[pc]), rows[pc])
+        bodies[pc] = generator.lower_exception_continuation(generator.apply_project_edits(lifted, rows[pc]))
+    group.generate(batch, tmp_path, rows.keys(), bodies, decoded=decoded, kernel_imports=imports)
+    asm = (tmp_path / "group.asm").read_text()
+    assert "publish_integer_sound" not in asm
+    scan = asm.split("native_access_001BE210 LABEL BYTE")[1].split("guest_001BE218:")[0]
+    assert scan.index("mov ecx,") < scan.index("mov r11d,[r15+r10]") < scan.index("cmp ecx,r11d")
+    repeat = scan.split(" jns guest_001BE20D")[0]
+    assert repeat.index("smt9_scan_prefix") < repeat.index("smt9_scan_waiters")
+    assert "pushfq" not in repeat and "call " not in repeat
+    assert " test r13,r13\n jns poll_001BE216\n" in scan
+    assert " smt9_scan_waiters sound_waiter\nsound_checked:\n test ecx,ecx\n" in scan
+    cached = asm.split("sound_waiter:\n", 1)[1].split("sound_live:", 1)[0]
+    clock = asm.split("native_scan_waiter_eligible PROC\n smt9_waiter_clock_identity ", 1)[1].split(",", 1)[0]
+    assert f" smt9_waiter_clock_identity {clock},r10,r13d,sound_refresh\n" in cached
+    assert f" smt9_waiter_compare_quantum {clock},r10,r13,milliseconds,sound_live\n" in cached
+    assert cached.endswith(" mov r13,-1\n je sound_checked\n")
+    assert "r11" not in cached and "pushfq" not in cached and " call " not in cached
+    for edge in ("live", "refresh"):
+        assert (f"sound_{edge}:\n mov DWORD PTR [r14+{group._SOUND_ARGUMENT_AT}],r11d\n"
+                f" cmp ecx,r11d\n pushfq\n pop r11\n jmp {edge}_001BE216\n") in asm
+    assert (f"waiter_result_001BE216:\n test r10d,r10d\n mov r13,[r14+{group._POLL_WINDOW_AT}]\n"
+            " jz resume_poll_001BE216\n") in asm
+    assert "and r11d,010h" in asm.split("sound_negative:")[1].split("guest_001BE20D:")[0]
+    table = (tmp_path / "fault_sites.inc").read_text()
+    assert "{native_sound_initial_argument, 0, 0, 0x1be212u," in table
+    for pc in (0x1BE210, 0x1BE212):
+        record = table.split(f"{{native_access_{pc:08X},")[1].split("}")[0]
+        assert int(record.split(",")[5]) & group._FAULT_RESOURCE_SCAN
+    with pytest.raises(ValueError, match="original body differs"):
+        group.generate(batch, tmp_path, rows.keys(), {**bodies, target: bodies[target] + "!"}, decoded=decoded,
+                       kernel_imports=imports)
+
+
+def test_native_sound_integer_resumes_preserve_side_exits(generator, tmp_path, monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    caller, target = 0x1B33EA, 0x1BE1FC
+    # The caller starts with FLD1. Each lookup compares the returned row
+    # before the next call, with four different destinations on early exit.
+    raw = bytes.fromhex(
+        "d9e8 6a33 e809ae0000 833800 59 0f840c010000 ffb3b0000000 "
+        "e8f4ad0000 8338ff 59 0f84f7000000 ffb3b0000000 "
+        "e8dfad0000 833810 59 7513 81fed4feffff 7e6b 8d86d4feffff 894570 eb60 ffb3b0000000 "
+        "e8bbad0000 833841 59 7510 81fe0cfeffff 7e47 8d860cfeffff ebda ffb3b0000000 "
+        "e89aad0000 833807 59 7510 81fe38ffffff 7e26 8d8638ffffff ebb9 ffb3b0000000 "
+        "e879ad0000 59 c3")
+    for pc in (0x1B3496, 0x1B3509):
+        raw = raw.ljust(pc - caller, b"\x90") + b"\xc3"
+    rows = {pc: {"address": pc, "start": hex(pc), "end": end, "edits": [], "name": f"sub_{pc:08X}"}
+            for pc, end in ((caller, caller + len(raw)), (target, target + 1))}
+    raw = raw.ljust(target - caller, b"\x90") + b"\xc3"
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text", caller, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=rows, translator=translator)
+    group = generator.native_x64_group
+    services = {target: rows[target]["name"]}
+    decoded = group.discover(batch, caller, rows, direct_services=services)
+    bodies = {pc: translator.translate_function(pc, rows[pc]) for pc in decoded}
+    group.generate(batch, tmp_path, caller, bodies, decoded=decoded, direct_services=services)
+    asm = (tmp_path / "group.asm").read_text()
+    assert asm.count(" je publish_integer_sound\n") == 5
+    header = (tmp_path / "resume_sites.inc").read_text()
+    assert f"#define NATIVE_GROUP_SOUND_TARGET {target:#x}u" in header
+    assert asm.count(" je sound_escape_001B3509\n") == 2
+    for pc in (0x1B3423, 0x1B3447, 0x1B3468):
+        assert f" jmp sound_escape_{pc:08X}\n" in asm
+    escape = asm.split("sound_load_sse:\n")[1].split("sound_live_sse:\n")[0]
+    assert "ldmxcsr" in escape and escape.count(" movdqa xmm") == 8
+    publish, resume = asm.split("publish_integer_sound:\n")[1].split("PUBLIC native_x87_exception_exit")[0].split(
+        " call smt9_native_continue_sound\n")
+    assert "mxcsr" not in publish and "xmm" not in publish
+    writes = [line for line in publish.splitlines() if line.startswith(" mov [r10+")]
+    assert writes == [" mov [r10+4],ecx", " mov [r10+12],r12d"]
+    assert " mov [r14+36],ebp" not in publish and "[r14+28]" not in publish
+    assert publish.index(" pop rdx") < publish.index(" je sound_service_exit")
+    assert "sound_service_exit:\n mov [r14+40],r8d\n mov [r14+28],edx\n jmp leave_host" in resume
+    full = asm.split("publish_stacked_flags:\n", 1)[1].split(" pop rax", 1)[0]
+    assert full.count(" mov [r10+") == 7 and " mov [r14+36],ebp" in full
+    assert " je sound_service_exit\n mov QWORD PTR [r14+56],0" in publish
+    assert " je save_host_fp" in resume and " stmxcsr [rsp+24]" in resume
+    assert " mov r15,rax\n mov [r14+56],rsp" in resume
+    short, final = resume.split("sound_bind:\n")
+    assert f" cmp DWORD PTR [r14+40],{group.imm(0x1B3483)}\n je sound_bind" in short
+    assert " cmp DWORD PTR [r10+160],0\n je sound_bind" in short
+    assert short.endswith(" jmp enter_sound_cmp\n")
+    assert "stmxcsr" not in short and "WORD PTR [rsp]" not in short
+    # The escape keeps PUSHFQ on the stack until the host header is complete.
+    header_save = (f" mov r10,[rsp+{group._HOST_X87_SOURCE_AT + 8}]\n"
+                   " mov r10w,WORD PTR [r10]\n mov WORD PTR [rsp+8],r10w\n stmxcsr [rsp+32]\n")
+    assert escape.index(" jne sound_live_sse") < escape.index(header_save) < escape.index(" pop r11")
+    parked = asm.split("enter_sound_cmp:\n", 1)[1].split("invalid_entry:", 1)[0]
+    assert parked.startswith(f" mov DWORD PTR [r14+44],{group._SOUND_SSE_IN_FRAME}\n")
+    assert "\n".join(group._ENTER_FP_IDENTITY) in parked
+    assert parked.endswith(" jmp enter_gprs\n") and "sahf" not in parked
+    ordinary = asm.split("enter_registers:\n", 1)[1].split("enter_gprs:\n", 1)[0]
+    assert "sahf" in ordinary
+    assert " call " not in short
+    assert final.startswith(f" call smt9_scan_rebind_thread_window\n mov [r14+{group._POLL_WINDOW_AT}],rax\n")
+    assert final.index(" je save_host_fp") < final.index(" stmxcsr") < final.index(" jmp enter_guest")
+    assert (f" pop r11\n call native_sound_rebind\n mov [r14+{group._POLL_WINDOW_AT}],r10\n"
+            " push r11\n") in escape
+    assert escape.index(" jne sound_live_sse") < escape.index(" call native_sound_rebind") < escape.index(" ldmxcsr")
+    assert "ldmxcsr" not in resume and "xmm" not in resume
+    assert f" mov DWORD PTR [r14+44],{group._SERVICE_EXIT}" in publish
+    calls = [0x1B33EE, 0x1B3403, 0x1B3418, 0x1B343C, 0x1B345D, 0x1B347E]
+    origins = {b: a + 5 for a, b in zip(calls, calls[1:])}
+    for index, call in enumerate(calls[1:], 1):
+        site, full_exit = asm.split(f"guest_{call:08X}:")[1].split(" je publish_integer_sound\n", 1)
+        assert f" mov r8d,{group.imm(index)}\n lea r13,guest_{call + 5:08X}\n pushfq" in site
+        assert full_exit.startswith(" mov [r14+40],r8d\n")
+    native = {i.address: (i,) for i in decoded[caller]}
+    assert group._sound_integer_returns(native, origins, set(calls), []) == origins
+    for pc in origins.values():
+        assert asm.split(f"native_access_{pc:08X} LABEL BYTE\n", 1)[1].startswith(" cmp dword ptr [r15 + rax],")
+    assert not group._sound_integer_returns(native, origins, set(calls), [(caller, 0x1B3408, "ESP", "", "")])
+    assert not group._sound_integer_returns(native, {}, set(calls), [])
+    native[0x1B3408] = (SimpleNamespace(bytes_hex="8338fe"),)
+    assert not group._sound_integer_returns(native, origins, set(calls), [])
+
+
+def _assert_cached_waiter(asm, label, comparison, rebind="", scratch=None):
+    # Use the same clock as the shared scheduler, including groups with a
+    # different frame size. Both actual host exits need the original flags.
+    clock = asm.split("native_scan_waiter_eligible PROC\n smt9_waiter_clock_identity ", 1)[1].split(",", 1)[0]
+    waiter = asm.split(f"\nwaiters_{label}:\n", 1)[1].split(f"\nentry_{label}:", 1)[0]
+    cached, slow = waiter.split(f"\nlive_{label}:\n", 1)
+    save = f" mov [rsp+{scratch}],r13\n" if rebind else ""
+    restore = f" mov r13,[rsp+{scratch}]\n" if rebind else ""
+    assert cached.startswith(f"{save} smt9_waiter_clock_identity {clock},r10,r13d,refresh_{label}\n")
+    assert f" smt9_waiter_compare_quantum {clock},r10,r13,milliseconds,live_{label}\n" in cached
+    assert cached.endswith(f"\n{restore} je resume_poll_{label}")
+    assert "pushfq" not in cached and " call " not in cached
+    for edge, call in (("waiter", "live"), ("refresh", "refresh")):
+        saved = f"poll_flags_saved_{edge}_{label}"
+        assert (f" test r11,r11\n jnz {saved}\n {comparison}\n pushfq\n pop r11\n"
+                f"{saved}:\n call native_scan_waiter_{call}\n") in slow
+    assert f"waiter_result_{label}:\n test r10d,r10d\n{rebind} jz resume_poll_{label}\n" in slow
+
+
+def _render_poll_loop(generator, tmp_path, monkeypatch, start, body):
+    from tools.recomp.translator import FunctionTranslator
+
+    group = generator.native_x64_group
+    row = {"address": start, "name": f"sub_{start:08X}", "start": hex(start),
+           "end": start + len(body), "edits": []}
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text", start, len(body), 0, len(body), True)])
+    rows = {start: row}
+    translator = FunctionTranslator(body, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=rows, translator=translator)
+    group.generate(batch, tmp_path, start, {start: translator.translate_function(start, row)}, identity_ram=True)
+    return (tmp_path / "group.asm").read_text()
+
+
+@pytest.mark.parametrize(("prefix", "direct"), (("01c1", True), ("11c1", False)))
+def test_native_poll_only_repeats_directly_when_incoming_flags_are_dead(generator, tmp_path, monkeypatch, prefix, direct):
+    # ADD overwrites the flags. ADC consumes the incoming carry.
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, 0x10000, bytes.fromhex(prefix + "4a75fbc3"))
+    resume = asm.split("resume_poll_00010003:\n", 1)[1].split("resume_poll_full_00010003:", 1)[0]
+    assert (" jns guest_00010000\n" in resume) == direct
+    assert (" sahf\n" in resume) != direct
+    assert "resume_poll_full_00010003:\n btr r11,63\n push r11\n popfq\n jmp guest_00010000\n" in asm
+
+
+@pytest.mark.parametrize(("skip", "address", "paired"), (
+    ("7429", "8d34b5d8c23000", True),
+    ("740f", "8d34b5d8c23000", False),  # JE directly to LEA, preserving ZF
+    ("7429", "8d04b5d8c23000", False),  # LEA writes the tested register
+))
+def test_graphics_table_test_order(generator, tmp_path, monkeypatch, skip, address, paired):
+    loop = bytes.fromhex(
+        "0fb6042b8b542410c1e00403d0837a1c02" + skip + "8b42148d34408b04b5e0c2300085c0" + address +
+        "74118b4004034218034604893989410483c10883c7044381ff6017040072b8c3")
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, 0x2FCBC0, loop)
+    region = asm.split("native_access_002FCBD9 LABEL BYTE\n", 1)[1].split("guest_002FCBEB:", 1)[0]
+    ops = [line for line in region.splitlines() if line.startswith(" ")]
+    assert len(ops) == 4 and ops[0] == " mov eax, dword ptr [r15+r10]" and ops[-1] == " je guest_002FCBFC"
+    assert ops[1 if paired else 2].startswith(" lea ")
+    assert ops[2 if paired else 1] == " test eax, eax"
+    assert " jb poll_002FCC06\n" in asm
+
+
+@pytest.mark.parametrize(("loop", "retest"), (
+    ("8a104084d275f9", True),
+    ("8a104084c075f9", False),  # TEST AL,AL instead of DL
+    ("74034084d275f9", False),  # Jump directly to the branch
+))
+def test_native_poll_string_byte_flags(generator, tmp_path, monkeypatch, loop, retest):
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, 0x239D0E, bytes.fromhex(loop + "c3"))
+    resume = asm.split("resume_poll_00239D13:\n", 1)[1].split("resume_poll_full_00239D13:", 1)[0]
+    capture = " xor r11d,r11d" if retest else _POLL_CAPTURE
+    assert f"poll_00239D13:\n{capture}\n" in asm
+    assert " js resume_poll_full_00239D13\n" in resume
+    assert (" test dl, dl\n jmp repeat_00239D13" in resume) == retest
+    assert ("observe_00239D13:" in asm) == retest
+    group = generator.native_x64_group
+    sites = (tmp_path / "fault_sites.inc").read_text().splitlines()
+    marked = [line for line in sites if f", {group._FAULT_RESOURCE_SCAN}, " in line]
+    if retest:
+        assert len(marked) == 1 and "native_access_00239D0E," in marked[0]
+        assert any("NATIVE_GROUP_BYTE_TEST_PC = 0x239d13u," in line for line in sites)
+        flags = group._FAULT_SAVED_FLAGS | group._FAULT_POLL_FLAGS
+        for read in ("thread", "pending", "apc_enable"):
+            assert any(f"native_sched_{read}_00239D13," in line and "0x239d13u," in line
+                       and f", {flags}, " in line for line in sites)
+        for edge in ("apc", "gpu_wake", "waiter", "refresh", "service"):
+            saved = f"poll_flags_saved_{edge}_00239D13"
+            assert f" test r11,r11\n jnz {saved}\n test dl, dl\n pushfq\n pop r11\n{saved}:" in asm
+        assert " popfq\n jmp guest_00239D0E" in asm
+    else:
+        assert not marked
+    assert (" sahf" in resume) != retest
+
+
+@pytest.mark.parametrize(("initial", "test", "defer"), (
+    ("eb2a", "6685c0", True),
+    ("eb2d", "6685c0", False),  # Also jumps directly to JGE
+    ("eb2a", "6685d2", False),  # TEST DX,DX
+))
+def test_native_poll_word_search_flags(generator, tmp_path, monkeypatch, initial, test, defer):
+    # IDIV and the x87 compare both allow independent recovery at the branch.
+    body = bytes.fromhex("f7fb" + initial + "0fbfc03bc6751d668b8704010000663b41027510"
+                         "d987a0000000d85904dfe0f6c401740d83c110668b01" + test + "7dd1c390c3")
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, 0x15F8B1, body)
+    assert ("poll_0015F8E2:\n xor r11d,r11d\npoll_bound_0015F8E2:" in asm) == defer
+    assert (f"poll_0015F8E2:\n{_POLL_CAPTURE}" in asm) != defer
+    if not defer:
+        assert "service_0015F8E2:\n call native_scan_expand_flags" in asm
+    if defer:
+        assert "015F8E2h,native_fp_resume_0015F8E2-guest_entry_table" in asm
+        assert ("native_fp_resume_0015F8E2 LABEL BYTE\n jl guest_0015F8E4\n pushfq\n pop r11\n"
+                " bts r11,63\n jmp poll_bound_0015F8E2") in asm
+        for edge in ("apc", "gpu_wake", "refresh", "waiter", "service"):
+            saved = f"poll_flags_saved_{edge}_0015F8E2"
+            assert f" test r11,r11\n jnz {saved}\n test ax, ax\n pushfq\n pop r11\n{saved}:" in asm
+        sites = (tmp_path / "fault_sites.inc").read_text()
+        assert "NATIVE_GROUP_WORD_TEST_PC = 0x15f8e2u," in sites
+        assert "0x15f8e2u, native_fp_resume_0015F8E2}" in sites
+
+
+@pytest.mark.parametrize(("start", "loop", "reg"), (
+    (0x2EAF38, "890883c0044a75f8", "rdx"),
+    (0x2F0D30, "c7020200000083c2104e75f4", "rsi"),
+    (0x2FFD40, "892f896f24896f48896f6c83c7044875ef", "rax"),
+    # Another predecessor, a different register or an independent x87 entry
+    # can break the link between DEC and the flags at the branch.
+    (0x2EAF38, "740483c0044a75f8", None),
+    (0x2EAF38, "890883c0044875f8", None),
+    (0x2EAF38, "db00ddd8904a75f8", None),
+))
+def test_native_poll_counter_flags(generator, tmp_path, monkeypatch, start, loop, reg):
+    body = bytes.fromhex(loop + "c3")
+    label = f"{start + len(body) - 3:08X}"
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, start, body)
+    resume = asm.split(f"resume_poll_{label}:\n", 1)[1].split(f"resume_poll_full_{label}:", 1)[0]
+    capture = " mov r11d,0\n setc r11b" if reg else _POLL_CAPTURE
+    assert f"poll_{label}:\n{capture}\n" in asm
+    assert (" call native_scan_waiter_eligible\n" in asm) == (reg is None)
+    bit = generator.native_x64_group._POLL_FULL_FLAGS_BIT
+    assert f"resume_poll_full_{label}:\n btr r11,{bit}\n push r11\n popfq" in asm
+    if reg is None:
+        assert " bt r11d,0" not in resume and " sahf" in resume
+    else:
+        assert resume == (f" test r11,r11\n js resume_poll_full_{label}\n"
+                          f" lea r13d,[{reg}+1]\n bt r11d,0\n dec r13d\n jmp guest_{start:08X}\n")
+        sites = (tmp_path / "fault_sites.inc").read_text().splitlines()
+        assert any(f"entry(0x{int(label, 16):x}u, {reg[1:]})" in line for line in sites)
+        flags = generator.native_x64_group._FAULT_SAVED_FLAGS | generator.native_x64_group._FAULT_POLL_FLAGS
+        for read in ("thread", "pending", "apc_enable"):
+            assert any(f"native_sched_{read}_{label}," in line and f", {flags}, " in line for line in sites)
+        for edge in ("apc", "gpu_wake", "waiter", "refresh", "service"):
+            saved = f"poll_flags_saved_{edge}_{label}"
+            assert (f" cmp r11,1\n ja {saved}\n bt r11d,0\n lea r11d,[{reg}+1]\n"
+                    f" dec r11d\n pushfq\n pop r11\n{saved}:") in asm
+
+
+@pytest.mark.parametrize(("prefix", "compare", "comparison", "pair"), (
+    ("", "3bf0", "cmp esi, eax", "si, regs.ax"),
+    ("", "3bce", "cmp ecx, esi", "cx, regs.si"),
+    ("", "83f808", "cmp eax, 8", "ax, 0x8u"),
+    ("", "83f812", "cmp eax, 012h", "ax, 0x12u"),
+    ("", "83f8ff", "cmp eax, -1", "ax, 0xffffffffu"),
+    ("", "3d78563412", "cmp eax, 012345678h", "ax, 0x12345678u"),
+    ("7405", "3bf0", None, None),    # JE can enter JB without the comparison
+    ("7406", "83f808", None, None),
+    ("", "3b33", None, None),        # CMP ESI,[EBX] cannot repeat the read
+))
+def test_register_poll_uses_same_operands_for_resume_and_fault(
+        generator, tmp_path, monkeypatch, prefix, compare, comparison, pair):
+    start = 0x18000
+    head = bytes.fromhex(prefix + "8b0346" + compare)
+    branch = start + len(head)
+    body = head + bytes([0x72, 256 - len(head) - 2, 0xC3])
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, start, body)
+    key = f"{branch:08X}"
+    faults = (tmp_path / "fault_sites.inc").read_text()
+    if pair is None:
+        assert f"entry(0x{branch:x}u," not in faults
+        assert f"poll_{key}:\n mov r10,rax\n seto al\n lahf" in asm
+        return
+    assert f"poll_{key}:\n xor r11d,r11d\n" in asm
+    assert f" js resume_poll_full_{key}\n {comparison}\n jmp guest_{start:08X}" in asm
+    _assert_cached_waiter(asm, key, comparison)
+    assert f"entry(0x{branch:x}u, {pair})" in faults
+
+
+@pytest.mark.parametrize(("compare", "instruction", "pair"), (
+    ("3bc1", "cmp eax, ecx", "ax, regs.cx"),
+    ("83f8ff", "cmp eax, -1", "ax, 0xffffffffu"),
+))
+@pytest.mark.parametrize(("step", "dead"), (("83c004", True), ("83d004", False)))
+def test_poll_comparison_observers_keep_flags_across_direct_repeat(
+        generator, tmp_path, monkeypatch, compare, instruction, pair, step, dead):
+    # ADD overwrites all arithmetic flags. ADC needs the previous carry.
+    start = 0x21AF5
+    head = bytes.fromhex(step + compare)
+    branch = start + len(head)
+    body = head + bytes([0x75, 256 - len(head) - 2, 0xC3])
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, start, body)
+    key = f"{branch:08X}"
+    assert f"poll_{key}:\n xor r11d,r11d\n" in asm
+    quiet = asm.split(f"resume_poll_{key}:\n", 1)[1].split(f"resume_poll_full_{key}:", 1)[0]
+    jump = f"jmp guest_{start:08X}\n"
+    if dead:
+        assert quiet == f" test r11,r11\n jns guest_{start:08X}\n"
+    else:
+        assert quiet == f" test r11,r11\n js resume_poll_full_{key}\n {instruction}\n {jump}"
+    assert f"resume_poll_full_{key}:\n btr r11,63\n push r11\n popfq\n {jump}" in asm
+    _assert_cached_waiter(asm, key, instruction)
+    assert f"entry(0x{branch:x}u, {pair})" in (tmp_path / "fault_sites.inc").read_text()
+
+
+@pytest.mark.parametrize(("start", "branch", "load", "tail", "comparison"), (
+    (0x2F6F33, 0x2F6F3B, "8b0a", "8bfe2bf93bc772f6c3", "cmp eax, edi"),
+    (0x2FCB80, 0x2FCBAC, "0fb6042a", "4283fa1072d2c3", "cmp edx, 010h"),
+    (0x2FCBC0, 0x2FCC06, "0fb6042b", "4381ff6017040072b8c3", "cmp edi, 041760h"),
+    (0x2FB1D0, 0x2FB236, "8b07", "83ef0481fe20bd30007d98c3", "cmp esi, 030bd20h"),
+))
+def test_native_poll_checks_host_marker_before_reusing_compare(
+        generator, tmp_path, monkeypatch, start, branch, load, tail, comparison):
+    group = generator.native_x64_group
+    # Retain the real faultable first read. A NOP-only prefix followed
+    # by INC and CMP would make the incoming arithmetic flags dead.
+    head = bytes.fromhex(load)
+    body = head + bytes.fromhex(tail).rjust(branch - start + 3 - len(head), b"\x90")
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, start, body)
+    _assert_cached_waiter(asm, f"{branch:08X}", comparison)
+    assert (f"resume_poll_{branch:08X}:\n test r11,r11\n js resume_poll_full_{branch:08X}\n"
+            f" {comparison}\n jmp guest_{start:08X}\n") in asm
+    for call in (" jmp native_scan_waiter_live_gate", " call native_scan_waiter_read_clock"):
+        assert f" bts r11,{group._POLL_FULL_FLAGS_BIT}\n{call}\n" in asm
+
+
+@pytest.mark.parametrize(("start", "branch", "counter", "opcode"), (
+    (0x2F06F0, 0x2F073F, "rcx", 0x49),
+    (0x1B83B2, 0x1B8405, "rdx", 0x4A),
+))
+@pytest.mark.parametrize("variant", ("ordinary", "different_jump", "different_counter", "side_entry"))
+def test_counter_poll_keeps_independent_resume_flags(generator, tmp_path, monkeypatch, start, branch,
+                                                     counter, opcode, variant):
+    # A faultable x87 access lets the handler resume directly at the JNE.
+    group = generator.native_x64_group
+    prefix = bytes.fromhex("8b07 db07 ddd8")
+    before = b"\x74\x01" if variant == "side_entry" else b"\x90\x90"
+    dec = 0x48 if variant == "different_counter" else opcode
+    condition = 0x74 if variant == "different_jump" else 0x75
+    tail = before + bytes((dec, condition, (start - branch - 2) & 255, 0xC3))
+    body = prefix.ljust(branch - start - 3, b"\x90") + tail
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, start, body)
+    key = f"{branch:08X}"
+    entry = f"native_fp_resume_{key} LABEL BYTE"
+    assert asm.count(entry) == 1
+    if variant != "ordinary":
+        assert f"{entry}\nguest_{key}:" in asm
+        assert f"poll_{key}:\n{_POLL_CAPTURE}\n" in asm
+        assert f" js resume_poll_full_{key}\n mov r13,rax\n mov eax,r11d\n add al,07Fh\n sahf" in asm
+        return
+    assert (f"{entry}\n je guest_{branch+2:08X}\n pushfq\n pop r11\n"
+            f" bts r11,{group._POLL_FULL_FLAGS_BIT}\n jmp poll_bound_{key}\n"
+            f"poll_{key}:\n mov r11d,0\n setc r11b\npoll_bound_{key}:") in asm
+    assert f" js resume_poll_full_{key}\n lea r13d,[{counter}+1]\n bt r11d,0\n dec r13d" in asm
+    assert f"entry(0x{branch:x}u, {counter[1:]})" in (tmp_path / "fault_sites.inc").read_text()
+
+
+@pytest.mark.parametrize(("start", "branch"), ((0x16920, 0x16975), (0x16A60, 0x16AB5)))
+def test_pose_poll_resumes_with_independent_flags(generator, tmp_path, monkeypatch, start, branch):
+    group = generator.native_x64_group
+    # A faultable key read and x87 work make both the live flags and
+    # the independent entry at JB observable.
+    prefix = bytes.fromhex("8b07 db07 ddd8")
+    body = prefix.ljust(branch - start - 2, b"\x90") + bytes.fromhex("3bce 72a9 c3")
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, start, body)
+    key = f"{branch:08X}"
+    _assert_cached_waiter(asm, key, "cmp ecx, esi")
+    assert (f"native_fp_resume_{key} LABEL BYTE\n jae guest_{branch+2:08X}\n pushfq\n pop r11\n"
+            f" bts r11,{group._POLL_FULL_FLAGS_BIT}\n jmp poll_bound_{key}\n"
+            f"poll_{key}:\n xor r11d,r11d\npoll_bound_{key}:") in asm
+    assert f" js resume_poll_full_{key}\n cmp ecx, esi\n jmp guest_{start:08X}" in asm
+    assert f"entry(0x{branch:x}u, cx, regs.si)" in (tmp_path / "fault_sites.inc").read_text()
+
+
+@pytest.mark.parametrize(("extra", "condition", "split"), (
+    ("", "3be9 7fb7", True),
+    ("7440", "3be9 7fb7", False),  # another predecessor goes straight to JG
+    ("", "3be8 7fb7", False),      # compare with EAX
+    ("", "3be9 77b7", False),      # unsigned JA
+))
+def test_divide_poll_resumes_with_independent_flags(generator, tmp_path, monkeypatch, extra, condition, split):
+    # IDIV enables a direct recovery at JG. A faultable loop head can
+    # observe the flags immediately after the scheduler check.
+    start, branch = 0xE91B0, 0xE91F7
+    prefix = bytes.fromhex("8b07 99 f7fd " + extra)
+    body = prefix.ljust(branch - start - 2, b"\x90") + bytes.fromhex(condition + " c3")
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, start, body)
+    key = f"{branch:08X}"
+    if not split:
+        assert f"divide_poll_resume_{key}" not in asm
+        assert f"poll_{key}:\n{_POLL_CAPTURE}\n" in asm
+        assert f" js resume_poll_full_{key}\n mov r13,rax\n mov eax,r11d\n add al,07Fh\n sahf" in asm
+        return
+    _assert_cached_waiter(asm, key, "cmp ebp, ecx")
+    bit = generator.native_x64_group._POLL_FULL_FLAGS_BIT
+    assert f" DD 0E91F7h,divide_poll_resume_{key}-guest_entry_table" in asm
+    assert (f"divide_poll_resume_{key} LABEL BYTE\n jle guest_{branch+2:08X}\n pushfq\n pop r11\n"
+            f" bts r11,{bit}\n jmp poll_bound_{key}\npoll_{key}:\n xor r11d,r11d\npoll_bound_{key}:") in asm
+    assert f" js resume_poll_full_{key}\n cmp ebp, ecx\n jmp guest_{start:08X}" in asm
+    assert f"entry(0x{branch:x}u, bp, regs.cx)" in (tmp_path / "fault_sites.inc").read_text()
+
+
+def test_native_resource_walk_observes_thread_again_after_fault_or_service(generator, tmp_path, monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    group = generator.native_x64_group
+    end, start = group._RESOURCE_SCAN_EDGE
+    original = bytes.fromhex("8d04498b7485043b3277030372443b74241072134123cb3bcf75e5")
+    body = original + b"\xc3" + b"\x90" * 11 + b"\xc3"
+    row = {"address": start, "name": f"sub_{start:08X}", "start": hex(start),
+           "end": start + len(body), "edits": []}
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text", start, len(body), 0, len(body), True)])
+    rows = {start: row}
+    translator = FunctionTranslator(body, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=rows, translator=translator)
+    group.generate(batch, tmp_path, start, {start: translator.translate_function(start, row)}, identity_ram=True)
+    asm = (tmp_path / "group.asm").read_text()
+    sites = (tmp_path / "fault_sites.inc").read_text().splitlines()
+    label = f"{end:08X}"
+    bind = f" mov r13,[r14+{group._POLL_WINDOW_AT}]"
+    assert f"{bind}\nrepeat_{label}:\n lea eax," in asm
+    assert f" call native_scan_gpu_publish\n{bind}\n" in asm
+    _assert_cached_waiter(asm, label, "cmp ecx, edi", bind + "\n", group._RETRY_ENV_AT)
+    assert (f"resume_poll_{label}:\n test r11,r11\n js resume_poll_full_{label}\n"
+            f" cmp ecx, edi\n jmp repeat_{label}\n") in asm
+    for call in (" jmp native_scan_waiter_live_gate", " call native_scan_waiter_read_clock"):
+        assert f" bts r11,{group._POLL_FULL_FLAGS_BIT}\n{call}\n" in asm
+    assert f" popfq\n jmp {group.loc(start)}" in asm
+    assert f"native_sched_pending_{label}\n mov r13,-1\n jmp blockers_{label}" in asm
+    marked = [line for line in sites if f", {group._FAULT_RESOURCE_SCAN}, " in line]
+    assert len(marked) == 4
+    for offset in (3, 7, 11, 14):
+        assert any(f"native_access_{start+offset:08X}," in line for line in marked)
+
+
+@pytest.mark.parametrize("first_jump", ("eb09", "eb07"))
+def test_native_poll_table_scan_entries(generator, tmp_path, monkeypatch, first_jump):
+    group = generator.native_x64_group
+    # The first item enters at CMP ECX,-1. The divide also permits a
+    # handler to return straight to any later instruction in the walk.
+    body = bytes.fromhex("8b542404b9e80300003bd17c0b8bc256998bf1f7fe5e03d18b0d68b93a00b868b93a00"
+                         + first_jump + "3bca740a83c0508b0883f9ff75f2c3")
+    asm = _render_poll_loop(generator, tmp_path, monkeypatch, 0xE8E40, body)
+    sites = (tmp_path / "fault_sites.inc").read_text().splitlines()
+    marked = [line for line in sites if f", {group._FAULT_RESOURCE_SCAN}, " in line]
+    if first_jump != "eb09":
+        assert not marked and "repeat_000E8E71:" not in asm
+        assert "scan_entry_" not in asm
+        return
+    assert len(marked) == 1 and "native_access_000E8E6C," in marked[0]
+    bind = f" mov r13,[r14+{group._POLL_WINDOW_AT}]"
+    assert f"{bind}\n jmp guest_000E8E6E" in asm
+    assert f"{bind}\nrepeat_000E8E71:\n cmp ecx, edx" in asm
+    assert f" call native_scan_gpu_publish\n{bind}\n" in asm
+    assert f"waiters_000E8E71:\n mov [rsp+{group._RETRY_ENV_AT}],r13\n" in asm
+    assert f" mov r13,[rsp+{group._RETRY_ENV_AT}]\n je resume_poll_000E8E71" in asm
+    assert f"waiter_result_000E8E71:\n test r10d,r10d\n{bind}\n jz resume_poll_000E8E71" in asm
+    assert " popfq\n jmp guest_000E8E65" in asm
+    for pc in (0xE8E67, 0xE8E69, 0xE8E6C, 0xE8E6E, 0xE8E71):
+        label = f"scan_entry_{pc:08X}"
+        assert f"{label}-guest_entry_table" in asm
+        assert f"{label}:\n{bind}\n jmp {group.loc(pc)}" in asm
+
+
+def test_native_resource_walk_requires_exclusive_entry_and_read_only_loop(generator):
+    group = generator.native_x64_group
+    end, start = group._RESOURCE_SCAN_EDGE
+    ins = SimpleNamespace(bytes_hex="8d04498b748504")
+    rows = {start: (ins, None), start+7: (SimpleNamespace(bytes_hex="3b3277030372443b74241072134123cb3bcf75e5"), None)}
+    edges = {group._RESOURCE_SCAN_EDGE}
+    assert group._resource_scan_reads(rows, edges, {start}, {})
+    assert not group._resource_scan_reads(rows, edges, {start+7}, {})
+    assert not group._resource_scan_reads(rows, edges, {start}, {start-1: [start+7]})
+    ins.bytes_hex = "8d044989748504"
+    assert not group._resource_scan_reads(rows, edges, {start}, {})
+
+
+def test_native_mix_poll_keeps_store_fault_state(generator, tmp_path, monkeypatch):
+    from struct import pack
+    from tools.recomp.translator import FunctionTranslator
+
+    group = generator.native_x64_group
+    start, compare, branch = 0x2A6A11, 0x2A6ABE, 0x2A6AC4
+    prefix = bytes.fromhex("8b45d8e9") + pack("<i", compare - start - 8)
+    loop = bytes.fromhex("83fe088975fc0f82") + pack("<i", start - branch - 6) + b"\xc3"
+    code = prefix.ljust(compare - start, b"\x90") + loop
+    row = {"address": start, "name": f"sub_{start:08X}", "start": hex(start),
+           "end": start + len(code), "edits": []}
+
+    def generate(code, dest, imports=None):
+        monkeypatch.setattr(generator.config, "_SECTIONS",
+                            [generator.config.Section(".text", start, len(code), 0, len(code), True)])
+        rows = {start: dict(row, end=start + len(code))}
+        translator = FunctionTranslator(code, rows, seh_prolog=0, seh_epilog=0, continuations=True)
+        batch = SimpleNamespace(func_db=rows, translator=translator)
+        dest.mkdir()
+        body = translator.translate_function(start, rows[start])
+        group.generate(batch, dest, start, {start: body}, identity_ram=True, kernel_imports=imports)
+        return (dest / "group.asm").read_text(), (dest / "fault_sites.inc").read_text()
+
+    asm, faults = generate(code, tmp_path / "matched")
+    assert "guest_002A6ABE: ; cmp esi, 8\n xor r11d,r11d\n cmp esi, 8" in asm
+    assert "native_mix_poll_branch LABEL BYTE\n jb poll_002A6AC4" in asm
+    assert "poll_store_flags_002A6AC4" not in asm
+    for pc in ("002A6AC1", "002A6AC4"):
+        assert (f"mix_poll_entry_{pc} LABEL BYTE\n pushfq\n mov BYTE PTR [rsp+7],80h\n"
+                f" pop r11\n jmp guest_{pc}") in asm
+    assert "NATIVE_GROUP_MIX_POLL_BRANCH_ENTRY mix_poll_entry_002A6AC4" in faults
+    assert any("mix_poll_entry_002A6AC1," in line and "{native_access_002A6AC1," in line
+               for line in faults.splitlines())
+    assert " je resume_poll_002A6AC4\nlive_002A6AC4:\n" in asm
+    assert "refresh_002A6AC4:" in asm
+    assert "entry(0x2a6ac4u, si, 0x8u)" in faults
+    assert "publish_poll_exit:\n mov DWORD PTR [r14+44],1\n push r11\n jmp publish_stacked_flags\n" in asm
+    assert "native_x87_exception_exit LABEL BYTE\npublish:\n pushfq\npublish_stacked_flags:" in asm
+    assert " pop rax\n mov [r14+28],eax\n" in asm
+    assert any("{native_access_002A6AC1," in line and ", 256, 0," in line
+               for line in faults.splitlines())
+
+    different_store = code.replace(bytes.fromhex("8975fc"), bytes.fromhex("8975f8"))
+    ordinary_asm, ordinary_faults = generate(different_store, tmp_path / "different")
+    assert f"poll_002A6AC4:\n{_POLL_CAPTURE}" in ordinary_asm
+    assert "native_mix_poll_branch" not in ordinary_faults
+
+    # The poll expands between imports. A partial AX write still
+    # needs EAX restored, while the following zero idiom overwrites it.
+    calls = bytes.fromhex("ff1500300000 668b4612 ff1500300000 33c0 c3")
+    early = bytes.fromhex("8b45d8 ff1500300000 33c0 e9") + pack("<i", compare - start - 16)
+    combined = early.ljust(compare - start, b"\x90") + loop[:-1]
+    combined = combined.ljust(0x2A6F39 - start, b"\x90") + calls
+    linked, _ = generate(combined, tmp_path / "combined", {0x3000: "KeQuerySystemTime"})
+    assert "native_mix_poll_branch LABEL BYTE" in linked
+    assert " lea r11,import_eax_002A6F3F\n" in linked
+    assert "import_eax_002A6F3F:\n mov eax,[r10]\n" in linked
+    assert " lea r11,guest_002A6F49\n" in linked
 
 
 def test_native_ui_quad_selection_skips_fp_on_ordinary_draws(generator):
@@ -3009,9 +4231,10 @@ def test_native_apc_poll_checks_the_selected_thread_before_publishing(generator)
     poll = native._poll_lines(0x1692A, 0x16920, "probe", lambda pc: "", stages, offsets)
     start = poll.index("native_sched_apc_enable_probe LABEL BYTE")
     enabled = native.imm(offsets["APC_ENABLE_OFFSET"])
-    assert poll[start + 1:start + 10] == [
+    assert poll[start + 1:start + 11] == [
         " cmp BYTE PTR [r15+r10],0", " je blockers_probe",
-        f" lea r13d,[r10-{enabled}]", f" bts r11,{native._POLL_FULL_FLAGS_BIT}", " call native_scan_apc_eligible",
+        f" lea r13d,[r10-{enabled}]", " call native_scan_expand_flags",
+        f" bts r11,{native._POLL_FULL_FLAGS_BIT}", " call native_scan_apc_eligible",
         " test r10d,r10d", " jz blockers_probe", " mov r10d,r13d",
         f" mov r13d,{stages['APC_READY']}",
     ]
@@ -3488,9 +4711,16 @@ def test_native_nv2a_byte_access_matches_the_original_width_and_low_register(gen
     load_lines = g._nv2a_lines(load, mark, 0xFD000000, 0x01000000)
     store_lines = g._nv2a_lines(store, mark, 0xFD000000, 0x01000000)
     assert " mov bl,BYTE PTR [r15+r10]" in load_lines
-    assert load_lines[-5:-1] == [" call native_nv2a_read8", " push r11", " popfq", " mov bl,r10b"]
+    restore = g._restore_arithmetic_flags("r11d", "r13")
+    assert load_lines[load_lines.index(" call native_nv2a_read8"):-1] == [
+        " call native_nv2a_read8", *restore, " mov bl,r10b"]
     assert " mov BYTE PTR [r15+r10],bl" in store_lines
-    assert store_lines[-5:-1] == [" movzx r13d,bl", " call native_nv2a_write8", " push r11", " popfq"]
+    assert store_lines[store_lines.index(" movzx r13d,bl"):-1] == [
+        " movzx r13d,bl", " call native_nv2a_write8", *restore]
+    for lines, ins in ((load_lines, load), (store_lines, store)):
+        fault = lines.index(mark(ins.address)[0])
+        assert lines[fault - len(restore):fault] == restore
+        assert " popfq" not in lines
     assert load_lines.index(mark(load.address)[0]) < load_lines.index(" mov bl,BYTE PTR [r15+r10]")
     assert store_lines.index(mark(store.address)[0]) < store_lines.index(" mov BYTE PTR [r15+r10],bl")
 
@@ -3516,56 +4746,308 @@ def test_native_nv2a_byte_access_matches_the_original_width_and_low_register(gen
 
 
 
+def test_native_wbc_accesses_check_the_resolved_device_offset(generator, monkeypatch, tmp_path):
+    from tools.recomp.translator import FunctionTranslator
+
+    address = 0x2F7177
+    program = bytes.fromhex("8b8810041000 898810041000 f7801004100000000100 c3")
+    function = {"address": address, "start": hex(address), "end": address + len(program), "edits": []}
+    functions = {address: function}
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", address, len(program), 0, len(program), True)])
+    translator = FunctionTranslator(program, functions, seh_prolog=0, seh_epilog=0, continuations=True)
+    source = translator.translate_function(address, function)
+    source = source.replace("ecx = MEM32(eax + 0x100410);", "ecx = nv2a_guest_read32(eax + 0x100410);")
+    source = source.replace("MEM32(eax + 0x100410) = ecx;", "nv2a_guest_write32(eax + 0x100410, ecx);")
+    source = source.replace("(uint32_t)(MEM32(eax + 0x100410))",
+                            "(uint32_t)(nv2a_guest_read32(eax + 0x100410))")
+    scope = generator.native_x64_group.generate(SimpleNamespace(func_db=functions, translator=translator),
+                                                tmp_path, address, {address: source})
+    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    assert "EXTERN nv2a_pfb_wbc_read:DWORD" in asm
+    restore = "\n".join(generator.native_x64_group._restore_arithmetic_flags("r11d", "r13"))
+    assert f"nv2a_loaded_{address:08X}:\n{restore}\n mov ecx,r10d" in asm
+    assert f"nv2a_loaded_{address + 12:08X}:\n test r10d," in asm
+    assert f"nv2a_written_{address + 6:08X}:\n{restore}\n" in asm
+    for pc in (address, address + 12):
+        assert f" cmp r13d,DWORD PTR [nv2a_pfb_wbc_read]\n je nv2a_wbc_{pc:08X}" in asm
+        assert f"nv2a_wbc_{pc:08X}:\n mov r10d,DWORD PTR [nv2a_pfb_wbc_read+4]" in asm
+    store = address + 6
+    assert f"cmp r13d,DWORD PTR [nv2a_pfb_wbc_read]\n je nv2a_wbc_{store:08X}" in asm
+    assert f"nv2a_wbc_{store:08X}:\n mov r13d,ecx\n call native_nv2a_pfb_wbc_write" in asm
+    assert "mov DWORD PTR [r15+r10],ecx" in asm and " call native_nv2a_write32" in asm
+    write = asm.split("native_nv2a_pfb_wbc_write PROC FRAME", 1)[1].split("native_nv2a_pfb_wbc_write ENDP", 1)[0]
+    assert "mov edx,DWORD PTR [nv2a_pfb_wbc_read+8]" in write and "call pfb_write" in write
+    assert "stmxcsr" in write and "ldmxcsr" in write and "fxsave" not in write
+    for pc in (address, store, address + 12):
+        assert scope["fault_sites"][f"native_access_{pc:08X}"]["pc"] == hex(pc)
+
+
+def test_native_user_dma_keeps_ram_and_other_device_accesses(generator, monkeypatch, tmp_path):
+    from tools.recomp.translator import FunctionTranslator
+
+    address = 0x2F6CC6
+    program = bytes.fromhex("8b4044 897140 894140 c3")
+    function = {"address": address, "start": hex(address), "end": address + len(program), "edits": []}
+    functions = {address: function}
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", address, len(program), 0, len(program), True)])
+    translator = FunctionTranslator(program, functions, seh_prolog=0, seh_epilog=0, continuations=True)
+    source = translator.translate_function(address, function)
+    original = "eax = MEM32(eax + 0x44);"
+    assert source.count(original) == 1
+    source = source.replace(original, "eax = nv2a_guest_read32(eax + 0x44);")
+    for value in ("esi", "eax"):
+        original = f"MEM32(ecx + 0x40) = {value};"
+        assert source.count(original) == 1
+        source = source.replace(original, f"nv2a_guest_write32(ecx + 0x40, {value});")
+    scope = generator.native_x64_group.generate(SimpleNamespace(func_db=functions, translator=translator),
+                                                tmp_path, address, {address: source})
+    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    assert "EXTERN g_nv2a:QWORD" in asm
+    assert "EXTERN nv2a_user_dma_get:DWORD" in asm
+    assert "cmp r13d,DWORD PTR [nv2a_user_dma_get]\n je nv2a_user_get_002F6CC6" in asm
+    assert "mov eax,DWORD PTR [r15+r10]" in asm
+    assert "call native_nv2a_read32" in asm
+    assert scope["fault_sites"]["native_access_002F6CC6"]["pc"] == hex(address)
+    user = asm.split("native_nv2a_user_get PROC FRAME", 1)[1].split("native_nv2a_user_get ENDP", 1)[0]
+    assert "call user_read" in user
+    assert "stmxcsr" in user and "ldmxcsr" in user and "fxsave" not in user
+    assert "EXTERN nv2a_user_dma_put:DWORD" in asm
+    for pc, value in ((address + 3, "esi"), (address + 6, "eax")):
+        assert scope["fault_sites"][f"native_access_{pc:08X}"]["pc"] == hex(pc)
+        assert f"mov DWORD PTR [r15+r10],{value}" in asm
+        assert f"cmp r13d,DWORD PTR [nv2a_user_dma_put]\n jne nv2a_register_write_{pc:08X}" in asm
+        assert f"call native_nv2a_user_put\n test r10d,r10d\n jnz nv2a_written_{pc:08X}" in asm
+        assert f"lea r10d,[rcx+64]\nnv2a_register_write_{pc:08X}:\n mov r13d,{value}" in asm
+    put = asm.split("native_nv2a_user_put PROC FRAME", 1)[1].split("native_nv2a_user_put ENDP", 1)[0]
+    assert "call nv2a_user_put_worker" in put and "fxsave" not in put
+
+
 @pytest.mark.parametrize("deferred_host_fp", [False, True])
 def test_native_apu_batch_restores_guest_x87_and_volatile_simd(generator, deferred_host_fp):
     native = generator.native_x64_group
     thunk = native._device_thunk("probe", "apu_write_vp_sequence", [],
                                  deferred_host_fp=deferred_host_fp, integer_fp_call=True)
     assert thunk[:3] == ["probe PROC FRAME", " sub rsp,296", " .allocstack 296"]
-    control = "rdx" if deferred_host_fp else "rax"
-    steps = [" jz probe_call", " fnsave [rsp+80]", f" fldcw WORD PTR [{control}]",
+    steps = [" jz probe_call", " fnsave [rsp+80]", " fldcw WORD PTR [rax]",
              " ldmxcsr DWORD PTR [rax+24]", " call apu_write_vp_sequence", " jz probe_restore",
              " ldmxcsr DWORD PTR [rsp+288]", " fnclex", " frstor [rsp+80]"]
     assert [line for line in thunk if line in steps] == steps
     saved = [f" movdqa XMMWORD PTR [rsp+{192 + 16 * n}],xmm{n}" for n in range(6)]
     loaded = [f" movdqa xmm{n},XMMWORD PTR [rsp+{192 + 16 * n}]" for n in range(6)]
     assert [line for line in thunk if "movdqa" in line] == saved + loaded
-    assert (" cmovz rdx,rax" in thunk) == deferred_host_fp
+    assert " cmovz rdx,rax" not in thunk
     assert not any("fxsave" in line or "fxrstor" in line or "native_fill_host_x87" in line for line in thunk)
 
+    if deferred_host_fp:
+        cold_entry, _, _, _, _ = native._resident_fp_parts(64)
+        load = cold_entry.index(" mov ax,WORD PTR [r13]")
+        assert cold_entry[load - 1:load + 3] == [
+            " je save_host_fp", " mov ax,WORD PTR [r13]",
+            " mov WORD PTR [rsp],ax", " stmxcsr [rsp+24]",
+        ]
+        assert cold_entry[cold_entry.index("save_host_fp:") + 1] == " fxsave [rsp]"
 
-def test_native_apu_reuses_the_snapshot_only_across_the_original_pair(generator):
+
+def test_native_resident_import_uses_first_shared_service_index(generator, monkeypatch, tmp_path):
+    from tools.recomp.translator import FunctionTranslator
+
+    # One ordinary service precedes the import shared by all three entries.
+    start = 0x1000
+    raw = bytes.fromhex("ff1504300000 90 ff1500300000 c3")
+    functions = {pc: {"address": pc, "name": f"sub_{pc:08X}", "start": hex(pc),
+                      "end": start + len(raw), "edits": []} for pc in (start, start + 6, start + 7)}
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", start, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, functions, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=functions, translator=translator)
+    native = generator.native_x64_group
+    imports = {0x3000: "KfLowerIrql", 0x3004: "NtClose"}
+    decoded = native.discover(batch, functions.keys(), functions, kernel_imports=imports)
+    bodies = {pc: translator.translate_function(pc, functions[pc]) for pc in decoded}
+    native.generate(batch, tmp_path, functions.keys(), bodies, decoded=decoded, kernel_imports=imports)
+    table = (tmp_path / "resume_sites.inc").read_text(encoding="utf-8")
+    assert "#define NATIVE_GROUP_SERVICE_CALL_COUNT 4u" in table
+    assert "#define NATIVE_GROUP_SHARED_IMPORT(index) ((index) == 1u)" in table
+
+
+def test_native_import_reloads_only_live_eax_after_kernel_call(generator, monkeypatch, tmp_path):
+    from tools.recomp.translator import FunctionTranslator
+
+    start = 0x1000
+    call = bytes.fromhex("ff1500300000")
+    # Register, zero idiom, immediate, faultable load, partial write, identity,
+    # flag consumer and an arithmetic use of the returned register.
+    samples = ("8bc7", "33c0 40", "b805400080", "8b00", "66b83800", "8bc0", "7201 90", "83c001")
+    raw = bytearray.fromhex("d9e8 ddd8")
+    targets = []
+    for sample in samples:
+        raw.extend(call)
+        targets.append(start + len(raw))
+        raw.extend(bytes.fromhex(sample))
+    raw = bytes(raw) + b"\xc3"
+    row = {"address": start, "start": hex(start), "end": start + len(raw),
+           "name": "sub_00001000", "edits": []}
+    functions = {start: row}
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", start, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, functions, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=functions, translator=translator)
+    native = generator.native_x64_group
+    imports = {0x3000: "KeQuerySystemTime"}
+    decoded = native.discover(batch, start, functions, kernel_imports=imports)
+    body = generator.lower_exception_continuation(
+        generator._recipe_body(translator.translate_function(start, row), row))
+    native.generate(batch, tmp_path, [start], {start: body}, decoded=decoded, kernel_imports=imports)
+    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    resume = asm.split("\ncontinue_import:\n", 1)[1].split("\nload_import_sse::\n", 1)[0]
+    assert "mov eax,[r10+0]" not in resume
+    entry = asm.split("\nenter_registers:\n", 1)[1].split("jmp r13", 1)[0]
+    assert "mov eax,[r10+0]" in entry
+    for index, target in enumerate(targets):
+        label = f"guest_{target:08X}"
+        prefix = asm.split(label + ":", 1)[0].rsplit(" lea r11,", 1)[1]
+        if index < 3:
+            assert prefix.startswith(label + "\n")
+        else:
+            assert prefix.startswith(f"import_eax_{target:08X}\n")
+            assert f"import_eax_{target:08X}:\n mov eax,[r10]\n" in prefix
+
+
+@pytest.mark.parametrize("service", [
+    "KfRaiseIrql", "KfLowerIrql", "RtlEnterCriticalSection",
+    "RtlLeaveCriticalSection", "KeQuerySystemTime",
+])
+def test_native_import_uses_the_exact_resident_return(generator, monkeypatch, tmp_path, service):
+    from tools.recomp.translator import FunctionTranslator
+
+    start = 0x1000
+    raw = bytes.fromhex("d9e8 ddd8 ff1500300000 7208 ff1504300000 eb03 0f57c0 75fb c3")
+    row = {"address": start, "start": hex(start), "end": start + len(raw),
+           "name": "sub_00001000", "edits": []}
+    functions = {start: row}
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", start, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, functions, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=functions, translator=translator)
+    native = generator.native_x64_group
+    imports = {0x3000: service, 0x3004: "NtClose"}
+    decoded = native.discover(batch, start, functions, kernel_imports=imports)
+    body = generator.lower_exception_continuation(
+        generator._recipe_body(translator.translate_function(start, row), row))
+    native.generate(batch, tmp_path, [start], {start: body}, decoded=decoded, kernel_imports=imports)
+    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    table = (tmp_path / "resume_sites.inc").read_text(encoding="utf-8")
+    assert "#define NATIVE_GROUP_RESIDENT_IMPORTS 1" in table
+    assert "#define NATIVE_GROUP_SHARED_IMPORT(index) (0)" in table
+    resident, ordinary = asm.split("guest_00001004:", 1)[1].split("guest_0000100A:", 1)
+    assert "mov [r14+48],r11d" in resident
+    assert "lea r11,guest_0000100A" in resident
+    assert "lea r11,guest_00001012" not in ordinary.split("guest_00001012:", 1)[0]
+    # JB consumes the guest carry. The two outgoing edges first need the
+    # parked image at the ordinary service and at XORPS respectively.
+    assert "#define NATIVE_GROUP_IMPORT_SSE_AT " in table
+    assert "call load_import_sse" not in ordinary.split("guest_0000100C:", 1)[0]
+    for pc in ("0000100C", "00001014"):
+        edge = ordinary.split(f"guest_{pc}:", 1)[1].split("guest_", 1)[0]
+        assert f"jrcxz sse_live_{pc}\n push rax\n call load_import_sse\n pop rax\nsse_live_{pc}:\n pop rcx" in edge
+    assert "sse_live_00001017:" not in asm
+    assert "test r11,r11\n jnz continue_import" in asm
+    prologue = asm.split("native_run_group PROC FRAME", 1)[1].split(" .endprolog", 1)[0]
+    callback, reset = asm.split("\ncontinue_import:\n", 1)[1].split("\nimport_reset_host:\n", 1)
+    reset = reset.split(" jmp save_host_fp", 1)[0]
+    # No instruction may overwrite the saved flags before the host check.
+    publication = asm.split("\npublish_stacked_flags:\n", 1)[1].split(" jnz continue_import", 1)[0]
+    resident_tail = publication.split(" pop r10\n mov [r14+28],r10d\n", 1)[1]
+    assert "r10" not in resident_tail and " call " not in resident_tail
+    assert "pushfq" not in callback
+    assert (" mov r13,[rsp+512]\n xor r10,r13\n test r10,NOT 08D5h\n"
+            " jz import_host_ready\n push r13\n popfq\nimport_host_ready:\n") in callback
+    assert callback.index("mov QWORD PTR [r14+56],0") < callback.index("call smt9_native_continue_import")
+    assert "mov r13,r11\n mov rcx,r14\n call smt9_native_continue_import" in callback
+    assert "mov r15,rax\n mov [r14+56],rsp" in callback
+    assert "je import_reset_host" in callback
+    resume, reload = callback.split("\nload_import_sse::\n", 1)
+    assert "stmxcsr" not in resume
+    assert (" mov rax,[r14+56]\n mov rcx,[rax+464]\n mov cx,WORD PTR [rcx]\n"
+            " mov WORD PTR [rax],cx\n stmxcsr [rax+24]\n") in reload
+    assert reload.index("stmxcsr") < reload.index("ldmxcsr")
+    # A slow poll can need the Windows image before the next guest FP operation.
+    for name in ("native_scan_waiter_read_clock", "native_scan_waiter_live_gate",
+                 "native_scan_apc_eligible", "native_scan_gpu_wake"):
+        thunk = asm.split(f"{name} PROC FRAME", 1)[1].split(f"{name} ENDP", 1)[0]
+        assert thunk.index("mov [rsp+40],rcx") < thunk.index("call load_import_sse")
+        assert thunk.index("call load_import_sse") < thunk.index("mov rax,[r14+56]")
+        assert f"je {name}_sse_live" in thunk
+    assert "jmp enter_fp_identity" in resume and "movdqa xmm" not in resume
+    assert "ldmxcsr" in reload
+    assert "jne import_sse_saved" in resident_tail
+    assert "call load_import_sse" in asm.split("\npublish_full_fp:\n", 1)[1].split(" fxsave ", 1)[0]
+    restore = asm.split("\nrestore_host_sse:\n", 1)[1].split(" jmp leave_host", 1)[0]
+    assert restore.index("ldmxcsr") < restore.index("jnz continue_import") < restore.index("movdqa")
+    for lane in range(6, 11):
+        offset = 160 + lane * 16
+        assert f" movdqa XMMWORD PTR [rsp+{offset}],xmm{lane}" in prologue
+        assert f" .savexmm128 xmm{lane},{offset}" in prologue
+        assert f" movdqa xmm{lane}, XMMWORD PTR [rsp+{offset}]" in reset
+        assert f" movdqa xmm{lane}," not in callback
+    for lane in range(6):
+        assert f" movdqa xmm{lane}, XMMWORD PTR [r14+64+{160 + lane * 16}]" in reload
+
+
+@pytest.mark.parametrize("saved_xmm8", [False, True])
+def test_native_resident_entry_shares_the_host_save(generator, saved_xmm8):
+    native = generator.native_x64_group
+    save, enter, publish, _, header = native._resident_fp_parts(64, saved_xmm8=saved_xmm8)
+    resume = header("r10")
+    assert header("r10", "sound_bind") == [resume[0], " je sound_bind", *resume[2:]]
+    assert resume == [
+        " cmp DWORD PTR [r10+160],0", " je save_host_fp", " mov ax,WORD PTR [r10]",
+        " mov WORD PTR [rsp],ax", " stmxcsr [rsp+24]",
+    ]
+    for lane in range(6, 11):
+        slot = f"XMMWORD PTR [rsp+{160 + 16 * lane}]"
+        needs_copy = lane != 8 or not saved_xmm8
+        assert save.count(f" movdqa {slot}, xmm{lane}") == int(needs_copy)
+        assert publish.count(f" movdqa xmm{lane}, {slot}") == int(needs_copy)
+    source = f"[rsp+{native._HOST_X87_SOURCE_AT}]"
+    assert f" mov {source},r13" in save and f" mov QWORD PTR {source},0" in save
+    assert enter[:3] == ["enter_guest:", f" cmp QWORD PTR {source},0", " je enter_saved_fp"]
+    assert enter.index("enter_saved_fp:") < enter.index(" jz enter_registers") < enter.index(" fxrstor [r14+64]")
+
+
+def test_native_apu_pair_keeps_packet_widths_and_fault_flags(generator):
     from tools.recomp.disasm import Disassembler
 
     group = generator.native_x64_group
     first, last = group._APU_PAIR_WRITES
-    instructions = Disassembler().disassemble_function(group._APU_PAIR_BYTES, first, first + len(group._APU_PAIR_BYTES))
+    head = group._APU_PAIR_ENTRY
+    instructions = Disassembler().disassemble_function(group._APU_PAIR_BYTES, head, group._APU_PAIR_BACKEDGE + 2)
     rows = {ins.address: (ins, None) for ins in instructions}
     operations = {first: ("write", (2, 0x20300, "eax", 3)),
                   last: ("write", (4, 0x202FC, "0", 5))}
-    assert group._apu_pair_available(rows, operations, {first})
-    for read in group._APU_PAIR_REPAIR:
+    assert group._apu_pair_available(rows, operations, {head})
+    for read in rows.keys() - {head}:
         with pytest.raises(ValueError, match="entry points changed"):
             group._apu_pair_available(rows, operations, {read})
     other = operations.copy()
     other[last] = ("write", (4, 0x202FC, "0", 4))
     with pytest.raises(ValueError, match="two-batch APU submission changed"):
         group._apu_pair_available(rows, other, set())
-    args = [" mov rcx,[g_apu_state]", " mov rdx,r10", " mov r8d,r13d"]
-    record = group._device_thunk("record", "apu_write_vp_sequence", args, integer_fp_call=True,
-                                 deferred_host_fp=True, apu_image_delta=56, defer_apu_restore=True)
-    reuse = group._device_thunk("reuse", "apu_write_vp_sequence", args, integer_fp_call=True,
-                                deferred_host_fp=True, apu_image_delta=56, reuse_apu_image=True)
-    assert " fnsave [rax]" in record and " fninit" not in record
-    assert " fninit" in reuse and not any("fnsave" in line for line in reuse)
-    assert " frstor [rax]" not in record and " frstor [rax]" in reuse
-    after_submit = record[record.index(" call apu_write_vp_sequence") + 1:]
-    assert not any("xmm" in line or "mxcsr" in line or "fnclex" in line for line in after_submit)
-    assert any("call native_apu_record_batch" in line for line in group._apu_lines(rows[first][0], None, operations[first], True))
-    assert any("call native_apu_reuse_batch" in line for line in group._apu_lines(rows[last][0], None, operations[last], True))
+    first_submit = group._apu_lines(rows[first][0], None, operations[first], True)
+    second_submit = group._apu_lines(rows[last][0], None, operations[last], True)
+    assert " call native_apu_record_batch" in first_submit and " mov r13d,3" not in first_submit
+    assert " call native_apu_reuse_batch" in second_submit and " mov r13d,5" not in second_submit
+    restore = group._restore_arithmetic_flags("r11d", "r10")
+    assert first_submit[first_submit.index(" call native_apu_record_batch") + 1:] == restore
+    assert restore[0] == " mov r10,rax" and restore[-1] == " mov rax,r10"
+    deferred = group._apu_lines(rows[last][0], None, operations[last], True, defer_flags=True)
+    assert deferred[-1] == " call native_apu_reuse_batch"
+    assert second_submit == deferred + restore
 
 
-def test_native_apu_loop_restores_snapshot_at_guest_observation_boundaries(generator):
+def test_native_apu_select_keeps_the_original_six_writes(generator):
     from tools.recomp.disasm import Disassembler
 
     group = generator.native_x64_group
@@ -3575,43 +5057,42 @@ def test_native_apu_loop_restores_snapshot_at_guest_observation_boundaries(gener
     commit = group._APU_LOOP_COMMIT
     operations = {commit: ("write", (5, 0x202FC, "0", 6))}
     assert group._apu_loop_available(rows, operations, {head})
+    packed = group._apu_volume_argument_slots(commit)
+    assert packed == {0: 0, 2: 1, 3: 2, 4: 3}
+    commit_lines = group._apu_lines(rows[commit][0], None, operations[commit], loop=True, packed=packed)
+    assert " call native_apu_loop_batch" in commit_lines
+    assert " mov r13d,6" not in commit_lines
+    assert not any(line.startswith(" mov DWORD PTR [rsp") for line in commit_lines)
     for site in rows.keys() - {head}:
         with pytest.raises(ValueError, match="entry points changed"):
             group._apu_loop_available(rows, operations, {site})
 
-    stages, offsets = group._scan_abi()
-    poll = group._poll_lines(group._APU_LOOP_BACKEDGE, head, "apu", lambda pc: "",
-                             stages, offsets, apu_loop=True)
-    full = poll.index("resume_poll_full_apu:")
-    assert poll[full + 4] == " jmp native_apu_loop_body"
-    assert poll.count(" jmp native_apu_loop_body") == 2
-    restore = " call native_restore_apu_loop_fp"
-    assert poll.count(restore) == 3
-    assert poll[poll.index(" call native_scan_apc_eligible") - 1] == restore
-    for label in ("gpu_apu:", "service_apu:"):
-        assert poll[poll.index(label) + 1] == restore
-    waiters = poll.index("waiters_apu:")
-    assert poll[waiters + 1:waiters + 4] == [
-        " call native_scan_waiter_eligible", " test r10d,r10d", " jz resume_poll_full_apu"]
 
-    image_at = group._apu_image_stack_offset(6)
-    release = group._apu_loop_restore_thunk(image_at)
-    assert release[:4] == ["native_restore_apu_loop_fp PROC", " cmp BYTE PTR [rsp+860],0",
-                           " je apu_loop_fp_restored", " mov BYTE PTR [rsp+860],0"]
-    assert " frstor [rsp+648]" in release
-    thunk = group._device_thunk("loop", "apu_write_vp_sequence", [], integer_fp_call=True,
-                                apu_image_delta=image_at-group._HOST_STACK_BYTES,
-                                select_apu_loop_image=True, defer_apu_restore=True)
-    assert thunk.index(" fnsave [rax]") < thunk.index(" mov BYTE PTR [r10+268],1")
-    assert " frstor [rax]" not in thunk
-
-    marker = f" bts r11,{group._POLL_FULL_FLAGS_BIT}"
-    ordinary = group._waiter_thunk(656)
-    marked = group._waiter_thunk(656, mark_host_calls=True)
-    assert [step for step in marked if step != marker] == ordinary
-    assert marked.count(marker) == 2
-    for edge in (" jmp native_scan_waiter_live_gate", " call native_scan_waiter_read_clock"):
-        assert marked[marked.index(edge) - 1] == marker
+@pytest.mark.parametrize("loop", [False, True])
+def test_native_fixed_volume_calls_keep_x87_live_and_restore_volatile_lanes(generator, loop):
+    group = generator.native_x64_group
+    args = [" mov rcx,[g_apu_state]", " mov rdx,r10"]
+    lines = list(group._apu_volume_thunks(group._device_thunk, args, loop))
+    methods = ["routing", "format"] + (["select"] if loop else [])
+    assert [line for line in lines if line.startswith(" call ")] == [
+        f" call apu_write_generated_volume_{method}" for method in methods]
+    assert not any(line.startswith(" f") for line in lines)
+    for name, method in zip(("record", "reuse", "loop"), methods):
+        label = f"native_apu_{name}_batch"
+        start = lines.index(f"{label} PROC FRAME")
+        call = lines.index(f" call apu_write_generated_volume_{method}")
+        end = lines.index(f"{label} ENDP")
+        before, after = lines[start:call], lines[call + 1:end]
+        assert before[-2:] == args
+        assert f" jz {label}_call" in before and f" jz {label}_restore" in after
+        assert " stmxcsr [rsp+176]" in before and " ldmxcsr [rsp+176]" in after
+        for i in range(6):
+            slot = f"XMMWORD PTR [rsp+{80 + 16*i}]"
+            assert f" movdqa {slot},xmm{i}" in before
+            assert f" movdqa xmm{i},{slot}" in after
+        for reg, slot in (("r8", 56), ("r9", 64), ("r11", 72)):
+            assert f" mov [rsp+{slot}],{reg}" in before
+            assert f" mov {reg},[rsp+{slot}]" in after
 
 
 @pytest.mark.parametrize("function", [0x2A7946, 0x2A7A07])
@@ -3638,6 +5119,54 @@ def test_native_apu_batch_preserves_accepted_reads_registers_and_writes(generato
     sequence[2] = original.replace("const uint32_t volume_a = ", f"{reg} = ").replace(
         "const uint32_t volume_b = ", f"const uint32_t volume_a = {reg};\n        const uint32_t volume_b = ")
     assert not group.apu_project_edits(row["edits"])
+
+
+def test_native_resident_import_crosses_integer_fifo_until_guest_sse(generator, monkeypatch, tmp_path):
+    from tools.recomp.translator import FunctionTranslator
+
+    start = 0x1000
+    raw = bytes.fromhex("d9e8 ddd8 ff1500300000 8b15100082fe 0f57c0 c3")
+    row = {"address": start, "start": hex(start), "end": start + len(raw),
+           "name": "sub_00001000", "edits": []}
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", start, len(raw), 0, len(raw), True)])
+    translator = FunctionTranslator(raw, {start: row}, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db={start: row}, translator=translator)
+    group = generator.native_x64_group
+    imports = {0x3000: "KfRaiseIrql"}
+    decoded = group.discover(batch, start, batch.func_db, kernel_imports=imports)
+    body = generator.lower_exception_continuation(
+        generator._recipe_body(translator.translate_function(start, row), row))
+    group.generate(batch, tmp_path, [start], {start: body}, decoded=decoded, kernel_imports=imports)
+    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    fifo, vector = asm.split("guest_0000100A:", 1)[1].split("guest_00001010:", 1)
+    assert "mcpx_apu_vp_free_bytes" in fifo and "call native_apu_read" in fifo
+    assert "call load_import_sse" not in fifo
+    assert vector.index("call load_import_sse") < vector.index("\n xorps xmm0, xmm0")
+    observed = asm.split("native_apu_read PROC FRAME", 1)[1].split("native_apu_read ENDP", 1)[0]
+    assert observed.index("call load_import_sse") < observed.index("fxsave") < observed.index("call apu_read_adapter")
+
+
+def test_native_volume_calls_leave_parked_lanes_in_the_frame(generator):
+    from functools import partial
+
+    group = generator.native_x64_group
+    args = [" mov rcx,[g_apu_state]", " mov rdx,r10"]
+    parked = "[r14+NATIVE_GROUP_IMPORT_SSE_AT]"
+    device = partial(group._device_thunk, parked_import=parked, deferred_host_fp=True)
+    asm = "\n".join(group._apu_volume_thunks(device, args, True))
+    for name, method in (("record", "routing"), ("reuse", "format"), ("loop", "select")):
+        label = f"native_apu_{name}_batch"
+        body = asm.split(f"{label} PROC FRAME", 1)[1].split(f"{label} ENDP", 1)[0]
+        before, after = body.split(f" call apu_write_generated_volume_{method}")
+        assert "load_import_sse" not in body
+        assert before.index("stmxcsr") < before.index(f"cmp DWORD PTR {parked},0") < before.index(
+            f"jne {label}_call") < before.index("movdqa") < before.index("ldmxcsr [rax+24]")
+        assert after.index("ldmxcsr") < after.index(f"cmp DWORD PTR {parked},0") < after.index(
+            f"jne {label}_restore") < after.index("movdqa")
+    general = "\n".join(device("native_apu_write_batch", "apu_write_generated_vp_sequence",
+                               [*args, " mov r8d,r13d"], integer_fp_call=True))
+    assert general.index("call load_import_sse") < general.index("fnsave") < general.index("fldcw")
 
 
 def test_native_apu_fifo_reads_route_the_original_dword_moves(generator):
@@ -3673,9 +5202,17 @@ def test_native_apu_fifo_reads_route_the_original_dword_moves(generator):
     for pc, (_, instruction) in rows.items():
         register = instruction.reg_name(instruction.operands[0].reg)
         assert lowered[pc] == ("read", (register, 0x20010))
-        assert group._apu_lines(instruction, None, lowered[pc]) == [
-            " pushfq", " pop r11", " mov r10d,020010h", " call native_apu_read_fifo_free",
-            " push r11", " popfq", f" mov {register},r10d",
+        code = group._apu_lines(instruction, None, lowered[pc])
+        observed = f"apu_fifo_read_observed_{pc:08X}"
+        ready = f"apu_fifo_read_ready_{pc:08X}"
+        assert code[:5] == [
+            " mov r11,rcx", " mov rcx,[g_apu_state]", f" jrcxz {observed}",
+            " movzx ecx,BYTE PTR [g_dbg]", f" jrcxz {ready}",
+        ]
+        assert " call native_apu_read" in code[code.index(f"{observed}:"):code.index(f"{ready}:")]
+        assert code[code.index(f"{ready}:") + 1:] == [
+            " mov rcx,r11", f" mov {register},DWORD PTR [mcpx_apu_vp_free_bytes]",
+            f"apu_fifo_read_done_{pc:08X}:",
         ]
 
 
@@ -3736,11 +5273,15 @@ def test_native_input_sge_keeps_each_register_access_separate(generator):
     assert lowered.keys().isdisjoint([0x2AACB5, 0x2AACBE, 0x2AACC3, 0x2AACCC])
     for pc, instruction in lowered.items():
         code = group._apu_lines(rows[pc][1], None, instruction)
-        assert code.count(" push r11") == code.count(" popfq") == 1
+        assert code.count(" pushfq") == code.count(" pop r11") == 1
         if instruction[0] == "write":
             assert " mov r13d,1" in code and " call native_apu_write_batch" in code
+            assert code[code.index(" call native_apu_write_batch") + 1:] == group._restore_arithmetic_flags(
+                "r11d", "r10")
         else:
-            assert " call native_apu_read_fifo_free" in code and code[-1] == " mov eax,r10d"
+            assert code.count(" push r11") == code.count(" popfq") == 1
+            assert " call native_apu_read" in code
+            assert " mov eax,DWORD PTR [mcpx_apu_vp_free_bytes]" in code
 
 
 
@@ -4100,7 +5641,8 @@ def test_native_zero_comparison_requires_the_unconditional_register_clear(
     ("03c333d20bc9c3", 2, 4),   # Carry the ADD's AF through XOR and OR once.
     ("33c003d3c3", None, None), # The following ADD overwrites AF.
 ])
-def test_native_frameless_leaf_preserves_only_live_auxiliary_carry(generator, raw, af_start, af_finish):
+def test_native_frameless_leaf_preserves_only_live_auxiliary_carry(
+        generator, raw, af_start, af_finish, tmp_path, monkeypatch):
     from tools.recomp.translator import FunctionTranslator
 
     start = 0x1000
@@ -4116,6 +5658,23 @@ def test_native_frameless_leaf_preserves_only_live_auxiliary_carry(generator, ra
     assert analyze(translator, rows, bodies, scopes, {}) == (
         {start}, expected(af_start), expected(af_finish))
     assert analyze(translator, rows, bodies, scopes, {start: {start, 0x2000}}) == (set(), set(), set())
+
+    functions = {start: {"address": start, "start": hex(start), "end": start + len(code),
+                         "name": "sub_00001000", "edits": []}}
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", start, len(code), 0, len(code), True)])
+    translator = FunctionTranslator(code, functions, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=functions, translator=translator)
+    native = generator.native_x64_group
+    native.generate(batch, tmp_path, start, bodies, decoded=native.discover(batch, start, functions))
+    assembly = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    merge = (" mov r11,rax\n lahf\n mov al,r13b\n and al,010h\n"
+             " and ah,0EFh\n or ah,al\n sahf\n mov rax,r11\n")
+    assert assembly.count(merge) == int(af_finish is not None)
+    if af_finish is not None:
+        begin = assembly.index(f"guest_{start + af_start:08X}:")
+        end = assembly.index(f"guest_{start + af_finish:08X}:")
+        assert begin < assembly.index(" pushfq\n pop r13\n", begin) < assembly.index(merge, end)
 
 
 @pytest.mark.parametrize("raw,changed,checker", [
@@ -4316,6 +5875,9 @@ def test_native_shared_switch_preserves_each_owners_resume_record(generator, mon
     assert scope["shared_instructions"][hex(jump)] == [hex(parent), hex(alias)]
     assembly = (tmp_path / "group.asm").read_text(encoding="utf-8")
     assert assembly.count("native_access_00001006 LABEL BYTE") == 1
+    for target in (first, second):
+        assert (f"computed_{jump:08X}_{target:08X}:\n add al,07Fh\n sahf\n"
+                f" mov rax,r10\n jmp {native.loc(target)}") in assembly
     resumes = (tmp_path / "resume_sites.inc").read_text(encoding="utf-8")
     for pc in functions:
         assert f"{{{pc:#x}u, 0, {jump:#x}u, {0x80000000 | jump:#x}u," in resumes
@@ -4367,6 +5929,127 @@ def test_native_shared_frame_restore_can_precede_an_independent_return_entry(gen
     assert shared == {second: {first, second}, ret: {first, second, ret}}
 
 
+def test_native_shared_register_bank_keeps_both_frame_owners(generator):
+    from tools.recomp.disasm import Disassembler
+
+    native = generator.native_x64_group
+    decoder = Disassembler()
+    first, second, ret = 0x1000, 0x1001, 0x1003
+    original = decoder.disassemble_function(bytes.fromhex("90 60 61 c3"), first, ret + 1)
+    instructions = {first: original, second: original[1:]}
+    batch = SimpleNamespace(translator=SimpleNamespace(disasm=decoder, lifter=SimpleNamespace(SEH_EPILOG=0)))
+    rows, _, _, _, shared, _ = native._decode(batch, dict.fromkeys(instructions, ""), instructions, ())
+    assert all(shared[pc] == {first, second} for pc in range(second, ret+1))
+    assert list(rows[second][1].bytes) == [0x60]
+    assert list(rows[second+1][1].bytes) == [0x61]
+
+
+def test_native_shared_conditional_moves_preserve_both_entries(generator, tmp_path, monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    native = generator.native_x64_group
+    first, second, shared_start = 0x1000, 0x1004, 0x1008
+    raw = bytes.fromhex("39d0 eb04 39cb eb00 0f45d7 0f47c2 0f45c1 c3")
+    end = first + len(raw)
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", first, len(raw), 0, len(raw), True)])
+    functions = {
+        pc: {"address": pc, "end": end, "name": f"sub_{pc:08X}", "edits": []}
+        for pc in (first, second)
+    }
+    translator = FunctionTranslator(raw, functions, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=functions, translator=translator)
+    roots = set(functions)
+    decoded = native.discover(batch, roots, functions)
+    bodies = {pc: translator.translate_function(pc, functions[pc]) for pc in roots}
+    _, _, _, _, shared, _ = native._decode(batch, bodies, decoded, ())
+    assert all(shared[pc] == roots for pc in (shared_start, shared_start + 3, shared_start + 6))
+
+    native.generate(batch, tmp_path, roots, bodies, decoded=decoded)
+    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    for mnemonic in ("cmovne edx, edi", "cmova eax, edx", "cmovne eax, ecx"):
+        assert asm.splitlines().count(f" {mnemonic}") == 1
+
+
+@pytest.mark.parametrize("argument_bytes",[8,1])
+def test_native_shared_integer_x87_and_stack_cleanup(generator,argument_bytes):
+    from tools.recomp.disasm import Disassembler
+
+    native = generator.native_x64_group
+    decoder = Disassembler()
+    first, second = 0x1000, 0x1001
+    raw = bytes.fromhex(f"90 da75f0 da65f0 c9 83c4{argument_bytes:02x} c3")
+    original = decoder.disassemble_function(raw,first,first+len(raw))
+    instructions = {first:original,second:original[1:]}
+    batch = SimpleNamespace(translator=SimpleNamespace(disasm=decoder,lifter=SimpleNamespace(SEH_EPILOG=0)))
+    if argument_bytes==1:
+        with pytest.raises(ValueError,match="Overlapping native entries at 0x1007"):
+            native._decode(batch,dict.fromkeys(instructions,""),instructions,())
+        return
+    rows, _, _, _, shared, _ = native._decode(batch,dict.fromkeys(instructions,""),instructions,())
+    assert all(shared[pc]=={first,second} for pc in (0x1001,0x1004,0x1007,0x1008,0x100b))
+    assert [(rows[pc][1].mnemonic,native._x87_form(rows[pc][1])) for pc in (0x1001,0x1004)] == [
+        ("fidiv","memory"),("fisub","memory"),
+    ]
+
+
+@pytest.mark.parametrize("start",[0x1000,0x1010])
+def test_imported_stack_jump_returns_to_an_interior_block(generator,tmp_path,monkeypatch,start):
+    from import_language import _recover_imported_cfg
+    from tools.recomp.translator import FunctionTranslator
+
+    section = 0x1000
+    code = bytes.fromhex("e90b000000 cc b82a000000 c3 cccccccc 6806100000 c3")
+    end = section + len(code)
+    original_end = 0x100c if start == section else end
+    rows = {start: {"address": start, "start": hex(start), "end": original_end, "edits": []}}
+    monkeypatch.setattr(generator.config, "_SECTIONS",
+                        [generator.config.Section(".text",section,len(code),0,len(code),True)])
+    translator = FunctionTranslator(code,rows,seh_prolog=0,seh_epilog=0,continuations=True)
+    batch = SimpleNamespace(func_db=rows,translator=translator)
+    graph = _recover_imported_cfg(batch,bytes(section)+code,start,original_end,end,
+                                  [(section,end)],[(0x1010,end)])
+    assert graph["imported_stack_jumps"] == {0x1015: 0x1006}
+    translator._recovered_cfg[start] = graph
+    body = translator.translate_function(start,rows[start])
+    assert "esp += 4; /* pop the proven branch target */" in body
+    assert "goto loc_00001006;" in body
+    assert "loc_00001006: ;" in body
+    if start != section:
+        assert "goto loc_00001010; /* recovered entry */" in body
+        return
+    native = generator.native_x64_group
+    decoded = native.discover(batch,{start},rows,imported_instructions={start:graph["instructions"]})
+    native.generate(batch,tmp_path,{start},{start:body},decoded=decoded)
+    asm = (tmp_path/"group.asm").read_text(encoding="utf-8")
+    assert "guest_00001015: ; ret" in asm
+    assert "native_access_00001015 LABEL BYTE" in asm
+    assert "lea r12d,[r12+4]" in asm
+    assert "jmp guest_00001006" in asm
+
+
+def test_native_loop_and_cmov_preserve_the_existing_flags(generator,tmp_path,monkeypatch):
+    from tools.recomp.translator import FunctionTranslator
+
+    native = generator.native_x64_group
+    start = 0x1000
+    program = bytes.fromhex("b902000000 31c0 ba01000000 0f45c2 e2fb 6666662e0f1f840000000000 c3")
+    rows = {start:{"address":start,"start":hex(start),"end":start+len(program),"edits":[]}}
+    monkeypatch.setattr(generator.config,"_SECTIONS",
+                        [generator.config.Section(".text",start,len(program),0,len(program),True)])
+    translator = FunctionTranslator(program,rows,seh_prolog=0,seh_epilog=0,continuations=True)
+    batch = SimpleNamespace(func_db=rows,translator=translator)
+    decoded = native.discover(batch,{start},rows)
+    bodies = {start:translator.translate_function(start,rows[start])}
+    native.generate(batch,tmp_path,{start},bodies,decoded=decoded)
+    asm = (tmp_path/"group.asm").read_text(encoding="utf-8")
+    assert " cmovne eax, edx" in asm
+    assert "guest_00001011: ; nop word ptr cs:[eax + eax]" in asm
+    assert "native_access_00001011" not in asm
+    assert (" lea ecx,[rcx-1]\n jecxz counter_done_0000100F\n"
+            " jmp poll_0000100F" in asm)
+
+
 def test_native_mmx_can_share_the_verified_fallthrough(generator):
     from tools.recomp.disasm import Disassembler
 
@@ -4411,6 +6094,53 @@ def test_native_shared_frame_setup_requires_publication_for_each_owner(generator
     assert broken != bodies[alias]
     with pytest.raises(ValueError, match="Native shared frame setup publication changed at 0x1001"):
         frame_sites({**bodies, alias: broken})
+
+
+@pytest.mark.parametrize("mask,skip", [("83e103", True), ("83e003", False), ("83e107", False)])
+def test_native_byte_remainder_only_skips_from_the_count_mask(generator, monkeypatch, tmp_path, mask, skip):
+    from tools.recomp.translator import FunctionTranslator
+
+    raw = bytes.fromhex(f"7403 {mask} f3a4 c3")
+    funcs = {0x1000: {"address": 0x1000, "end": 0x1000 + len(raw), "edits": []}}
+    monkeypatch.setattr(generator.config, "_SECTIONS", [
+        generator.config.Section(".text", 0x1000, len(raw), 0, len(raw), True)])
+    tr = FunctionTranslator(raw, funcs, seh_prolog=0, seh_epilog=0, continuations=True)
+    batch = SimpleNamespace(func_db=funcs, translator=tr)
+    generator.native_x64_group.generate(batch, tmp_path, 0x1000, {0x1000: tr.translate_function(0x1000, funcs[0x1000])})
+    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
+    head, body = asm.split("guest_00001005: ; rep movsb", 1)
+    assert head.endswith(" and ecx, 3\n jz repeat_done_00001005\n") == skip
+    assert " pushfq\n pop r11\n test ecx,ecx" in body and " rep movsb\n cmp DWORD PTR [r14+" in body
+    assert ("repeat_done_00001005:\nguest_00001007:" in body) == skip
+
+
+@pytest.mark.parametrize("operation", [
+    "rep movsb", "rep movsw", "rep movsd", "rep stosb", "rep stosw", "rep stosd",
+])
+def test_native_repeated_copy_and_fill_restore_only_arithmetic_flags(generator, operation):
+    group = generator.native_x64_group
+    lines = group._repeat_lines(0x1000, operation, 680, 0xfd000000)
+    assert lines[:2] == [" pushfq", " pop r11"]
+    assert " jz repeat_restore_00001000" in lines
+    chunk = lines.index("repeat_chunk_00001000:")
+    host = lines.index("repeat_host_00001000:")
+    split = lines.index("repeat_split_00001000:")
+    assert lines[chunk + 1] == " xor r13d,r13d"
+    assert lines[host - 2:host] == [" cmp ecx,r10d", " ja repeat_split_00001000"]
+    assert lines[split - 3:split] == [" std", " cmp ecx,r10d", " jbe repeat_host_00001000"]
+    assert lines[split + 1:split + 5] == [
+        " mov r13d,ecx", " sub r13d,r10d", " mov ecx,r10d", " jmp repeat_host_00001000"]
+    assert " cmova ecx,r10d" not in lines
+    after = lines.index(f" {operation}") + 1
+    assert lines[after:after + 4] == [
+        " cmp DWORD PTR [r14+680],0", " jne repeat_clear_00001000",
+        "repeat_adjust_00001000:", " sub edi,r15d"]
+    clear = lines.index("repeat_clear_00001000:")
+    assert lines[clear + 1:clear + 3] == [" cld", " jmp repeat_adjust_00001000"]
+    assert lines.count(" std") == lines.count(" cld") == 1
+    restore = lines.index("repeat_restore_00001000:")
+    assert lines[restore + 1:] == group._restore_arithmetic_flags("r11d", "r10")
+    assert " popfq" not in lines
 
 
 @pytest.mark.parametrize("encoded, stop, register", [
@@ -4517,7 +6247,11 @@ def test_native_packet_word_reuses_the_original_write_boundary(generator):
     block = f"loc_{pc:08X}: ;\n" + row["edits"][4][2]
     words = g._packet_word_sites({row["address"]: block}, {pc: (original, None)}, {row["address"]: {pc}})
     lines = g._packet_word_lines(pc, words[pc])
-    assert lines[1:7] == [" pop r11", " mov r13d,ebx", " shl r13d,18", " or r13d,06000000Bh", " push r11", " popfq"]
+    assert lines[:9] == [" mov r13d,ebx", " mov r10,rax", " lahf", " seto al", " shl r13d,18",
+                         " or r13d,06000000Bh", " add al,07fh", " sahf", " mov rax,r10"]
+    indexed = g._packet_word_lines(pc, ("ebx", "eax", None, 0x60000007))
+    assert indexed[:5] == [" mov r13d,eax", " mov r10,rax", " lahf", " seto al", " and r13d,01FFC0000h"]
+    assert indexed[6:9] == lines[6:9]
     assert lines[-2:] == ["native_access_002F10F9 LABEL BYTE", " mov DWORD PTR [r15+rax],r13d"]
     with pytest.raises(ValueError, match="unique original site"):
         g._packet_word_sites({row["address"]: "loc_002F10F8: ;\n" + row["edits"][4][2]},
@@ -4992,6 +6726,22 @@ def test_static_metadata_actual_entries_and_cross_archives(generator, tmp_path):
         original = generator.lower_exception_continuation(
             generator.apply_project_edits(local_function_source(generator, row, batch), row))
         result = model.lower(original, name)
+        if name == "sub_002A695C":
+            # The grouped pack and all its resume entries must retain the
+            # incoming flags until the final guest memory access succeeds.
+            native = generator.native_x64_group
+            pc = row["address"]
+            code = native.discover(batch, pc, {pc: row})
+            body, _ = generator._generate_body(batch, row, verify_native=True, native_instructions=code[pc])
+            dest = tmp_path / "voice"
+            dest.mkdir()
+            native.generate(batch, dest, pc, {pc: body}, decoded=code, identity_ram=True)
+            assembly = (dest / "group.asm").read_text()
+            pack = assembly.split("guest_002A6ACA:", 1)[1].split("guest_002A6B57:", 1)[0]
+            assert pack.count(" pushfq\n pop r11") == 1
+            assert assembly.count("\nenter_private_flags_") == 45
+            assert pack.endswith("\n".join(native._restore_arithmetic_flags("r11d", "r10")) + "\n")
+            assert " popfq" not in pack
         assert "recomp_cont_enter_relative(" in result
         assert "? _cont_state.frame.site : 0;" in result
         fields = re.findall(r'^        \{"(\w+)", &\1, sizeof \1\},$', original, re.M)
@@ -5598,195 +7348,3 @@ def test_return_only_cxx_filter_keeps_its_inherited_archive_field(generator, tmp
     changed[entry] = changed[entry].replace("ebp = g_seh_ebp;", "ebp = g_ebp;")
     with pytest.raises(ValueError, match="legacy alias local remains active.*ebp"):
         native.generate(batch, tmp_path, roots, changed, decoded=decoded, source_alias=lift)
-
-
-def test_imported_body_has_no_continuation_for_a_skipped_neighbor(generator,monkeypatch):
-    from tools.recomp.translator import FunctionTranslator
-
-    start,call,target = 0x1000,0x1002,0x1008
-    raw = bytes.fromhex("eb05 e801000000 c3 c3")
-    rows = {start:{"start":f"{start:#x}","end":target},
-            target:{"start":f"{target:#x}","end":target+1}}
-    monkeypatch.setattr(generator.config,"_SECTIONS",
-                        [generator.config.Section(".text",start,len(raw),0,len(raw),True)])
-    translator = FunctionTranslator(raw,rows,seh_prolog=0,seh_epilog=0,continuations=True)
-    batch = SimpleNamespace(translator=translator,func_db=rows,
-                            translate_single=lambda pc:translator.translate_function(pc,rows[pc]))
-    assert f"cont_call_{call:08X}" in batch.translate_single(start)
-    reachable = generator.native_x64_group._decode_function(batch,start)
-    assert [ins.address for ins in reachable]==[start,0x1007]
-    body = generator._lift_imported_body(batch,start,reachable)
-    assert f"cont_call_{call:08X}" not in body
-    assert "loc_00001007" in body and not translator._recovered_cfg
-
-
-def test_native_imported_helper_reads_the_live_caller_frame(generator,monkeypatch,tmp_path):
-    import re
-    from tools.recomp.translator import FunctionTranslator
-
-    caller,helper = 0x1000,0x1010
-    machine = bytes.fromhex("55 bd78563412 e805000000 5d c3 909090 d94508 ddd8 c3")
-    end = caller+len(machine)
-    rows = {pc:{"address":pc,"start":hex(pc),"end":stop,"edits":[]}
-            for pc,stop in ((caller,0x100d),(helper,end))}
-    monkeypatch.setattr(generator.config,"_SECTIONS",
-                        [generator.config.Section(".text",caller,len(machine),0,len(machine),True)])
-    translator = FunctionTranslator(machine,rows,seh_prolog=0,seh_epilog=0,continuations=True)
-    helper_instructions = translator.disasm.disassemble_function(machine[helper-caller:],helper,end)
-    translator._recovered_cfg[helper] = {"instructions":helper_instructions,"end":end,"jump_tables":{},
-                                         "imported_helper":True}
-    batch = SimpleNamespace(func_db=rows,translator=translator)
-    native = generator.native_x64_group
-    decoded = native.discover(batch,{caller},rows,imported_instructions={helper:helper_instructions})
-    bodies = {pc:translator.translate_function(pc,row) for pc,row in rows.items()}
-    scope = native.generate(batch,tmp_path,{caller},bodies,decoded=decoded)
-    assert scope["live_imported_frame_calls"]==["0x1006"]
-    asm = (tmp_path/"group.asm").read_text(encoding="utf-8")
-    call = asm.split("guest_00001006:",1)[1].split("guest_0000100B:",1)[0]
-    assert re.search(r" mov \[r14\+\d+\],ebp\n jmp guest_00001010",call)
-    assert " mov ebp,[r14+" not in call
-
-
-def test_indirect_argument_capture_counts_the_reserved_float_slots(generator):
-    from tools.recomp.disasm import Disassembler
-    from tools.recomp.translator import FunctionTranslator
-
-    start = 0x1000
-    code = bytes.fromhex(
-        "50 ff7520 ff751c 83ec10 db4518 d95c240c db4514 d95c2408 "
-        "db4510 d95c2404 db45f4 d91c24 89d9 b88b111500 ffd0 c3"
-    )
-    end = start + len(code)
-    rows = {start: {"start": hex(start), "end": end, "name": "sub_00001000"}}
-    translator = FunctionTranslator(code, rows, seh_prolog=0, seh_epilog=0, continuations=True)
-    instructions = Disassembler().disassemble_function(code, start, end)
-    by_pc = {ins.address: (ins, None) for ins in instructions}
-    call = instructions[-2]
-    translator._recovered_cfg[start] = {"instructions": instructions, "end": end, "jump_tables": {}}
-    body = translator.translate_function(start, rows[start])
-    delta = generator.native_x64_group._argument_sp_delta
-    assert delta(body, by_pc, by_pc.keys(), call.address, call.end_address) == 32
-    with pytest.raises(ValueError, match="argument setup changed"):
-        delta(body.replace("esp = esp - 0x10;", "esp = esp - 0x14;"),
-              by_pc, by_pc.keys(), call.address, call.end_address)
-
-
-def test_native_shared_register_bank_keeps_both_frame_owners(generator):
-    from tools.recomp.disasm import Disassembler
-
-    native = generator.native_x64_group
-    decoder = Disassembler()
-    first, second, ret = 0x1000, 0x1001, 0x1003
-    original = decoder.disassemble_function(bytes.fromhex("90 60 61 c3"), first, ret + 1)
-    instructions = {first: original, second: original[1:]}
-    batch = SimpleNamespace(translator=SimpleNamespace(disasm=decoder, lifter=SimpleNamespace(SEH_EPILOG=0)))
-    rows, _, _, _, shared, _ = native._decode(batch, dict.fromkeys(instructions, ""), instructions, ())
-    assert all(shared[pc] == {first, second} for pc in range(second, ret+1))
-    assert list(rows[second][1].bytes) == [0x60]
-    assert list(rows[second+1][1].bytes) == [0x61]
-
-
-def test_native_shared_conditional_moves_preserve_both_entries(generator, tmp_path, monkeypatch):
-    from tools.recomp.translator import FunctionTranslator
-
-    native = generator.native_x64_group
-    first, second, shared_start = 0x1000, 0x1004, 0x1008
-    raw = bytes.fromhex("39d0 eb04 39cb eb00 0f45d7 0f47c2 0f45c1 c3")
-    end = first + len(raw)
-    monkeypatch.setattr(generator.config, "_SECTIONS", [
-        generator.config.Section(".text", first, len(raw), 0, len(raw), True)])
-    functions = {
-        pc: {"address": pc, "end": end, "name": f"sub_{pc:08X}", "edits": []}
-        for pc in (first, second)
-    }
-    translator = FunctionTranslator(raw, functions, seh_prolog=0, seh_epilog=0, continuations=True)
-    batch = SimpleNamespace(func_db=functions, translator=translator)
-    roots = set(functions)
-    decoded = native.discover(batch, roots, functions)
-    bodies = {pc: translator.translate_function(pc, functions[pc]) for pc in roots}
-    _, _, _, _, shared, _ = native._decode(batch, bodies, decoded, ())
-    assert all(shared[pc] == roots for pc in (shared_start, shared_start + 3, shared_start + 6))
-
-    native.generate(batch, tmp_path, roots, bodies, decoded=decoded)
-    asm = (tmp_path / "group.asm").read_text(encoding="utf-8")
-    for mnemonic in ("cmovne edx, edi", "cmova eax, edx", "cmovne eax, ecx"):
-        assert asm.splitlines().count(f" {mnemonic}") == 1
-
-
-@pytest.mark.parametrize("argument_bytes",[8,1])
-def test_native_shared_integer_x87_and_stack_cleanup(generator,argument_bytes):
-    from tools.recomp.disasm import Disassembler
-
-    native = generator.native_x64_group
-    decoder = Disassembler()
-    first, second = 0x1000, 0x1001
-    raw = bytes.fromhex(f"90 da75f0 da65f0 c9 83c4{argument_bytes:02x} c3")
-    original = decoder.disassemble_function(raw,first,first+len(raw))
-    instructions = {first:original,second:original[1:]}
-    batch = SimpleNamespace(translator=SimpleNamespace(disasm=decoder,lifter=SimpleNamespace(SEH_EPILOG=0)))
-    if argument_bytes==1:
-        with pytest.raises(ValueError,match="Overlapping native entries at 0x1007"):
-            native._decode(batch,dict.fromkeys(instructions,""),instructions,())
-        return
-    rows, _, _, _, shared, _ = native._decode(batch,dict.fromkeys(instructions,""),instructions,())
-    assert all(shared[pc]=={first,second} for pc in (0x1001,0x1004,0x1007,0x1008,0x100b))
-    assert [(rows[pc][1].mnemonic,native._x87_form(rows[pc][1])) for pc in (0x1001,0x1004)] == [
-        ("fidiv","memory"),("fisub","memory"),
-    ]
-
-
-@pytest.mark.parametrize("start",[0x1000,0x1010])
-def test_imported_stack_jump_returns_to_an_interior_block(generator,tmp_path,monkeypatch,start):
-    from import_language import _recover_imported_cfg
-    from tools.recomp.translator import FunctionTranslator
-
-    section = 0x1000
-    code = bytes.fromhex("e90b000000 cc b82a000000 c3 cccccccc 6806100000 c3")
-    end = section + len(code)
-    original_end = 0x100c if start == section else end
-    rows = {start: {"address": start, "start": hex(start), "end": original_end, "edits": []}}
-    monkeypatch.setattr(generator.config, "_SECTIONS",
-                        [generator.config.Section(".text",section,len(code),0,len(code),True)])
-    translator = FunctionTranslator(code,rows,seh_prolog=0,seh_epilog=0,continuations=True)
-    batch = SimpleNamespace(func_db=rows,translator=translator)
-    graph = _recover_imported_cfg(batch,bytes(section)+code,start,original_end,end,
-                                  [(section,end)],[(0x1010,end)])
-    assert graph["imported_stack_jumps"] == {0x1015: 0x1006}
-    translator._recovered_cfg[start] = graph
-    body = translator.translate_function(start,rows[start])
-    assert "esp += 4; /* pop the proven branch target */" in body
-    assert "goto loc_00001006;" in body
-    assert "loc_00001006: ;" in body
-    if start != section:
-        assert "goto loc_00001010; /* recovered entry */" in body
-        return
-    native = generator.native_x64_group
-    decoded = native.discover(batch,{start},rows,imported_instructions={start:graph["instructions"]})
-    native.generate(batch,tmp_path,{start},{start:body},decoded=decoded)
-    asm = (tmp_path/"group.asm").read_text(encoding="utf-8")
-    assert "guest_00001015: ; ret" in asm
-    assert "native_access_00001015 LABEL BYTE" in asm
-    assert "lea r12d,[r12+4]" in asm
-    assert "jmp guest_00001006" in asm
-
-
-def test_native_loop_and_cmov_preserve_the_existing_flags(generator,tmp_path,monkeypatch):
-    from tools.recomp.translator import FunctionTranslator
-
-    native = generator.native_x64_group
-    start = 0x1000
-    program = bytes.fromhex("b902000000 31c0 ba01000000 0f45c2 e2fb 6666662e0f1f840000000000 c3")
-    rows = {start:{"address":start,"start":hex(start),"end":start+len(program),"edits":[]}}
-    monkeypatch.setattr(generator.config,"_SECTIONS",
-                        [generator.config.Section(".text",start,len(program),0,len(program),True)])
-    translator = FunctionTranslator(program,rows,seh_prolog=0,seh_epilog=0,continuations=True)
-    batch = SimpleNamespace(func_db=rows,translator=translator)
-    decoded = native.discover(batch,{start},rows)
-    bodies = {start:translator.translate_function(start,rows[start])}
-    native.generate(batch,tmp_path,{start},bodies,decoded=decoded)
-    asm = (tmp_path/"group.asm").read_text(encoding="utf-8")
-    assert " cmovne eax, edx" in asm
-    assert "guest_00001011: ; nop word ptr cs:[eax + eax]" in asm
-    assert "native_access_00001011" not in asm
-    assert (" lea ecx,[rcx-1]\n jecxz counter_done_0000100F\n"
-            " jmp poll_0000100F" in asm)

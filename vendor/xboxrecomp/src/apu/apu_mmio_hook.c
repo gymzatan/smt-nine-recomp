@@ -78,7 +78,7 @@ void apu_write_generated_vp_sequence(void *device, const uint32_t writes[][2], u
     mcpx_apu_submit_vp_sequence(device, writes, count);
 }
 
-void apu_write_generated_volume_values(void *device, const uint32_t *values, unsigned count)
+static __forceinline void trace_volume(const uint32_t *values, unsigned count)
 {
     if ((g_dbg.trace_enabled || g_dbg.ssl_trace_enabled) && count <= 6) {
         static const uint16_t methods[7][6] = {
@@ -91,11 +91,33 @@ void apu_write_generated_volume_values(void *device, const uint32_t *values, uns
                    NV1BA0_PIO_SET_VOICE_TAR_VOLA, NV1BA0_PIO_SET_VOICE_TAR_VOLB,
                    NV1BA0_PIO_SET_VOICE_TAR_VOLC, NV1BA0_PIO_VOICE_LOCK},
         };
-        for (unsigned i = 0; i < count; ++i)
-            apu_trace_write(0x20000u + methods[count][i], values[i]);
+        unsigned argument = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const uint32_t method = methods[count][i];
+            const uint32_t value = method == NV1BA0_PIO_VOICE_LOCK ? i == 1 : values[argument++];
+            apu_trace_write(0x20000u + method, value);
+        }
     }
-    mcpx_apu_submit_generated_volume_values(device, values, count);
 }
+
+void apu_write_generated_volume_routing(void *device, const uint32_t *values)
+{
+    trace_volume(values, 3);
+    mcpx_apu_submit_generated_volume_routing(device, values);
+}
+
+void apu_write_generated_volume_format(void *device, const uint32_t *values)
+{
+    trace_volume(values, 5);
+    mcpx_apu_submit_generated_volume_format(device, values);
+}
+
+void apu_write_generated_volume_select(void *device, const uint32_t *values)
+{
+    trace_volume(values, 6);
+    mcpx_apu_submit_generated_volume_select(device, values);
+}
+
 
 bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
                           uint32_t fault_xbox_va, int is_write)

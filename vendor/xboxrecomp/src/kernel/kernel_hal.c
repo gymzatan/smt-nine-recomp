@@ -43,6 +43,12 @@ void (*xbox_GraphicsCacheSave)(void);
  * allows code that checks IRQL to function correctly.
  * ============================================================================ */
 
+#if defined(_MSC_VER)
+#define HAL_NOINLINE __declspec(noinline)
+#else
+#define HAL_NOINLINE __attribute__((noinline))
+#endif
+
 PVOID volatile xbox_GpuIrqRetry;
 static __forceinline void gpu_irq_unmask_notify(void)
 {
@@ -204,7 +210,10 @@ int xbox_IrqlTransitions(void)
  * Keeping the caller's address per raised thread turns the number into a
  * name: these are host addresses inside the recompiled image, so nm resolves
  * them to the generated function, which is the guest function. */
-#define IRQL_HOLDERS 8
+/* Slot zero belongs only to the thread that takes the depth from zero
+ * to one. Keep all eight shared slots available if that thread exits
+ * while others still hold the gate. */
+#define IRQL_HOLDERS (1 + 8)
 static struct {
     volatile LONG tid;
     void *ra;
@@ -215,20 +224,25 @@ static XBOX_THREAD_LOCAL unsigned s_holder_slot;
 #include "recomp_gpr_state.h"
 extern RECOMP_TLS RecompGprState g_gpr;
 
-static void irql_holder_add(void *ra)
+static void irql_holder_add(void *ra, LONG depth)
 {
     LONG me = (LONG)GetCurrentThreadId();
-    int i;
+    unsigned i = 0;
 
-    for (i = 0; i < IRQL_HOLDERS; i++)
-        if (InterlockedCompareExchange(&s_holders[i].tid, me, 0) == 0) {
-            s_holders[i].ra = ra;
-            s_holders[i].guest_esp = g_esp;
-            s_holders[i].guest_ra = g_esp
-                ? *(uint32_t *)((uintptr_t)g_xbox_mem_offset + g_esp) : 0;
-            s_holder_slot = i + 1;
+    if (depth == 1) {
+        WriteRelease(&s_holders[0].tid, me);
+    } else {
+        for (i = 1; i < IRQL_HOLDERS; ++i)
+            if (InterlockedCompareExchange(&s_holders[i].tid, me, 0) == 0)
+                break;
+        if (i == IRQL_HOLDERS)
             return;
-        }
+    }
+    s_holders[i].ra = ra;
+    s_holders[i].guest_esp = g_esp;
+    s_holders[i].guest_ra = g_esp
+        ? *(uint32_t *)((uintptr_t)g_xbox_mem_offset + g_esp) : 0;
+    s_holder_slot = i + 1;
 }
 
 static void irql_holder_drop(void)
@@ -257,21 +271,8 @@ void xbox_IrqlDumpHolders(void)
     fflush(stderr);
 }
 
-static int irql_track(KIRQL old_level, KIRQL new_level, void *ra)
+static HAL_NOINLINE void irql_trace_transition(KIRQL old_level, KIRQL new_level, LONG depth)
 {
-    int was = (old_level >= DISPATCH_LEVEL);
-    int now = (new_level >= DISPATCH_LEVEL);
-    LONG d;
-
-    if (now == was)
-        return 0;
-
-    d = irql_counts_transition(now);
-    if (now)
-        irql_holder_add(ra);
-    else
-        irql_holder_drop();
-
     /* RECOMP_IRQL_TRACE prints the first few transitions. The pairing is what
      * matters: a raise to 2 followed by a lower from 2 nets out, and a lower
      * whose old level is not the level the raise set is a calling-convention
@@ -281,9 +282,31 @@ static int irql_track(KIRQL old_level, KIRQL new_level, void *ra)
     if (s_trace && InterlockedIncrement(&s_traced) <= 20) {
         fprintf(stderr, "  [IRQL] tid %lu %s %d->%d depth=%ld\n",
                 (unsigned long)GetCurrentThreadId(),
-                now ? "raise" : "lower", old_level, new_level, (long)d);
+                new_level >= DISPATCH_LEVEL ? "raise" : "lower", old_level, new_level, (long)depth);
         fflush(stderr);
     }
+}
+
+static __forceinline int irql_track(KIRQL old_level, KIRQL new_level, void *ra)
+{
+    int was = (old_level >= DISPATCH_LEVEL);
+    int now = (new_level >= DISPATCH_LEVEL);
+    LONG d;
+
+    if (now == was)
+        return 0;
+
+    /* End ownership before publishing the decrement. A new zero-to-one
+     * transition can then claim slot zero without racing a late release. */
+    if (!now)
+        irql_holder_drop();
+    d = irql_counts_transition(now);
+    if (now)
+        irql_holder_add(ra, d);
+
+    if (s_trace)
+        irql_trace_transition(old_level, new_level, d);
+
     return !now && d == 0;
 }
 
@@ -341,36 +364,40 @@ KIRQL __fastcall xbox_KfRaiseIrql(KIRQL NewIrql)
     return old;
 }
 
+static HAL_NOINLINE void irql_warn_wrong_lower(KIRQL NewIrql)
+{
+    /* A lower that raises the count.
+     *
+     * irql_track works on the edge, so this call crosses the boundary
+     * upwards and increments. The pair that would bring it back down has
+     * already happened, so the depth is now permanently one too high --
+     * and the count is what every device model reads before delivering.
+     * One of these ends interrupts for the rest of the run.
+     *
+     * Loud rather than a filtered warning because of that consequence:
+     * the symptom is a device going silent minutes later, with nothing
+     * connecting it back to here. */
+    static volatile LONG n;
+    if (InterlockedIncrement(&n) <= 20) {
+        fprintf(stderr, "  [IRQLBUG] tid %lu KfLowerIrql(%d) while at %d"
+                " -- counted as a raise, depth is now stuck\n",
+                (unsigned long)GetCurrentThreadId(),
+                (int)NewIrql, (int)g_current_irql);
+        fflush(stderr);
+    }
+    xbox_log(XBOX_LOG_WARN, XBOX_LOG_HAL,
+        "KfLowerIrql: attempt to raise IRQL from %d to %d (use KfRaiseIrql)",
+        g_current_irql, NewIrql);
+}
+
 /*
  * KfLowerIrql - Lowers IRQL to the specified level.
  * Uses __fastcall (ECX = NewIrql).
  */
 VOID __fastcall xbox_KfLowerIrql(KIRQL NewIrql)
 {
-    if (NewIrql > g_current_irql) {
-        /* A lower that raises the count.
-         *
-         * irql_track works on the edge, so this call crosses the boundary
-         * upwards and increments. The pair that would bring it back down has
-         * already happened, so the depth is now permanently one too high --
-         * and the count is what every device model reads before delivering.
-         * One of these ends interrupts for the rest of the run.
-         *
-         * Loud rather than a filtered warning because of that consequence:
-         * the symptom is a device going silent minutes later, with nothing
-         * connecting it back to here. */
-        static volatile LONG n;
-        if (InterlockedIncrement(&n) <= 20) {
-            fprintf(stderr, "  [IRQLBUG] tid %lu KfLowerIrql(%d) while at %d"
-                    " -- counted as a raise, depth is now stuck\n",
-                    (unsigned long)GetCurrentThreadId(),
-                    (int)NewIrql, (int)g_current_irql);
-            fflush(stderr);
-        }
-        xbox_log(XBOX_LOG_WARN, XBOX_LOG_HAL,
-            "KfLowerIrql: attempt to raise IRQL from %d to %d (use KfRaiseIrql)",
-            g_current_irql, NewIrql);
-    }
+    if (NewIrql > g_current_irql)
+        irql_warn_wrong_lower(NewIrql);
 
     int opened = irql_track(g_current_irql, NewIrql, IRQL_CALLER());
     g_current_irql = NewIrql;
@@ -463,6 +490,7 @@ LARGE_INTEGER __stdcall xbox_KeQueryPerformanceFrequency(void)
 
 static LONGLONG s_time_anchor_100ns;
 static LONGLONG s_time_anchor_counts;
+static ULONGLONG s_time_qpc_offset_100ns;
 static volatile LONG64 s_time_freq_counts;
 static INIT_ONCE s_time_once = INIT_ONCE_STATIC_INIT;
 
@@ -476,6 +504,7 @@ static BOOL CALLBACK anchor_system_time(PINIT_ONCE once, PVOID param, PVOID *ctx
     xbox_RuntimePerformanceCounter(&now);
     s_time_anchor_100ns = ((LONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
     s_time_anchor_counts = now.QuadPart;
+    s_time_qpc_offset_100ns = (ULONGLONG)s_time_anchor_100ns - (ULONGLONG)s_time_anchor_counts;
     WriteRelease64(&s_time_freq_counts, f.QuadPart ? f.QuadPart : 1);
     return TRUE;
 }
@@ -512,12 +541,12 @@ VOID __stdcall xbox_KeQuerySystemTime(PLARGE_INTEGER CurrentTime)
         frequency = ReadAcquire64(&s_time_freq_counts);
     }
     xbox_RuntimePerformanceCounter(&now);
-    delta = now.QuadPart - s_time_anchor_counts;
     if (frequency == 10000000LL) {
-        /* At 10 MHz each counter tick is already 100 ns. */
-        CurrentTime->QuadPart = s_time_anchor_100ns + delta;
+        /* At 10 MHz the anchor offset converts raw runtime ticks directly. */
+        CurrentTime->QuadPart = (LONGLONG)((ULONGLONG)now.QuadPart + s_time_qpc_offset_100ns);
         return;
     }
+    delta = now.QuadPart - s_time_anchor_counts;
 
     CurrentTime->QuadPart = s_time_anchor_100ns
         + (delta / frequency) * 10000000LL
@@ -1253,6 +1282,7 @@ void xbox_ApplyRuntimeClock(const void *prepared)
     InitOnceExecuteOnce(&s_time_once,anchor_system_time,NULL,NULL);
     s_clock_frozen_tick=saved->tick;s_clock_frozen_qpc=saved->qpc;
     s_time_anchor_100ns=saved->system_anchor;s_time_anchor_counts=saved->system_counts;
+    s_time_qpc_offset_100ns = (ULONGLONG)s_time_anchor_100ns - (ULONGLONG)s_time_anchor_counts;
     WriteRelease64(&s_time_freq_counts, saved->system_frequency);
     s_tsc_freq.QuadPart=saved->tsc_frequency;s_tsc_origin.QuadPart=saved->tsc_origin;xbox_KeTickCount=saved->exported_tick;
     s_gpio_field_pin=saved->gpio_field_pin;

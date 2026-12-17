@@ -406,11 +406,13 @@ static inline int64_t recomp_fist(double value, uint16_t control, unsigned bits)
 /** Ring buffer of recent indirect call target VAs. */
 extern volatile uint32_t g_icall_trace[ICALL_TRACE_SIZE];
 
-/** Current write index into the ring buffer. */
-extern volatile uint32_t g_icall_trace_idx;
-
-/** Total count of indirect calls executed. */
+/** The call count also selects the next slot in the power-of-two ring. */
 extern volatile uint64_t g_icall_count;
+
+static __forceinline void recomp_trace_icall_target(uint32_t target) {
+    g_icall_trace[g_icall_count & (ICALL_TRACE_SIZE - 1)] = target;
+    g_icall_count++;
+}
 
 /**
  * Called when an indirect call target cannot be resolved.
@@ -1368,9 +1370,7 @@ extern volatile uint64_t g_icall_guard_misses;
  */
 #define RECOMP_ICALL(xbox_va) do { \
     uint32_t _va = (uint32_t)(xbox_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
+    recomp_trace_icall_target(_va); \
     /* Skip garbage VAs outside code section + kernel thunk range */ \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
@@ -1393,9 +1393,7 @@ extern volatile uint64_t g_icall_guard_misses;
  */
 #define RECOMP_ICALL_SAFE(xbox_va, saved_esp) do { \
     uint32_t _va = (uint32_t)(xbox_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
+    recomp_trace_icall_target(_va); \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
         g_esp = (saved_esp); eax = 0; break; \
@@ -1411,9 +1409,7 @@ extern volatile uint64_t g_icall_guard_misses;
 #define RECOMP_ICALL_SAFE_CC(xbox_va, saved_esp) do { \
     (void)(saved_esp); \
     uint32_t _va = (uint32_t)(xbox_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
+    recomp_trace_icall_target(_va); \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
         g_esp += 4; eax = 0; break; \
@@ -1435,9 +1431,7 @@ extern volatile uint64_t g_icall_guard_misses;
  */
 #define RECOMP_ICALL_SAFE_AT(xbox_va, saved_esp, site) do { \
     uint32_t _va = (uint32_t)(xbox_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
+    recomp_trace_icall_target(_va); \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
         g_esp = (saved_esp); eax = 0; break; \
@@ -1454,9 +1448,7 @@ extern volatile uint64_t g_icall_guard_misses;
 #define RECOMP_ICALL_SAFE_AT_CC(xbox_va, saved_esp, site) do { \
     (void)(saved_esp); \
     uint32_t _va = (uint32_t)(xbox_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
+    recomp_trace_icall_target(_va); \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
         g_esp += 4; eax = 0; break; \

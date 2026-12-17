@@ -15,7 +15,7 @@ import model_continuation
 from matrix_inverse import REGISTER_ARITHMETIC, forward_register_results
 from movie_mmx import lower as lower_movie_mmx
 from street_grid import lower as lower_street_grid
-from sound_lookup import FUNCTION as SOUND_LOOKUP_ENTRY, lower as lower_sound_lookup
+import sound_lookup
 import movie_frame
 import street_native_c
 import street_native_asm
@@ -1915,6 +1915,10 @@ def _native_cpp_catch_edits(batch, row, instructions):
 
 def _reviewed_native_edits(batch, row, instructions=None):
     """Recognize project edits implemented by the native operand or instruction lowering."""
+    if row["name"] == sound_lookup.FUNCTION:
+        # The edits move TEST flags to the negative exit. The native
+        # scan verifies the complete edited continuation before emission.
+        return "".join(i.bytes_hex for i in instructions or ()) == sound_lookup.INSTRUCTIONS
     tail = native_x64_group.native_joined_tail(batch, row)
     if tail and all(ins in (instructions or ()) for ins in tail):
         return True
@@ -2041,12 +2045,12 @@ _REVIEWED_NATIVE_REGIONS = {
 
 
 def _native_direct_services(recipe, roots=()):
-    # A selected street root has its own native entry in the dispatch table.
+    # Selected roots have their own native entries in the dispatch table.
     functions = {row["address"]: row.get("name") for row in recipe["functions"]}
     services = {}
-    for name in (SOUND_LOOKUP_ENTRY, street_native_c.GRID_ENTRY):
+    for name in (sound_lookup.FUNCTION, street_native_c.GRID_ENTRY):
         address = int(name.removeprefix("sub_"), 16)
-        if name == street_native_c.GRID_ENTRY and address in roots:
+        if address in roots:
             continue
         if functions.get(address) != name:
             continue
@@ -2177,7 +2181,8 @@ def _generate_body(batch, row, *, verify_native=False, native_instructions=None)
         declarations.append(table)
     # The native continuation emitter validates the archive field layout.
     before_title_lowering = body
-    body=lower_sound_lookup(body,row['name'])
+    if not verify_native:
+        body = sound_lookup.lower(body, row['name'])
     review_required |= body != before_title_lowering
     before_movie_frame = body
     body = movie_frame.lower(body, row['name'])

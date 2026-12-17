@@ -35,6 +35,9 @@
 #include "../nv2a/nv2a_state.h"
 #include "nv2a_progress.h"
 #include "smt9_scan_stage.h"
+#if defined(_WIN32) && defined(_MSC_VER)
+#pragma comment(lib, "Synchronization.lib")
+#endif
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
@@ -1262,22 +1265,24 @@ static void bridge_NtFreeVirtualMemory(void)
      * decommit zeroes the pages it names, since heap memory stays committed. */
     if (xbox_HeapReclaimEnabled() && base_ptr && size_ptr) {
         uint32_t vm_base = BRIDGE_MEM32(base_ptr);
-        uint32_t left = xbox_HeapBlockSize(vm_base);
-
-        if (left) {
-            if (free_type & 0x8000) {              /* MEM_RELEASE */
-                xbox_HeapFree(vm_base);
+        if (free_type & 0x8000) {              /* MEM_RELEASE */
+            if (xbox_HeapReleaseVirtual(vm_base)) {
                 BRIDGE_MEM32(size_ptr) = 0;
-            } else {
+                g_eax = 0;
+                return;
+            }
+        } else {
+            uint32_t left = xbox_HeapBlockSize(vm_base);
+            if (left) {
                 /* MEM_DECOMMIT keeps the block, but on the console the pages
                  * are gone and a later MEM_COMMIT (a no-op here) brings them
                  * back zeroed. Zero them now so it does. */
                 uint32_t vm_size = BRIDGE_MEM32(size_ptr);
                 uint32_t n = (vm_size && vm_size < left) ? vm_size : left;
                 memset(XBOX_TO_NATIVE(vm_base), 0, n);
+                g_eax = 0;
+                return;
             }
-            g_eax = 0;
-            return;
         }
     }
 
@@ -3843,7 +3848,10 @@ static void kernel_nv2a_tick(void)
         if (shown++ < 8)
             fprintf(stderr, "[NV2A] IRQ -> original ISR %s; PGRAPH pending=0x%08X\n",
                     claimed ? "claimed" : "declined", gpu->pgraph.pending_interrupts);
-        nv2a_fifo_kick(gpu);
+        /* A trapped NOP stops GET until PGRAPH acknowledges it and kicks
+         * the queue under this lock. Pending GPU outputs can still retire. */
+        if (!gpu->pgraph.waiting_for_nop || nv2a_pb_request_progress_pending())
+            nv2a_fifo_kick(gpu);
     }
     qemu_mutex_unlock(&gpu->pfifo.lock);
     guest_cpu_part();
@@ -10166,6 +10174,7 @@ static void bridge_WRITE_PORT_BUFFER_UCHAR(void)
 
 /* The bound entries share bridge identity and stack cleanup with the normal table. */
 #define KERNEL_BOUND_SERVICES(ENTRY) \
+    ENTRY(128, KeQuerySystemTime, 4) \
     ENTRY(160, KfRaiseIrql, 0) \
     ENTRY(161, KfLowerIrql, 0) \
     ENTRY(277, RtlEnterCriticalSection, 4) \
@@ -10244,7 +10253,6 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
     case 125: return  0;  /* KeQueryInterruptTime (void) */
     case 126: return  0;  /* KeQueryPerformanceCounter (void) */
     case 127: return  0;  /* KeQueryPerformanceFrequency (void) */
-    case 128: return  4;  /* KeQuerySystemTime (1) */
     case 129: return  0;  /* KeRaiseIrqlToDpcLevel (void) */
     case 137: return  4;  /* KeRemoveQueueDpc (1) */
     case 139: return  4;  /* KeRestoreFloatingPointState (1) */
@@ -10687,7 +10695,6 @@ static bridge_func_t bridge_for_ordinal(ULONG ordinal)
     /* Timing */
     case 126: return bridge_KeQueryPerformanceCounter;
     case 127: return bridge_KeQueryPerformanceFrequency;
-    case 128: return bridge_KeQuerySystemTime;
     case 149: return bridge_KeSetTimer;
     case 150: return bridge_KeSetTimerEx;
 
@@ -11220,7 +11227,12 @@ static RECOMP_TLS int g_kernel_dispatch_slot = -1;
  * backedge. The original IRQL/IF gate applies before releasing this lock.
  * Interrupt callbacks retain their existing masked device-delivery path. */
 static CRITICAL_SECTION g_guest_cpu;
+#ifdef _WIN32
+/* Published by the next owner, even if the releasing thread has not parked yet. */
+__declspec(align(8)) static volatile LONG64 g_guest_cpu_acquisition;
+#else
 static HANDLE g_guest_cpu_acquired;
+#endif
 static LONG g_guest_cpu_handoff_waiters;
 static int g_guest_cpu_on = -1;
 
@@ -11236,7 +11248,7 @@ typedef struct GuestKernelWait {
 } GuestKernelWait;
 static RECOMP_TLS GuestKernelWait *t_kernel_wait;
 static __forceinline uint32_t kernel_thunk_dispatch_body(int slot, ULONG ordinal,
-    GuestKernelWait *wait, bridge_func_t bound_bridge, int bound_arg_bytes);
+    GuestKernelWait *wait, bridge_func_t bound_bridge, int bound_arg_bytes, int instrument);
 #ifdef SMT9_CHECKPOINT_TEST_HOOK
 void (*g_checkpoint_hook)(void);
 #endif
@@ -11906,21 +11918,35 @@ static int io_is_guest_file(uint32_t file) {
     KE_SHADOW_SLOT *slot=ke_object_slot(file);
     return slot && slot->in_use==4 && slot->object_type==XBOX_KERNEL_DATA_BASE+KDATA_FILE_OBJ_TYPE;
 }
-static uint32_t ke_object_for_handle_typed(HANDLE handle,uint32_t object_type) {
+static int kernel_wait_has_inline_token(const GuestKernelWait *wait);
+static uint32_t ke_object_for_handle_typed(HANDLE handle,uint32_t object_type,const GuestKernelWait *wait) {
     if(!handle || handle==INVALID_HANDLE_VALUE)return 0;
     if(!checkpoint_native_init())recomp_cont_invalid();
+    /* Query the alias being closed. Its source can have been retired or
+     * reused during a wait. Only a successful, non-consuming query proves
+     * the native type. All eligible aliases still require object identity. */
+    struct { LONG type, state; } event;
+    const int native_event=!object_type && wait && wait->object_count==1 &&
+        kernel_wait_has_inline_token(wait) && bridge_resolve_handle(wait->object_tokens_va)==handle &&
+        checkpoint_native.event(handle,0,&event,sizeof event,0)>=0;
     ke_shadow_init();uint32_t address=0;
     EnterCriticalSection(&g_ke_shadow_cs);
-    for(unsigned i=0;i<g_ke_shadow_used_end;i++)if(g_ke_shadow[i].in_use && g_ke_shadow[i].object_type &&
-        (!object_type || g_ke_shadow[i].object_type==object_type) &&
-        checkpoint_native.compare(handle,g_ke_shadow[i].host_handle)==0) {
-        address=g_ke_shadow[i].guest_va;break;
+    for(unsigned i=0;i<g_ke_shadow_used_end;i++) {
+        const KE_SHADOW_SLOT *slot=&g_ke_shadow[i];
+        if(!slot->in_use || !slot->object_type || (object_type && slot->object_type!=object_type))continue;
+        if(native_event && slot->object_type!=XBOX_KERNEL_DATA_BASE+KDATA_EVENT_OBJ_TYPE &&
+           slot->object_type!=XBOX_KERNEL_DATA_BASE+KDATA_TIMER_OBJ_TYPE &&
+           slot->object_type!=XBOX_KERNEL_DATA_BASE+KDATA_IO_COMPLETION_TYPE &&
+           !(slot->in_use==4 && slot->object_type==XBOX_KERNEL_DATA_BASE+KDATA_FILE_OBJ_TYPE))continue;
+        if(checkpoint_native.compare(handle,slot->host_handle)==0) {
+            address=slot->guest_va;break;
+        }
     }
     LeaveCriticalSection(&g_ke_shadow_cs);return address;
 }
 static uint32_t ke_object_for_handle(HANDLE handle)
 {
-    return ke_object_for_handle_typed(handle,0);
+    return ke_object_for_handle_typed(handle,0,0);
 }
 /* The native NT operation checks native object types itself. Only the
  * existing event-backed guest timers need a logical-type check here; do not
@@ -12924,7 +12950,7 @@ NTSTATUS xbox_kernel_close_handle(HANDLE handle) {
     }
     int native_file=xbox_QueryFileHandleDevice(handle,&device);
     object=ke_object_for_handle_typed(handle,
-        native_file ? XBOX_KERNEL_DATA_BASE+KDATA_FILE_OBJ_TYPE : 0);
+        native_file ? XBOX_KERNEL_DATA_BASE+KDATA_FILE_OBJ_TYPE : 0,t_kernel_wait);
     if(device) {
         struct {ULONG values[12];LARGE_INTEGER creation;} basic;
         if(checkpoint_native_snapshot().object(handle,0,&basic,sizeof basic,NULL)>=0)last=basic.values[2]==1;
@@ -13639,12 +13665,31 @@ static void kernel_wait_close_objects(ULONG count,const uint32_t *tokens) {
         if(!handle || xbox_NtClose(handle)<0)recomp_cont_invalid();
     }
 }
+/* An ordinary single-object wait stores its private handle token directly in
+ * the continuation. Guest addresses in older archives cannot have this tag. */
+static int kernel_wait_has_inline_token(const GuestKernelWait *wait)
+{
+    return (wait->object_tokens_va & ~BRIDGE_HANDLE_MASK) == BRIDGE_HANDLE_TAG;
+}
+
+static const uint32_t *kernel_wait_tokens(const GuestKernelWait *wait)
+{
+    return kernel_wait_has_inline_token(wait) ? &wait->object_tokens_va :
+           XBOX_TO_NATIVE(wait->object_tokens_va);
+}
+
+static void kernel_wait_free_token_storage(const GuestKernelWait *wait)
+{
+    if (wait->object_tokens_va && !kernel_wait_has_inline_token(wait))
+        xbox_HeapFree(wait->object_tokens_va);
+}
+
 static void kernel_wait_leave(RecompContFrame *frame) {
     GuestKernelWait *wait=(GuestKernelWait *)frame;
     if (t_kernel_wait!=wait) recomp_cont_invalid();
     if(wait->object_tokens_va && !frame->retained && !checkpoint_root_cancelled()) {
-        kernel_wait_close_objects(wait->object_count,XBOX_TO_NATIVE(wait->object_tokens_va));
-        xbox_HeapFree(wait->object_tokens_va);
+        kernel_wait_close_objects(wait->object_count,kernel_wait_tokens(wait));
+        kernel_wait_free_token_storage(wait);
     }
     t_kernel_wait=wait->parent;
     if (wait->dispatch_started) {
@@ -13687,9 +13732,15 @@ static void kernel_wait_enter(GuestKernelWait *wait,uint32_t slot)
            (slot==UINT32_MAX || (resume!=((6ULL<<32)|function) && resume!=((9ULL<<32)|function) &&
                                 resume!=((11ULL<<32)|function))))recomp_cont_invalid();
         if(wait->slot!=slot || wait->signal_done>1 || wait->native_held>1 ||
-           wait->object_count>MAXIMUM_WAIT_OBJECTS || (wait->object_count && (!wait->object_tokens_va ||
-            (uint64_t)wait->object_tokens_va+wait->object_count*4>xbox_GetMappedSize())) ||
-           (!wait->object_count && wait->object_tokens_va))recomp_cont_invalid();
+           wait->object_count>MAXIMUM_WAIT_OBJECTS ||
+           (!!wait->object_count != !!wait->object_tokens_va))recomp_cont_invalid();
+        if (kernel_wait_has_inline_token(wait)) {
+            uint32_t index = wait->object_tokens_va & BRIDGE_HANDLE_MASK;
+            if (wait->object_count != 1 || !index || index >= BRIDGE_HANDLE_MAX)
+                recomp_cont_invalid();
+        } else if (wait->object_count &&
+                   (uint64_t)wait->object_tokens_va+wait->object_count*4>xbox_GetMappedSize())
+            recomp_cont_invalid();
         if (resume) {
             wait->restoring=(resume>>32)==11?5:(resume>>32)==9?4:(resume>>32)==8?3:(resume>>32)==6?2:1;
             if(wait->restoring==3)wait->resume_esp=g_esp;
@@ -13801,8 +13852,9 @@ NTSTATUS xbox_kernel_wait_acquire(ULONG count,const HANDLE *source,HANDLE *owned
     NTSTATUS status=0;
     if(t_kernel_wait && t_kernel_wait->object_count) {
         if(t_kernel_wait->object_count!=count)recomp_cont_invalid();
+        const uint32_t *saved=kernel_wait_tokens(t_kernel_wait);
         for(ULONG i=0;i<count;i++) {
-            tokens[i]=BRIDGE_MEM32(t_kernel_wait->object_tokens_va+i*4);owned[i]=bridge_resolve_handle(tokens[i]);
+            tokens[i]=saved[i];owned[i]=bridge_resolve_handle(tokens[i]);
             if(!owned[i])recomp_cont_invalid();
         }
     } else {
@@ -13820,11 +13872,16 @@ NTSTATUS xbox_kernel_wait_acquire(ULONG count,const HANDLE *source,HANDLE *owned
             s_handle_private[tokens[copied]&BRIDGE_HANDLE_MASK]=1;
             owned[copied]=alias;
         }
-        if(status>=0 && t_kernel_wait && count) {
-            uint32_t storage=xbox_HeapAlloc(count*sizeof *tokens,16);
+        if(status>=0 && t_kernel_wait) {
+            uint32_t storage;
+            if (count==1) {
+                storage=tokens[0];
+            } else {
+                storage=xbox_HeapAlloc(count*sizeof *tokens,16);
+                if(storage)memcpy(XBOX_TO_NATIVE(storage),tokens,count*sizeof *tokens);
+            }
             if(!storage)status=(NTSTATUS)0xc000009au;
             else {
-                memcpy(XBOX_TO_NATIVE(storage),tokens,count*sizeof *tokens);
                 t_kernel_wait->object_tokens_va=storage;t_kernel_wait->object_count=count;
             }
         }
@@ -13838,7 +13895,7 @@ void xbox_kernel_wait_release_objects(ULONG count,const uint32_t *tokens) {
     int held=t_guest_cpu.held,was_thread=t_guest_cpu.guest_thread;if(!held)guest_cpu_join();
     kernel_wait_close_objects(count,tokens);
     if(t_kernel_wait) {
-        if(t_kernel_wait->object_tokens_va)xbox_HeapFree(t_kernel_wait->object_tokens_va);
+        kernel_wait_free_token_storage(t_kernel_wait);
         t_kernel_wait->object_count=t_kernel_wait->object_tokens_va=t_kernel_wait->signal_done=0;
     }
     if(!held){guest_cpu_part();t_guest_cpu.guest_thread=was_thread;}
@@ -14026,11 +14083,13 @@ static int guest_cpu_enabled(void)
         InitializeCriticalSection(&g_guest_cpu);
         g_guest_cpu_on = e && *e == '1';
         if (g_guest_cpu_on) {
+#ifndef _WIN32
             g_guest_cpu_acquired = CreateEvent(NULL, FALSE, FALSE, NULL);
             if (!g_guest_cpu_acquired) {
                 fprintf(stderr, "[STOP] guest CPU handoff event creation failed\n");
                 exit(5);
             }
+#endif
             fprintf(stderr, "  [KERNEL] guest CPU lock on: one guest thread runs at a time\n");
         }
     }
@@ -14063,7 +14122,14 @@ void guest_cpu_join(void)
         InterlockedIncrement(&g_smt9_scan_waiters.counts.guest);
         EnterCriticalSection(&g_guest_cpu);
         InterlockedDecrement(&g_smt9_scan_waiters.counts.guest);
-        if (ReadAcquire(&g_guest_cpu_handoff_waiters)) SetEvent(g_guest_cpu_acquired);
+        if (ReadAcquire(&g_guest_cpu_handoff_waiters)) {
+#ifdef _WIN32
+            InterlockedIncrement64(&g_guest_cpu_acquisition);
+            WakeByAddressAll((void *)&g_guest_cpu_acquisition);
+#else
+            SetEvent(g_guest_cpu_acquired);
+#endif
+        }
         if (t_guest_cpu_timing) {
             t_guest_cpu_timing->join_ticks += guest_timing_clock() - start;
             t_guest_cpu_timing->join_count++;
@@ -14157,20 +14223,38 @@ void smt9_scan_waiter_handoff(void)
      * before a waiting thread wakes. Hand execution to an existing waiter
      * before rejoining, without imposing a host timer delay. */
     int handoff = InterlockedCompareExchange(&g_smt9_scan_waiters.counts.guest, 0, 0) > 0;
+#ifdef _WIN32
+    LONG64 acquisition;
+#endif
     if (handoff) {
+#ifdef _WIN32
+        acquisition = ReadAcquire64(&g_guest_cpu_acquisition);
+#endif
         InterlockedIncrement(&g_guest_cpu_handoff_waiters);
+#ifndef _WIN32
         ResetEvent(g_guest_cpu_acquired);
+#endif
     }
     t_guest_cpu.held = 0;
     LeaveCriticalSection(&g_guest_cpu);
     uint64_t start = guest_timing_clock();
     if (handoff) {
+#ifdef _WIN32
+        while (ReadAcquire64(&g_guest_cpu_acquisition) == acquisition) {
+            if (!WaitOnAddress(&g_guest_cpu_acquisition, &acquisition, sizeof(acquisition), INFINITE)) {
+                fprintf(stderr, "[STOP] guest CPU handoff wait failed\n");
+                exit(5);
+            }
+        }
+        InterlockedDecrement(&g_guest_cpu_handoff_waiters);
+#else
         DWORD result=WaitForSingleObject(g_guest_cpu_acquired, INFINITE);
         InterlockedDecrement(&g_guest_cpu_handoff_waiters);
         if (result != WAIT_OBJECT_0) {
             fprintf(stderr, "[STOP] guest CPU handoff wait failed\n");
             exit(5);
         }
+#endif
     }
     if (t_guest_cpu_timing) {
         t_guest_cpu_timing->yield_ticks += guest_timing_clock() - start;
@@ -14298,27 +14382,76 @@ static const uint8_t kernel_retain_cpu[XBOX_KERNEL_THUNK_TABLE_SIZE] = {
     [26] = 1, [27] = 1, [265] = 1, [302] = 1, [303] = 1, [312] = 1, /* original exception dispatch */
 };
 
-/* A guest thread can yield at a kernel call only below DISPATCH_LEVEL. */
-static __forceinline void kernel_thunk_dispatch_bound(int slot, ULONG ordinal,
-    bridge_func_t bound_bridge, int bound_arg_bytes)
+static
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void kernel_thunk_deliver_deferred_apcs(int slot, uint32_t apc_thread,
+    uint32_t entry_esp, uint32_t watch_before)
 {
+    if (!recomp_cont_active()) {
+        ke_deliver_thread_apcs(FALSE, apc_thread);
+        return;
+    }
     GuestKernelWait wait;
-    GuestKernelWait *active_wait = NULL;
-    const int tracked = recomp_cont_active();
+    kernel_wait_enter(&wait, (uint32_t)slot);
+    wait.entry_esp = entry_esp;
+    wait.watch_before = watch_before;
+    recomp_cont_site(&wait.frame, (9ULL << 32) | wait.frame.function);
+    ke_deliver_thread_apcs(FALSE, apc_thread);
+    recomp_cont_leave(&wait.frame);
+}
+
+typedef struct KernelDispatchTiming {
+    uint64_t start;
+    ULONGLONG load_started;
+    uint32_t load_caller;
+    int started;
+} KernelDispatchTiming;
+
+static
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void kernel_dispatch_timing_begin(KernelDispatchTiming *timing)
+{
+    timing->start = guest_timing_clock();
+    timing->load_caller = g_esp ? BRIDGE_MEM32(g_esp) : 0;
+    timing->load_started = GetTickCount64();
+    timing->started = 1;
+}
+
+static
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void kernel_dispatch_timing_end(ULONG ordinal, const KernelDispatchTiming *timing)
+{
+    const int started = timing->started;
+    const ULONGLONG load_started = started ? timing->load_started : 0;
+    const ULONGLONG load_elapsed = GetTickCount64() - load_started;
+    if (load_elapsed >= 100)
+        fprintf(stderr, "  [KWAIT] t_ms=%llu tid=%lu ordinal=%u from=%08X elapsed_ms=%llu result=%08X\n",
+                (unsigned long long)load_started, (unsigned long)GetCurrentThreadId(),
+                ordinal, started ? timing->load_caller : 0, (unsigned long long)load_elapsed, g_eax);
+    t_guest_cpu_timing->dispatch_ticks += guest_timing_clock() - (started ? timing->start : 0);
+    t_guest_cpu_timing->dispatch_count++;
+}
+
+/* A guest thread can yield at a kernel call only below DISPATCH_LEVEL. */
+static __forceinline void kernel_thunk_dispatch_run(int slot, ULONG ordinal,
+    bridge_func_t bound_bridge, int bound_arg_bytes, GuestKernelWait *active_wait, int defer_wait, int instrument)
+{
     const int valid_slot = bound_bridge || (unsigned)slot < XBOX_KERNEL_THUNK_TABLE_SIZE;
-    /* IRQL changes and the native critical-section bridges cannot execute
-     * guest callbacks or save here. A contended native lock can drop the
-     * CPU, but the return APC is the first observable continuation site. */
-    const int defer_wait = tracked &&
-        (ordinal == 129 || ordinal == 160 || ordinal == 161 || ordinal == 277 || ordinal == 294) &&
-        !recomp_cont_restore_pending();
     const uint32_t entry_esp = defer_wait ? g_esp : 0;
     uint32_t watch_before = 0;
-    if (tracked && !defer_wait) {
-        kernel_wait_enter(&wait, (uint32_t)slot);
-        active_wait = &wait;
-        if (wait.restoring == 4) goto final_apcs;
-    }
+    if (active_wait && active_wait->restoring == 4) goto final_apcs;
     int held = t_guest_cpu.held;
     if (held && (ordinal >= sizeof(kernel_retain_cpu) || !kernel_retain_cpu[ordinal]) &&
         xbox_CurrentIrql() < DISPATCH_LEVEL) {
@@ -14327,25 +14460,24 @@ static __forceinline void kernel_thunk_dispatch_bound(int slot, ULONG ordinal,
     }
     t_guest_cpu.dispatch_depth++;
     if (active_wait) active_wait->dispatch_started = 1;
-    uint64_t start = guest_timing_clock();
-    uint32_t load_caller = t_guest_cpu_timing && g_esp ? BRIDGE_MEM32(g_esp) : 0;
-    ULONGLONG load_started = t_guest_cpu_timing ? GetTickCount64() : 0;
+    KernelDispatchTiming timing;
+    if (instrument) {
+        timing.started = 0;
+        if (t_guest_cpu_timing)
+            kernel_dispatch_timing_begin(&timing);
+    }
     if (valid_slot) {
-        watch_before = kernel_thunk_dispatch_body(slot, ordinal, active_wait, bound_bridge, bound_arg_bytes);
+        watch_before = kernel_thunk_dispatch_body(slot, ordinal, active_wait, bound_bridge, bound_arg_bytes, instrument);
     } else {
         fprintf(stderr, "  [KERNEL] bad slot %d\n", slot);
         g_eax = 0;
         g_esp += 4;  /* pop dummy return address */
     }
     if (t_guest_cpu_timing) {
-        ULONGLONG load_elapsed = GetTickCount64()-load_started;
-        if (load_elapsed >= 100)
-            fprintf(stderr, "  [KWAIT] t_ms=%llu tid=%lu ordinal=%u from=%08X elapsed_ms=%llu result=%08X\n",
-                    (unsigned long long)load_started, (unsigned long)GetCurrentThreadId(),
-                    ordinal,
-                    load_caller, (unsigned long long)load_elapsed, g_eax);
-        t_guest_cpu_timing->dispatch_ticks += guest_timing_clock() - start;
-        t_guest_cpu_timing->dispatch_count++;
+        /* Timing can first be enabled inside a bridge. With no entry
+         * instrumentation the initial state is always the same. */
+        static const KernelDispatchTiming not_started = {0};
+        kernel_dispatch_timing_end(ordinal, instrument ? &timing : &not_started);
     }
     t_guest_cpu.dispatch_depth--;
     if (active_wait) active_wait->dispatch_started = 0;
@@ -14359,15 +14491,71 @@ final_apcs: ;
     if (!t_guest_cpu.dispatch_depth && t_guest_cpu.guest_thread && ke_apc_delivery_thread(FALSE, &apc_thread, recomp_cont_recovering(KERNEL_CONT_APC), 0)) {
         /* The saved return boundary is needed when a callback can suspend. */
         if (defer_wait) {
-            kernel_wait_enter(&wait, (uint32_t)slot);
-            wait.entry_esp = entry_esp;
-            wait.watch_before = watch_before;
-            active_wait = &wait;
+            kernel_thunk_deliver_deferred_apcs(slot, apc_thread, entry_esp, watch_before);
+            return;
         }
-        if (active_wait) recomp_cont_site(&wait.frame, (9ULL << 32) | wait.frame.function);
+        if (active_wait)
+            recomp_cont_site(&active_wait->frame, (9ULL << 32) | active_wait->frame.function);
         ke_deliver_thread_apcs(FALSE, apc_thread);
     }
-    if (active_wait) recomp_cont_leave(&wait.frame);
+}
+
+static __forceinline void kernel_thunk_dispatch_tracked(int slot, ULONG ordinal,
+    bridge_func_t bound_bridge, int bound_arg_bytes)
+{
+    GuestKernelWait wait;
+    kernel_wait_enter(&wait, (uint32_t)slot);
+    kernel_thunk_dispatch_run(slot, ordinal, bound_bridge, bound_arg_bytes, &wait, 0, 1);
+    recomp_cont_leave(&wait.frame);
+}
+
+static
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void kernel_thunk_dispatch_resume(int slot, ULONG ordinal,
+    bridge_func_t bound_bridge, int bound_arg_bytes)
+{
+    kernel_thunk_dispatch_tracked(slot, ordinal, bound_bridge, bound_arg_bytes);
+}
+
+/* Keep the optional log, memory watch and timing machinery in one
+ * out-of-line instantiation of the same dispatcher. A service can still
+ * register timing after entry, so the exit test stays unconditional. */
+static
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void kernel_thunk_dispatch_instrumented(int slot, ULONG ordinal,
+    bridge_func_t bound_bridge, int bound_arg_bytes, int defer_wait)
+{
+    kernel_thunk_dispatch_run(slot, ordinal, bound_bridge, bound_arg_bytes, 0, defer_wait, 1);
+}
+
+static __forceinline void kernel_thunk_dispatch_bound(int slot, ULONG ordinal,
+    bridge_func_t bound_bridge, int bound_arg_bytes)
+{
+    /* These leaf services cannot change continuation ownership on a
+     * normal return. Only recovery needs the active chain on entry.
+     * Capture the original stack pointer before the bridge pops it. */
+    const int can_defer = ordinal == 128 || ordinal == 129 || ordinal == 160 ||
+        ordinal == 161 || ordinal == 277 || ordinal == 294;
+    if ((!can_defer || recomp_cont_restore_pending()) && recomp_cont_active()) {
+        if (can_defer)
+            kernel_thunk_dispatch_resume(slot, ordinal, bound_bridge, bound_arg_bytes);
+        else
+            kernel_thunk_dispatch_tracked(slot, ordinal, bound_bridge, bound_arg_bytes);
+        return;
+    }
+    if (bound_bridge && (g_kernel_log_budget > 0 || g_kernel_watch_va || t_guest_cpu_timing)) {
+        kernel_thunk_dispatch_instrumented(slot, ordinal, bound_bridge, bound_arg_bytes, can_defer);
+        return;
+    }
+    kernel_thunk_dispatch_run(slot, ordinal, bound_bridge, bound_arg_bytes, NULL, can_defer, !bound_bridge);
 }
 
 /* Keep the optional summary buffer off the normal dispatch stack. */
@@ -14431,11 +14619,11 @@ void kernel_thunk_log_call(int slot, ULONG ordinal, long log_budget)
 }
 
 static __forceinline uint32_t kernel_thunk_dispatch_body(int slot, ULONG ordinal,
-    GuestKernelWait *wait, bridge_func_t bound_bridge, int bound_arg_bytes)
+    GuestKernelWait *wait, bridge_func_t bound_bridge, int bound_arg_bytes, int instrument)
 {
     const bridge_func_t bridge = bound_bridge ? bound_bridge : g_slot_bridges[slot];
     uint32_t _watch_before = 0;
-    const long log_budget = g_kernel_log_budget;
+    const long log_budget = instrument ? g_kernel_log_budget : 0;
     if (wait && wait->restoring == 5) {
         _watch_before = wait->watch_before;
         wait->restoring = 0;
@@ -14451,7 +14639,7 @@ static __forceinline uint32_t kernel_thunk_dispatch_body(int slot, ULONG ordinal
     if (log_budget > 0) {
         ++g_kernel_call_count;
         kernel_thunk_log_call(slot, ordinal, log_budget);
-    } else if (g_kernel_watch_va) {
+    } else if (instrument && g_kernel_watch_va) {
         ++g_kernel_call_count;
     }
 
@@ -14474,7 +14662,7 @@ static __forceinline uint32_t kernel_thunk_dispatch_body(int slot, ULONG ordinal
      * ordinal directly, which is the one fact those tools cannot give.
      *
      * Set g_kernel_watch_va to arm; zero (the default) costs one compare. */
-    if (g_kernel_watch_va) {
+    if (instrument && g_kernel_watch_va) {
         _watch_before = BRIDGE_MEM32(g_kernel_watch_va);
         /* Reporting only on change misses the case that matters most: a value
          * that was already wrong before the first call sampled it. Printing
@@ -14511,7 +14699,7 @@ bridge_completed: ;
      * above; now pop the args. */
     g_esp += bound_bridge ? bound_arg_bytes : g_slot_arg_bytes[slot];
 
-    if (g_kernel_watch_va) {
+    if (instrument && g_kernel_watch_va) {
         uint32_t _after = BRIDGE_MEM32(g_kernel_watch_va);
         if (_after != _watch_before) {
             fprintf(stderr,

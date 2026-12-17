@@ -54,11 +54,42 @@ static inline void recomp_cont_site_inline(RecompContFrame *frame, uint64_t site
     if (recomp_cont_head != frame) recomp_cont_invalid();
     frame->site = site;
 }
+
+#if defined(_MSC_VER)
+#define RECOMP_CONT_INLINE __forceinline
+#else
+#define RECOMP_CONT_INLINE inline
+#endif
+
+/* Internal to the checked exit below. The owner must already match. */
+void recomp_cont_leave_with_jumps(RecompContFrame *);
+static RECOMP_CONT_INLINE void recomp_cont_unlink(RecompContFrame *f) {
+    recomp_cont_head = f->parent;
+    if (f->on_leave) f->on_leave(f);
+}
+
+static RECOMP_CONT_INLINE void recomp_cont_leave_inline(RecompContFrame *f) {
+    if (recomp_cont_head != f) {
+        recomp_cont_invalid();
+        return;
+    }
+    if (f->jumps) {
+        recomp_cont_leave_with_jumps(f);
+        return;
+    }
+    recomp_cont_unlink(f);
+}
+
+#undef RECOMP_CONT_INLINE
+
 int recomp_cont_active(void);
 int recomp_cont_recovering(uint32_t function);
 int recomp_cont_restore_pending(void);
 int recomp_cont_snapshot_ready(void);
 uint32_t recomp_cont_root_function(void);
+/* One pending producer per thread. It must publish before another
+ * continuation is entered or the live chain is inspected. */
+void recomp_cont_defer(void (*publish)(void));
 RecompContFrame *recomp_cont_current(void);
 void recomp_cont_jump_bind(RecompContFrame *, uint32_t, uint64_t);
 size_t recomp_cont_jump_count(const RecompContFrame *);

@@ -311,6 +311,12 @@ static FILE *refresh_packet;
 static XboxGuestRegisters refresh_resume_registers;
 static unsigned refresh_callbacks;
 static void probe_guest(void) {
+    if(mode==9) {
+        assert(!t_kernel_wait);
+        refresh_callbacks++;
+        g_esp+=16;
+        return;
+    }
     if(mode==7 || mode==8) {
         RecompContFrame loop;
         uint64_t resume=recomp_cont_enter(&loop,0x20000,NULL,0);
@@ -472,6 +478,32 @@ static void diagnostic_summary_probe(int enabled) {
     diagnostic_call(289,bridge_RtlInitAnsiString,2,args);
     assert(g_eax==0 && !BRIDGE_MEM32(0x7000) && g_kernel_call_count==(enabled?206:1));
     fprintf(stderr,"[DIAGNOSTIC_WATCH] original bridge/status/stack and active diagnostics retained\n");
+
+    /* The same fixed import can be called with and without diagnostics.
+     * A watched clock write changes the high dword from zero. */
+    const uint32_t top = g_esp, output = 0x40000;
+    g_slot_ordinals[0] = 128;
+    kernel_init_function_slot(0, 128);
+    GuestCpuTiming timing = {0};
+    for (unsigned mask = 0; mask < 4; mask++) {
+        const unsigned watched = mask & 1, timed = mask >> 1;
+        const int64_t calls = g_kernel_call_count;
+        const uint64_t ticks = timing.dispatch_count;
+        g_kernel_watch_va = watched ? output + 4 : 0;
+        t_guest_cpu_timing = timed ? &timing : 0;
+        BRIDGE_MEM32(output + 4) = 0;
+        g_esp = top - 8;
+        BRIDGE_MEM32(g_esp) = 0x13579;
+        BRIDGE_MEM32(g_esp + 4) = output;
+        recomp_func_t query = recomp_lookup_kernel(KERNEL_VA_BASE);
+        assert(query == kernel_entry_KeQuerySystemTime);
+        query();
+        assert(g_esp == top && !g_eax && BRIDGE_MEM32(output + 4));
+        assert(g_kernel_call_count == calls + (enabled || watched));
+        assert(timing.dispatch_count == ticks + timed);
+    }
+    t_guest_cpu_timing = 0;
+    g_kernel_watch_va = 0;
 }
 static int fixture_file_logging;
 static void diagnostic_load_probe(int enabled,const char *xbe_path,const char *directory) {
@@ -538,6 +570,15 @@ static void refresh_install_saved_apc(void) {
     assert(recomp_cont_recovering(KERNEL_CONT_APC));
 }
 
+static void refresh_queue_apc(uint32_t thread) {
+    BRIDGE_MEM8(thread + 0x4b) = 1;
+    uint32_t apc = xbox_HeapAlloc(0x28, 16);
+    assert(apc);
+    ke_initialize_apc(apc, thread, KERNEL_POOL_FREE_APC, KERNEL_POOL_FREE_APC,
+                      0x20000, 0, 0);
+    assert(ke_insert_apc(apc, 0, 0));
+}
+
 static void fixture_apc_refresh(void) {
     assert(!recomp_cont_current());
     uint32_t prior_pcr = g_fs_base;
@@ -551,12 +592,7 @@ static void fixture_apc_refresh(void) {
     recomp_cont_site(&refresh_root, (2ULL << 32) | 0x11000);
 
     /* Produce the saved chain through the real pending APC and guest callback. */
-    BRIDGE_MEM8(thread + 0x4b) = 1;
-    uint32_t apc = xbox_HeapAlloc(0x28, 16);
-    assert(apc);
-    ke_initialize_apc(apc, thread, KERNEL_POOL_FREE_APC, KERNEL_POOL_FREE_APC,
-                      0x20000, 0, 0);
-    assert(ke_insert_apc(apc, 0, 0));
+    refresh_queue_apc(thread);
     refresh_packet = tmpfile();
     assert(refresh_packet);
     mode = 7;
@@ -585,6 +621,18 @@ static void fixture_apc_refresh(void) {
     assert(fclose(refresh_packet) == 0);
     refresh_packet = NULL;
     recomp_cont_leave(&refresh_root);
+
+    /* With no saved parent, a leaf call still delivers its pending APC
+     * without pushing a kernel wait around the callback. */
+    assert(!recomp_cont_active());
+    refresh_queue_apc(thread);
+    refresh_callbacks = 0;
+    mode = 9;
+    const uint32_t output = 0x40000;
+    diagnostic_call(128, bridge_KeQuerySystemTime, 1, &output);
+    assert(refresh_callbacks == 1 && !BRIDGE_MEM8(thread + 0x49));
+    assert(!t_kernel_wait && !recomp_cont_active());
+
     xbox_IrqlBindThreadPcr(prior_pcr);
     xbox_HeapFree(tib);
     puts("APC_REFRESH pending/hook/recovery/callback/parent/interrupt state PASS");
@@ -647,12 +695,22 @@ int main(int argc,char **argv) {
         recomp_cont_site(&critical_caller,(1ULL<<32)|0x11000);
         const uint64_t contended_joins=t_guest_cpu_timing->join_count;
         const uint32_t critical_stack=g_esp;
+        const uint32_t *window = smt9_scan_rebind_thread_window();
+        assert(window == &g_fs_base);
+        unsigned published = 0;
+        xbox_DeferGuestFp(publish_wait_fp, &published);
         critical_call(277);
+        /* A contended enter gives up the CPU and publishes deferred state. */
+        assert(!xbox_EndDeferredGuestFp() && published == 1);
+        assert(smt9_scan_rebind_thread_window() == window);
         assert(t_guest_cpu.held && t_guest_cpu.guest_thread && !t_guest_cpu.dispatch_depth);
         assert(t_guest_cpu_timing->join_count==contended_joins+1);
         assert(ReadAcquire(&g_cs_contention_reports)==native_wait_report+1);
         assert(recomp_cont_current()==&critical_caller && !t_kernel_wait && g_esp==critical_stack);
+        xbox_DeferGuestFp(publish_wait_fp, &published);
         critical_call(294);
+        assert(xbox_EndDeferredGuestFp() && published == 1);
+        assert(smt9_scan_rebind_thread_window() == window);
         recomp_cont_leave(&critical_caller);
         assert(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0);CloseHandle(worker);CloseHandle(native_cs_entered);
         LARGE_INTEGER frequency,begin,end;assert(QueryPerformanceFrequency(&frequency));
@@ -664,12 +722,20 @@ int main(int argc,char **argv) {
         assert(t_guest_cpu.held && xbox_CurrentIrql()==DISPATCH_LEVEL && t_guest_cpu_timing->join_count==before);xbox_KfLowerIrql(PASSIVE_LEVEL);
         assert(fast_joins==0 && leave_joins==0 && pair_joins==0);guest_cpu_part();
     } else if(strcmp(argv[1],"event_idle")==0) {
+#ifdef _WIN32
+        const LONG64 acquisition=ReadAcquire64(&g_guest_cpu_acquisition);
+#else
         assert(ResetEvent(g_guest_cpu_acquired));
+#endif
         LARGE_INTEGER frequency,begin,end;assert(QueryPerformanceFrequency(&frequency));
         QueryPerformanceCounter(&begin);
         for(unsigned i=0;i<100000;i++){guest_cpu_part();guest_cpu_join();}
         QueryPerformanceCounter(&end);
+#ifdef _WIN32
+        const DWORD state=ReadAcquire64(&g_guest_cpu_acquisition)==acquisition?WAIT_TIMEOUT:WAIT_OBJECT_0;
+#else
         DWORD state=WaitForSingleObject(g_guest_cpu_acquired,0);
+#endif
         fprintf(stderr,"idle CPU joins:100000 ns/join=%g event=%lu\n",(double)(end.QuadPart-begin.QuadPart)*1e9/frequency.QuadPart/100000,state);
         assert(state==WAIT_TIMEOUT);guest_cpu_part();
     } else if(strcmp(argv[1],"handoff_stress")==0) {
@@ -904,6 +970,7 @@ def test_original_dispatch_diagnostic_budget(native_thread_probe,enabled):
     assert result.returncode==0,result.stdout+result.stderr
     assert "[DIAGNOSTIC_WATCH]" in result.stderr and "[KWATCH]" in result.stderr
     assert ("[KERNEL] summary:" in result.stderr)==enabled
+    assert result.stderr.count("[KWATCH] ordinal 128 changed Xbox VA 0x00040004:") == 2
 
 
 @pytest.mark.parametrize("enabled",[False,True],ids=["off","on"])

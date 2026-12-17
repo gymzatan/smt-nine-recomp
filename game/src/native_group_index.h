@@ -30,13 +30,15 @@ static inline int native_group_index_allocate(NativeGroupIndex *index, size_t co
 
 static inline NativeGroupIndexSlot *native_group_index_slot(const NativeGroupIndex *index, uint64_t key)
 {
-    uint64_t mixed = key;
-    mixed ^= mixed >> 33;
-    mixed *= UINT64_C(0xff51afd7ed558ccd);
-    mixed ^= mixed >> 33;
-    size_t slot = (size_t)mixed & index->mask;
+    /* Mix the owner and the guest address with one multiply. Take the
+     * high word so low alignment bits do not dictate the initial slot. */
+    const uint64_t mixed = key * UINT64_C(0x9e3779b97f4a7c15);
+    size_t slot = (size_t)(mixed >> 32) & index->mask;
+    /* With a power-of-two capacity, successive increments 1, 2, 3, ...
+     * visit every slot once before repeating a slot. */
+    size_t step = 1;
     while (index->slots[slot].key && index->slots[slot].key != key)
-        slot = (slot + 1) & index->mask;
+        slot = (slot + step++) & index->mask;
     return index->slots + slot;
 }
 

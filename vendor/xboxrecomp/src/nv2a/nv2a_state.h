@@ -254,7 +254,24 @@ void nv2a_vblank_tick(NV2AState *d);
 /* For native FIFO packets after verifying the Kelvin class and renderer. */
 void pgraph_native_program_load(NV2AState *d, uint32_t param);
 void pgraph_native_constant_load(NV2AState *d, uint32_t param);
-void nv2a_pb_exec_vertex_load(bool program, uint32_t param);
+void nv2a_pb_exec_vertex_load(uint32_t subchannel, bool program, uint32_t param);
+
+/* A nonzero constant row or an array descriptor. Zero denotes another method. */
+enum { NV2A_INPUT_OFFSET = 0xFE, NV2A_INPUT_FORMAT = 0xFF };
+unsigned nv2a_vertex_input_slot(uint32_t method);
+void nv2a_pb_exec_vertex_input(uint32_t subchannel, uint32_t method, uint32_t param, unsigned input);
+
+static inline uint32_t pgraph_publish_context(NV2AState *d, uint32_t subchannel)
+{
+    struct PGRAPHState *pg = &d->pgraph;
+    const uint32_t *context = &pg->regs[NV_PGRAPH_CTX_CACHE1 + subchannel * 4];
+    pg->regs[NV_PGRAPH_CTX_SWITCH1] = context[0x00];
+    pg->regs[NV_PGRAPH_CTX_SWITCH2] = context[0x20];
+    pg->regs[NV_PGRAPH_CTX_SWITCH3] = context[0x40];
+    pg->regs[NV_PGRAPH_CTX_SWITCH4] = context[0x60];
+    pg->regs[NV_PGRAPH_CTX_SWITCH5] = context[0x80];
+    return pg->regs[NV_PGRAPH_CTX_SWITCH1] & NV_PGRAPH_CTX_SWITCH1_GRCLASS;
+}
 
 void pgraph_method(NV2AState *d, uint32_t subchannel,
                    uint32_t method, uint32_t param);

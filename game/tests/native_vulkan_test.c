@@ -13,8 +13,8 @@ static void ok(int value) {
 static void *resource(void *p) {ok(p!=NULL);return p;}
 static void check_original_shaders(void) {
     char *fixed=resource(d3d8_vsh_fixed_source(0));
-    const char *sources[]={d3d8_vsh_geometry_source(),d3d8_vsh_geometry_source(),
-        d3d8_vsh_geometry_source(),fixed};
+    const char *sources[]={d3d8_vsh_geometry_source(0),d3d8_vsh_geometry_source(0),
+        d3d8_vsh_geometry_source(0),fixed};
     const char *entries[]={"main","main_line","main_point","main_fixed"};
     for(unsigned i=0;i<4;i++) {
         NvkShader *shader=resource(nvk_shader_create(sources[i],entries[i],i==3?VK_SHADER_STAGE_VERTEX_BIT:VK_SHADER_STAGE_GEOMETRY_BIT));
@@ -110,7 +110,34 @@ static void check_queued_image_upload(int tight) {
     free(large_output);nvk_image_destroy(large);
     fprintf(stderr,"[QUEUED IMAGE UPLOAD] pitched/cube/volume/R32 repeated writes and temporary sources passed without per-image submit/wait\n");
 }
+static void check_image_lifetimes(void) {
+    enum { count=35, width=64, pixels=width*width };
+    NvkImage *images[count];
+    uint32_t values[pixels],expected[count];
+    for(unsigned i=0;i<count;++i)images[i]=0;
+    for(unsigned pass=0;pass<2;++pass) {
+        if(pass) {
+            for(unsigned i=0;i<count;i+=3) {
+                nvk_image_destroy(images[i]);
+                images[i]=0;
+            }
+        }
+        for(unsigned i=0;i<count;++i)if(!images[i]) {
+            images[i]=resource(nvk_image_create(width,width,1,VK_FORMAT_B8G8R8A8_UNORM,0));
+            expected[i]=0xff000000u|(pass<<20)|(i<<12);
+            for(unsigned j=0;j<pixels;++j)values[j]=expected[i]|j;
+            ok(nvk_image_upload(images[i],values,width*4));
+        }
+    }
+    for(unsigned i=count;i-- > 0;) {
+        ok(nvk_image_read(images[i],values,width*4));
+        for(unsigned j=0;j<pixels;++j)assert(values[j]==(expected[i]|j));
+        nvk_image_destroy(images[i]);
+    }
+    fprintf(stderr,"[IMAGE LIFETIMES] 35 independent images passed after interleaved destruction and replacement\n");
+}
 static void check_images(void) {
+    check_image_lifetimes();
     check_queued_image_upload(0);
     check_queued_image_upload(1);
     check_readback_storage();
@@ -241,6 +268,42 @@ static void check_effective_pipeline_state(const NvkDraw *original) {
     ok(nvk_depth_clear(draw.depth,VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,1,0,NULL));
     fprintf(stderr,"[PIPELINE EFFECTIVE] 8193 disabled-state combinations and enabled stencil/depth/blend/logic pixels passed\n");
 }
+static void check_draw_ranges(const NvkDraw *original,int indexed) {
+    /* The two ranges draw opposite halves. Reading the wrong uploaded range
+     * or losing the nonzero first index leaves one triangle missing. */
+    float ranges[2][6][32]={0};
+    assert(original->stride==sizeof ranges[0][0] && original->vertex_bytes==sizeof ranges[0]);
+    for(unsigned i=0;i<2;i++) {
+        const size_t part=3*original->stride;
+        memcpy(ranges[i][3*i],(const unsigned char *)original->vertices+part*i,part);
+    }
+    const uint32_t indices[2][6]={{0,1,2,0,0,0},{0,0,0,3,4,5}};
+    const float black[4]={0,0,0,1};
+    uint32_t pixels[24][32],offset[2]={0};
+    uint64_t generation[2]={0};
+    NvkDraw draw=*original;
+    draw.depth_test=draw.depth_write=0;
+    draw.query=0;
+    draw.draw_count=3;
+    for(unsigned pass=0;pass<2;pass++) {
+        ok(nvk_image_clear(draw.color,black));
+        for(unsigned i=0;i<3;i++) {
+            unsigned part=(i+pass)&1;
+            draw.vertices=ranges[part];
+            draw.indices=indexed?indices[part]:0;
+            draw.draw_first=part*3;
+            draw.upload_generation=&generation[part];
+            draw.upload_offset=&offset[part];
+            ok(nvk_draw(&draw));
+            assert(!!draw.uploaded==(pass==0 && i<2));
+        }
+        assert(generation[0]==generation[1] && offset[0]!=offset[1]);
+        ok(nvk_image_read(draw.color,pixels,sizeof pixels[0]));
+        for(unsigned y=0;y<24;y++)for(unsigned x=0;x<32;x++)
+            assert(pixels[y][x]==(x>=4 && x<28 && y>=4 && y<20?0xff4099bf:0xff000000));
+    }
+    ok(nvk_image_clear(draw.color,black));
+}
 static void check_constant_vertex_bindings(const NvkDraw *original,
                                            const float original_vertices[6][32]) {
     NvkDraw draw = *original;
@@ -305,6 +368,9 @@ static void check_constant_vertex_bindings(const NvkDraw *original,
             size_t uploaded_bytes=sizeof packed+(indexed?sizeof indices:0);
             ok(nvk_read_upload(upload_generation,upload_offset,uploaded,uploaded_bytes));
             assert(!memcmp(uploaded,packed,sizeof packed));
+            /* A matching slot alone cannot validate a stale generation or range. */
+            assert(!nvk_read_upload(upload_generation^(UINT64_C(1)<<63),upload_offset,uploaded,uploaded_bytes));
+            assert(!nvk_read_upload(upload_generation,UINT32_MAX,uploaded,uploaded_bytes));
             if(indexed)assert(!memcmp(uploaded+sizeof packed,indices,sizeof indices));
             ok(nvk_image_read(color,actual,sizeof actual[0]));
             assert(!memcmp(expected,actual,sizeof actual));
@@ -359,6 +425,8 @@ static void check_original_draw(void) {
     draw.color_mask=15;draw.query=resource(nvk_query_create());
     uint64_t generation=0;uint32_t upload_offset=0;
     draw.upload_generation=&generation;draw.upload_offset=&upload_offset;
+    check_draw_ranges(&draw,1);
+    check_draw_ranges(&draw,0);
     check_constant_vertex_bindings(&draw,vertices);
     check_effective_pipeline_state(&draw);
     ok(nvk_draw(&draw));uint64_t samples=0;ok(nvk_query_result(draw.query,&samples,1)==1);assert(samples==24*16);
@@ -399,8 +467,8 @@ static void check_original_draw(void) {
     ok(nvk_draw(&draw));assert(draw.uploaded==0);
     ok(nvk_query_result(draw.query,&samples,1)==1);assert(samples==0);
 
-    /* Captured street draw: 16 MiB chunk, 2048 free bytes, resident vertices,
-     * shared bindings 1/9 and unchanged 496/272/960/224-byte uniform blocks. */
+    /* Captured street draw with little vertex upload space remaining.
+     * Its resident vertices and new constants use independent storage. */
     {
         NvkDraw stable=draw;stable.query=NULL;stable.depth_test=stable.depth_write=stable.stencil=0;
         uint32_t extra_constants[240]={0},extra_geometry[56]={0};
@@ -409,17 +477,18 @@ static void check_original_draw(void) {
         stable.uniforms[5]=(NvkUniform){extra_geometry,sizeof extra_geometry,10};
         stable.uniform_count=6;
         assert(sizeof constants==496 && sizeof pixel==272);
-        for(unsigned changed=0;changed<2;changed++) {
+        for(unsigned changed=0;changed<4;changed++) {
+            if(changed==3)extra_geometry[0]=3;
             const size_t capacity=16*1024*1024,remaining=changed?1024:2048;
             uint64_t stable_generation=0;uint32_t stable_offset=0;
             stable.upload_generation=&stable_generation;stable.upload_offset=&stable_offset;
             ok(nvk_image_clear(color,black));ok(nvk_draw(&stable));
-            stable_generation=0;uint64_t copied=g_nvk_timings[7];ok(nvk_draw(&stable));
-            assert(stable.uploaded && g_nvk_timings[7]-copied==stable.vertex_bytes);
+            assert(stable.uploaded);
             size_t used=stable_offset+stable.vertex_bytes;
-            assert(used%4==0 && used<capacity-remaining);
-            size_t fill=capacity-remaining-used,big_rows=fill/4096,tail=fill%4096;
-            unsigned char *payload=resource(calloc(1,fill));
+            assert(used%4==0 && used<=capacity);
+            size_t fill=used<capacity-remaining?capacity-remaining-used:0;
+            size_t big_rows=fill/4096,tail=fill%4096;
+            unsigned char *payload=fill?resource(calloc(1,fill)):NULL;
             NvkImage *big=NULL,*last=NULL;
             if(big_rows){big=resource(nvk_image_create(1024,(unsigned)big_rows,1,VK_FORMAT_B8G8R8A8_UNORM,0));ok(nvk_image_upload(big,payload,4096));}
             if(tail){last=resource(nvk_image_create((unsigned)(tail/4),1,1,VK_FORMAT_B8G8R8A8_UNORM,0));ok(nvk_image_upload(last,payload,tail));}
@@ -428,18 +497,34 @@ static void check_original_draw(void) {
             for(unsigned i=0;i<8;i++)ok(nvk_draw(&stable));
             uint64_t stable_submits=g_nvk_timings[4]-submitted;
             assert(stable_submits==0);
-            if(changed) {
+            if(changed==1) {
+                const uint64_t uploaded=g_nvk_timings[7];
+                extra_geometry[0]=1;
+                ok(nvk_draw(&stable));
+                assert(g_nvk_timings[7]-uploaded==sizeof extra_geometry);
+            } else if(changed==2) {
                 /* These fields are not sampled by this original V0 shader. */
                 constants.c0[0][0]=.25f;pixel.stipple_pattern[31]=1;
                 extra_constants[0]=1;extra_geometry[0]=1;
                 ok(nvk_draw(&stable));
-                assert(g_nvk_timings[4]-submitted==1);
+            } else if(changed==3) {
+                /* A return to the earlier exact value reuses its offset.
+                 * Only the intervening value needs a new upload. */
+                const uint64_t uploaded=g_nvk_timings[7];
+                uint32_t intermediate[56]={2};
+                NvkDraw repeated_binding=stable;
+                repeated_binding.uniforms[6]=stable.uniforms[5];
+                repeated_binding.uniforms[5]=(NvkUniform){intermediate,sizeof intermediate,10};
+                repeated_binding.uniform_count=7;
+                ok(nvk_draw(&repeated_binding));
+                assert(g_nvk_timings[7]-uploaded==sizeof extra_geometry);
             }
+            assert(g_nvk_timings[4]-submitted==0);
             uint64_t serial=nvk_submit();ok(nvk_wait(serial));
-            assert(g_nvk_timings[4]-submitted==(changed?2:1));
+            assert(g_nvk_timings[4]-submitted==1);
             ok(nvk_image_read(color,repeated,sizeof repeated[0]));assert(!memcmp(actual,repeated,sizeof actual));
             fprintf(stderr,"[UNIFORM CAPACITY] changed=%u stable=%llu total=%llu; original pixels passed\n",
-                changed,(unsigned long long)stable_submits,(unsigned long long)(changed?2:1));
+                changed,(unsigned long long)stable_submits,1ull);
             if(last)nvk_image_destroy(last);if(big)nvk_image_destroy(big);
             constants.c0[0][0]=0;pixel.stipple_pattern[31]=0;extra_constants[0]=extra_geometry[0]=0;
         }
@@ -534,7 +619,7 @@ static void check_original_draw(void) {
     ok(nvk_image_read(color,repeated,sizeof repeated[0]));
     assert(!memcmp(actual,repeated,sizeof actual));
 
-    /* The same destroy path still retires cached sets for real sample views. */
+    /* Retiring a sampled image must preserve bindings that do not reference it. */
     const char *sample_source=
         "Texture2D<float4> source : register(t0);"
         "float4 main() : SV_Target { return source.Load(int3(0,0,0)); }";
@@ -549,11 +634,26 @@ static void check_original_draw(void) {
     descriptor_count=g_nvk_timings[6];
     nvk_image_destroy(sampled);
     ok(nvk_draw(&draw));
-    assert(g_nvk_timings[6]==descriptor_count+1);
+    assert(g_nvk_timings[6]==descriptor_count);
     ok(nvk_image_read(color,repeated,sizeof repeated[0]));
     assert(!memcmp(actual,repeated,sizeof actual));
+    /* New views need new bindings even when the driver recycles an old handle. */
+    const float green_sample[4]={0,1,0,1};
+    for(unsigned i=0;i<8;i++) {
+        NvkImage *next=resource(nvk_image_create(1,1,1,VK_FORMAT_R8G8B8A8_UNORM,0));
+        ok(nvk_image_clear(next,(i&1)?red:green_sample));
+        textured.textures[0].image=next;
+        descriptor_count=g_nvk_timings[6];
+        ok(nvk_draw(&textured));
+        assert(g_nvk_timings[6]==descriptor_count+1);
+        ok(nvk_draw(&textured));
+        assert(g_nvk_timings[6]==descriptor_count+1);
+        ok(nvk_image_read(color,repeated,sizeof repeated[0]));
+        assert(repeated[10][10]==((i&1)?0xffff0000u:0xff00ff00u));
+        nvk_image_destroy(next);
+    }
     nvk_shader_destroy(sample_shader);draw.query=query;
-    fprintf(stderr,"[IMAGE DESCRIPTORS] transfer-only retirement kept cached bindings, sampled view retirement invalidated them, pixels match\n");
+    fprintf(stderr,"[IMAGE DESCRIPTORS] unrelated bindings retained, replacement views sampled independently, pixels match\n");
     /* Retiring one module preserves another pipeline across submitted and
      * pending draws. Both pairs use the original shaders and pixel contract. */
     NvkShader *vs_other=resource(nvk_shader_create(d3d8_shaders_nv2a_output_source(),"main",VK_SHADER_STAGE_VERTEX_BIT));
@@ -569,6 +669,28 @@ static void check_original_draw(void) {
     ok(nvk_image_read(color,repeated,sizeof repeated[0]));
     assert(!memcmp(actual,repeated,sizeof actual));
     vs=vs_other;ps=ps_other;draw.query=query;
+    /* Distinct ranges with the same bucket hash must get separate sets.
+     * Revisit the keys after growth without allocating replacement sets. */
+    {
+        NvkDraw ranges=draw;
+        ranges.query=0;
+        ranges.depth_test=ranges.depth_write=0;
+        ranges.uniform_count=5;
+        uint32_t block[100][4]={0};
+        const uint64_t start_sets=g_nvk_timings[6];
+        ok(nvk_image_clear(color,black));
+        for(unsigned pass=0;pass<2;pass++) {
+            for(unsigned i=0;i<32;i++) {
+                ranges.uniforms[3]=(NvkUniform){block,(4+3*i)*16,2};
+                ranges.uniforms[4]=(NvkUniform){block,(36-i)*16,3};
+                ok(nvk_draw(&ranges));
+            }
+            assert(g_nvk_timings[6]==start_sets+32);
+        }
+        ok(nvk_image_read(color,repeated,sizeof repeated[0]));
+        assert(!memcmp(actual,repeated,sizeof actual));
+        fprintf(stderr,"[DESCRIPTOR COLLISION] 32 distinct ranges, reused sets and pixels passed\n");
+    }
     /* The original program producer shares one block at bindings 1 and 9.
      * Keep dynamic pixel data correct while aliases use the same upload. */
     {
@@ -577,15 +699,26 @@ static void check_original_draw(void) {
         shared_draw.uniforms[3]=(NvkUniform){&constants,sizeof constants,1};
         shared_draw.uniforms[4]=(NvkUniform){&constants,sizeof constants,9};
         shared_draw.uniform_count=5;
-        for(unsigned pass=0;pass<2;pass++) {
-            pixel.bounds[0]=0;pixel.bounds[2]=pass?32:16;
+        /* The same pointer can name both a prefix and a complete block.
+         * Exercise the last slot with an alias of the complete block. */
+        for(unsigned pass=0;pass<4;pass++) {
+            if(pass==2) {
+                shared_draw.uniforms[2]=(NvkUniform){&pixel,16,10};
+                shared_draw.uniforms[5]=(NvkUniform){&pixel,sizeof pixel,2};
+                shared_draw.uniforms[6]=(NvkUniform){&pixel,16,3};
+                shared_draw.uniforms[7]=draw.uniforms[2];
+                shared_draw.uniform_count=8;
+            }
+            unsigned wide=pass&1;
+            pixel.bounds[0]=0;pixel.bounds[2]=wide?32:16;
             ok(nvk_image_clear(color,black));
             uint64_t copied=g_nvk_timings[7];ok(nvk_draw(&shared_draw));
             size_t stream=shared_draw.uploaded?shared_draw.vertex_bytes+(shared_draw.indices?shared_draw.count*4:0):0;
-            assert(g_nvk_timings[7]-copied<=stream+sizeof screen+sizeof constants+sizeof pixel);
+            size_t prefix=pass>=2?16:0;
+            assert(g_nvk_timings[7]-copied<=stream+sizeof screen+sizeof constants+sizeof pixel+prefix);
             ok(nvk_image_read(color,repeated,sizeof repeated[0]));
             for(unsigned y=0;y<24;y++)for(unsigned x=0;x<32;x++)
-                assert(repeated[y][x]==(x<(pass?32u:16u)?actual[y][x]:0xff000000u));
+                assert(repeated[y][x]==(x<(wide?32u:16u)?actual[y][x]:0xff000000u));
         }
         pixel.bounds[0]=0;pixel.bounds[2]=32;
         fprintf(stderr,"[SHARED UNIFORM] bindings 1/9, dynamic pixels and unique upload-byte bound passed\n");
@@ -593,13 +726,48 @@ static void check_original_draw(void) {
 
     HWND window=CreateWindowExW(0,L"STATIC",L"NINE direct Vulkan test",WS_OVERLAPPEDWINDOW,0,0,160,128,NULL,NULL,GetModuleHandleW(NULL),NULL);
     assert(window);
+    CRITICAL_SECTION recording_lock;
+    InitializeCriticalSection(&recording_lock);
+
+    NvkImage *pending_color=resource(nvk_image_create(4,4,1,VK_FORMAT_B8G8R8A8_UNORM,0));
+    const float pending_fill[4]={1,0,0,1};
+    uint64_t pending_fence=0,upload_fence=0;
     for(unsigned i=0;i<6;i++) {
         unsigned w=i<3?128:96,h=i<3?96:72;
         SetWindowPos(window,NULL,0,0,w,h,SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOZORDER);
         RECT client;GetClientRect(window,&client);int32_t bounds[4]={0,0,client.right,client.bottom};
-        ok(nvk_window_present(window,color,client.right,client.bottom,bounds,i%2));
+        EnterCriticalSection(&recording_lock);
+        if(i==0) {
+            ok(nvk_image_clear(pending_color,pending_fill));
+            pending_fence=nvk_fence();
+        } else if(i==1) {
+            uint32_t restored_pixels[24][32];
+            for(unsigned y=0;y<24;y++)for(unsigned x=0;x<32;x++)restored_pixels[y][x]=0xff0000ffu;
+            ok(nvk_image_upload(color,restored_pixels,sizeof restored_pixels[0]));
+            upload_fence=nvk_fence();
+        }
+        int presented=2;
+        for(unsigned retry=0;retry<100 && presented==2;retry++) {
+            presented=nvk_window_present(window,color,client.right,client.bottom,bounds,i%2,&recording_lock);
+            if(presented==2)Sleep(1);
+        }
+        ok(presented==1);
+        if(i<2) {
+            ok(nvk_image_clear(pending_color,pending_fill));
+            /* Window-only work leaves the other recording open. An uploaded
+             * front image must instead submit its producer before presenting. */
+            if(i==0)assert(nvk_fence()==pending_fence);
+            else assert(nvk_fence()==upload_fence+1);
+        }
+        LeaveCriticalSection(&recording_lock);
     }
-    nvk_window_close();DestroyWindow(window);
+    ok(nvk_wait(nvk_fence()));
+    nvk_image_destroy(pending_color);
+    EnterCriticalSection(&recording_lock);
+    nvk_window_close();
+    LeaveCriticalSection(&recording_lock);
+    DeleteCriticalSection(&recording_lock);
+    DestroyWindow(window);
     nvk_query_destroy(draw.query);nvk_shader_destroy(ps);nvk_shader_destroy(vs);
     nvk_image_destroy(depth);nvk_image_destroy(color);
 }
@@ -656,18 +824,45 @@ static void check_sampler_pixels(void) {
     draw.attributes[0]=(VkVertexInputAttributeDescription){0,0,VK_FORMAT_R32G32B32A32_SFLOAT,0};
     draw.textures[0]=(NvkTexture){.image=texture,.u=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .v=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,.w=VK_SAMPLER_ADDRESS_MODE_REPEAT,.filter=VK_FILTER_NEAREST};
-    uint32_t pixels[16];
-    for(unsigned trial=0;trial<12;++trial) {
+    uint32_t pixels[16],sample=green;
+    const uint32_t red_blocks[]={0x0000f800u,0};
+    const uint32_t clear_blocks[]={0x001f0000u,0xffffffffu};
+    const uint32_t alpha_blocks[]={0x00026428u,0u,0xf800001fu,0xffffffffu};
+    for(unsigned trial=0;trial<16;++trial) {
+        if(trial==4) {
+            ok(nvk_image_upload_dxt(texture,red_blocks,sizeof red_blocks,NVK_DXT1));
+            sample=0xffff0000u;
+        } else if(trial==8) {
+            ok(nvk_image_upload_dxt(texture,clear_blocks,sizeof clear_blocks,NVK_DXT1));
+            sample=0;
+        } else if(trial==12) {
+            ok(nvk_image_upload_dxt(texture,alpha_blocks,sizeof alpha_blocks,NVK_DXT5));
+            sample=0x34aa0055u;
+        }
         draw.textures[0].u=(trial%4)==3 ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         const float v=(trial%4)>=2?1.0f:0.0f;
         for(unsigned channel=0;channel<4;++channel)draw.textures[0].border[channel]=v;
         if((trial%4)==1)draw.textures[0].border[3]=1;
         ok(nvk_draw(&draw));ok(nvk_image_read(target,pixels,16));
-        for(unsigned i=0;i<16;++i)assert(pixels[i]==((trial%4)==3?0xffffffffu:green));
+        for(unsigned i=0;i<16;++i)assert(pixels[i]==((trial%4)==3?0xffffffffu:sample));
     }
+    /* A shader reading the original vertex number must see IDs 0 through 2
+     * even when a second upload starts a whole number of rows later. */
+    const char *id_vs="float4 main(float4 p:POSITION,uint id:SV_VertexID):SV_Position {"
+                      "return id<3?p:float4(0,0,0,1);}";
+    draw.vertex=resource(nvk_shader_create(id_vs,"main",VK_SHADER_STAGE_VERTEX_BIT));
+    const float black[4]={0,0,0,1};
+    ok(nvk_image_clear(target,black));
+    draw.color_mask=0;
+    ok(nvk_draw(&draw));
+    draw.color_mask=15;
+    ok(nvk_draw(&draw));
+    ok(nvk_image_read(target,pixels,16));
+    for(unsigned i=0;i<16;++i)assert(pixels[i]==0xffffffffu);
+    nvk_shader_destroy(draw.vertex);
     nvk_image_destroy(texture);nvk_image_destroy(target);
     nvk_shader_destroy(pixel);nvk_shader_destroy(vertex);
-    fprintf(stderr,"[SAMPLER PIXELS] 192 Vulkan pixels passed for unused and sampled border colors\n");
+    fprintf(stderr,"[SAMPLER PIXELS] 256 Vulkan pixels passed for unused and sampled border colors\n");
 }
 
 int check_direct_vulkan(const char *compiler) {

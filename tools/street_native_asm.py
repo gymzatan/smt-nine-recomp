@@ -126,7 +126,8 @@ def generate(image_path, destination, helper=None, *, both_passes=True, crt_cont
     begin = 0xf5182 if args.both_passes else 0xf527d
     instructions=list(cs.disasm(read(begin,0xf5416-begin),begin));assert instructions[-1].address==0xf5410
     # The intervening stores leave flags and the comparison operands intact.
-    # Keep the full flags spill for faults and exits to the scheduler.
+    # R13 survives grid_poll and is available in its Windows unwind context.
+    # Both exits repeat the original CMP. A fault uses the same saved operands.
     backedges = {
         0xf5402: (0xf52b0, 0xf53fc, "81ffa0000000", "edi,0A0h"),
         0xf5410: (0xf52a1, 0xf5409, "83f93c894c2414", "ecx,03Ch"),
@@ -220,7 +221,8 @@ selected_entry:
       emit(' lea r12d,[r12-4]');label(a)
       emit(f' mov DWORD PTR [r15+r12],0{ret:X}h\n mov r11d,0{ret:X}h')
       if args.crt_continuations:
-       emit(' pushfq\n pop r13')
+       # Both the exception frame and the CRT continuation consume only CF.
+       emit(' setc r13b')
        # Only ECX is borrowed. JRCXZ, MOV and JMP leave the guest flags intact.
        emit(f'PUBLIC grid_crt_begin_{a:X}\ngrid_crt_begin_{a:X} LABEL BYTE\n call sine_body\nPUBLIC grid_crt_end_{a:X}\ngrid_crt_end_{a:X} LABEL BYTE\n mov DWORD PTR [rsp+840],r8d\n mov DWORD PTR [rsp+844],r12d\n mov DWORD PTR [rsp+848],1FEh\n mov r9d,ecx\n mov ecx,[r14+44]\n jrcxz sine_return_{a:X}\n mov ecx,r9d\n jmp publish\nsine_return_{a:X}:\n mov ecx,r9d')
       else:
@@ -232,7 +234,7 @@ selected_entry:
           or read(compare_pc, a - compare_pc).hex() != compare_code):
        raise ValueError(f"Street poll comparison changed at {a:#x}")
       normal_flags = f' cmp {compare_operands}'
-      emit(f' jge gsp_{a+ins.size:X}\n mov [rsp+544],eax\n mov [rsp+548],ecx\n mov [rsp+552],edx\n pushfq\n pop rax\n mov [rsp+560],rax\n mov DWORD PTR [rsp+568],0{target:X}h\n mov rcx,r14\n mov edx,0{target:X}h\n call grid_poll\nPUBLIC gsp_poll_return_{a:X}\ngsp_poll_return_{a:X} LABEL BYTE\n test eax,eax\n jne poll_stop_{target:X}\n mov eax,[rsp+544]\n mov ecx,[rsp+548]\n mov edx,[rsp+552]\n{normal_flags}\n jmp gsp_{target:X}')
+      emit(f' jge gsp_{a+ins.size:X}\n mov [rsp+544],eax\n mov [rsp+548],ecx\n mov r13d,edx\n mov DWORD PTR [rsp+568],0{target:X}h\n mov rcx,r14\n mov edx,0{target:X}h\n call grid_poll\nPUBLIC gsp_poll_return_{a:X}\ngsp_poll_return_{a:X} LABEL BYTE\n test eax,eax\n jne poll_stop_{target:X}\n mov eax,[rsp+544]\n mov ecx,[rsp+548]\n mov edx,r13d\n{normal_flags}\n jmp gsp_{target:X}')
       continue
      op=ins.op_str
      if ins.mnemonic.startswith('j'):
@@ -269,14 +271,13 @@ selected_entry:
  push r11
  popfq
  jmp publish''')
-    for target in poll_targets:
+    for target, _, _, compare_operands in backedges.values():
      emit(f'''poll_stop_{target:X}:
  mov DWORD PTR [r14+40],0{target:X}h
  mov eax,[rsp+544]
  mov ecx,[rsp+548]
- mov edx,[rsp+552]
- push QWORD PTR [rsp+560]
- popfq
+ mov edx,r13d
+ cmp {compare_operands}
  jmp publish''')
     emit('''publish:
  mov [r14],eax

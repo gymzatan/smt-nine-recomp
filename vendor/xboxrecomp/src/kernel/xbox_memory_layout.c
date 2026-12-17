@@ -1122,6 +1122,10 @@ static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
 
 RECOMP_TLS RecompGprState g_gpr = {0,0,0,0,0,0,0,0x202u,0};
 
+/* ICALL trace ring buffer */
+volatile uint32_t g_icall_trace[16] = {0};
+volatile uint64_t g_icall_count = 0;
+
 #ifdef RECOMP_ABI_CHECK
 /* Report a lifted function that returned without restoring ebx/esi/edi.
  *
@@ -1132,9 +1136,6 @@ RECOMP_TLS RecompGprState g_gpr = {0,0,0,0,0,0,0,0x202u,0};
  * the one-offs; -DRECOMP_ABI_CHECK only, since it costs three compares on
  * every indirect call.
  */
-extern volatile uint32_t g_icall_trace[16];
-extern volatile uint32_t g_icall_trace_idx;
-
 void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
                               uint32_t edi0, uint32_t esp0)
 {
@@ -1170,9 +1171,10 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
             int t;
             fprintf(stderr, "      esp delta %+d, recent icall targets:",
                     (int)(g_esp - esp0));
+            const uint64_t trace_end = g_icall_count;
             for (t = 4; t >= 1; t--)
                 fprintf(stderr, " %08X",
-                        g_icall_trace[(g_icall_trace_idx - t) & 15]);
+                        g_icall_trace[(trace_end - t) & 15]);
             fputc('\n', stderr);
         }
         fflush(stderr);
@@ -1310,10 +1312,6 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
  *
  * Off unless RECOMP_WATCHDOG_SECS is set, so it costs a getenv in normal runs.
  */
-/* Defined below, after the watchdog. */
-extern volatile uint32_t g_icall_trace[16];
-extern volatile uint32_t g_icall_trace_idx;
-extern volatile uint64_t g_icall_count;
 
 static uint32_t *s_watchdog_esp;
 /* The other guest registers are thread-local too, so the watchdog has to be
@@ -1654,15 +1652,16 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
      * beyond the return address of the call that entered it. */
     {
         uint32_t k;
+        const uint64_t trace_end = g_icall_count;
         /* The running indirect-call total separates a hang from mere
          * slowness. Kernel calls cannot: a pure CPU loop makes none, so
          * "same count at 20s and 60s" proves nothing about it. */
         fprintf(stderr, "  icalls so far: %llu\n",
-                (unsigned long long)g_icall_count);
+                (unsigned long long)trace_end);
         fprintf(stderr, "  recent ICALL targets:");
         for (k = 0; k < 16; k++)
             fprintf(stderr, " %08X",
-                    g_icall_trace[(g_icall_trace_idx + k) & 15]);
+                    g_icall_trace[(trace_end + k) & 15]);
         fprintf(stderr, "\n");
     }
     /* Guest globals worth seeing at the moment of the hang.
@@ -1849,11 +1848,6 @@ int xbox_RestoreGuestRegisters(const XboxGuestRegisters *state)
     xbox_IrqlBindThreadPcr(state->fs_base);
     return 1;
 }
-
-/* ICALL trace ring buffer */
-volatile uint32_t g_icall_trace[16] = {0};
-volatile uint32_t g_icall_trace_idx = 0;
-volatile uint64_t g_icall_count = 0;
 
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
@@ -4003,14 +3997,11 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
  * forward is asking about the block that contains it. Returns 0 for an address
  * this heap never handed out, which is what "not one of mine" has to look like.
  */
-uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
+static uint32_t heap_block_size_locked(uint32_t xbox_va)
 {
     int i;
     uint32_t r = 0;
 
-    if (!xbox_va)
-        return 0;
-    AcquireSRWLockShared(&g_heap_lock);
     for (i = 0; i < g_heap_block_count; i++) {
         if (g_heap_blocks[i].free)
             continue;
@@ -4020,8 +4011,17 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
             break;
         }
     }
-    ReleaseSRWLockShared(&g_heap_lock);
     return r;
+}
+
+uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
+{
+    if (!xbox_va)
+        return 0;
+    AcquireSRWLockShared(&g_heap_lock);
+    uint32_t size = heap_block_size_locked(xbox_va);
+    ReleaseSRWLockShared(&g_heap_lock);
+    return size;
 }
 
 /* The caller holds g_heap_lock. Keep the first live match in table order. */
@@ -4050,21 +4050,16 @@ static int heap_find_live_block(uint32_t xbox_va)
     return -1;
 }
 
-void xbox_HeapFree(uint32_t xbox_va)
+static void heap_free_locked(uint32_t xbox_va, int i)
 {
     static int frees = 0, matched = 0;
 
-    if (!xbox_va) {
-        return;
-    }
-    AcquireSRWLockExclusive(&g_heap_lock);
     frees++;
     if (frees <= 8) {
         fprintf(stderr, "  [HEAP] free #%d va=0x%08X blocks=%d\n",
                 frees, xbox_va, g_heap_block_count);
         fflush(stderr);
     }
-    int i = heap_find_live_block(xbox_va);
     if (i >= 0) {
         g_heap_blocks[i].free = 1;
         if (i < g_heap_search_start)
@@ -4101,7 +4096,31 @@ void xbox_HeapFree(uint32_t xbox_va)
             }
         }
     }
+}
+
+void xbox_HeapFree(uint32_t xbox_va)
+{
+    if (!xbox_va)
+        return;
+    AcquireSRWLockExclusive(&g_heap_lock);
+    heap_free_locked(xbox_va, heap_find_live_block(xbox_va));
     ReleaseSRWLockExclusive(&g_heap_lock);
+}
+
+int xbox_HeapReleaseVirtual(uint32_t xbox_va)
+{
+    if (!xbox_va)
+        return 0;
+    AcquireSRWLockExclusive(&g_heap_lock);
+    int i = heap_find_live_block(xbox_va);
+    /* An exact match usually proves ownership. Keep the range test for
+     * interior addresses and for checkpoint records with an empty range. */
+    int owned = (i >= 0 && xbox_va < g_heap_blocks[i].addr + g_heap_blocks[i].size) ||
+                heap_block_size_locked(xbox_va) != 0;
+    if (owned)
+        heap_free_locked(xbox_va, i);
+    ReleaseSRWLockExclusive(&g_heap_lock);
+    return owned;
 }
 
 typedef struct MemoryCheckpoint {

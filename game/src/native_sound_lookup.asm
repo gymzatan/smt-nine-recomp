@@ -1,4 +1,4 @@
-.code
+SOUND_SCAN_TEXT SEGMENT ALIGN(64) ALIAS(".text") 'CODE'
 INCLUDE native_status.inc
 INCLUDE smt9_scan_win64.inc
 EXTERN recomp_cont_invalid:PROC
@@ -39,7 +39,7 @@ RESTORE_ROW MACRO
     mov r11d,DWORD PTR [rsp+52]
     mov r9d,DWORD PTR [rsp+56]
 ENDM
-smt9_sound_lookup_scan PROC FRAME
+smt9_sound_scan_frame PROC FRAME
     push rbx
     .pushreg rbx
     push rbp
@@ -52,31 +52,49 @@ smt9_sound_lookup_scan PROC FRAME
     .pushreg r12
     sub rsp,96
     .allocstack 96
+    mov QWORD PTR [rsp+40],rsi
+    .savereg rsi,40
     .endprolog
     mov rbx,rcx
     mov rbp,rdx
     mov r14,r8
     mov r15,r9
-    mov rax,QWORD PTR [rsp+184]
-    mov QWORD PTR [rsp+32],rax
+    ; Normal entry, row resume (2) or interrupted APC (0Ah).
+    cmp QWORD PTR [r15+8],0
+    jne scan_resume
     lea rcx,[rsp+SOUND_CLOCK_AT+WAITER_ORIGIN]
     call smt9_scan_thread_window
     mov r12,rax
     mov QWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_TICK],-1
     mov DWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_MULTIPLIER],0
-    mov r9d,DWORD PTR [rsp+176]
     mov r8,QWORD PTR [r14]
     mov r10d,DWORD PTR [rbx]
-    mov edx,DWORD PTR [rbx+4]
-    test r9d,r9d
-    jz row_compare
-    test edx,edx
-    jns first_row_add
-    jmp row_repeat
+    mov r11d,DWORD PTR [rbx+4]
+    mov DWORD PTR [rbp+4],r11d
+    mov esi,DWORD PTR [rbx+12]
+    add esi,4
+    PUBLIC smt9_sound_first_argument
+smt9_sound_first_argument LABEL BYTE
+    mov r9d,DWORD PTR [r8+rsi]
+first_row_status:
+    cmp r11d,r9d
+    je scan_match
+    test r15,r15
+    jz scan_yield
+    mov rax,QWORD PTR [rsp+176]    ; address of continuation head
+    cmp QWORD PTR [rax],r15
+    je scan_site
+    call recomp_cont_invalid
+scan_site:
+    mov rax,2001BE209h
+    mov QWORD PTR [r15+8],rax
+    xor r15d,r15d
+    jmp scan_yield
 row_repeat:
-    test edx,edx
-    jns row_add
-    mov r10d,edx
+    test r11d,r11d
+    jns first_row_add
+row_sentinel:
+    mov r10d,r11d
     mov DWORD PTR [rbp+4],r10d
     mov DWORD PTR [rbp+8],r10d
     mov DWORD PTR [rbp+12],r10d
@@ -91,92 +109,86 @@ row_repeat:
     mov DWORD PTR [rbx+28],r10d
     jmp scan_finished
     ALIGN 16
-row_add:
-    add r10d,14h
-    PUBLIC smt9_sound_row_table_access
-smt9_sound_row_table_access LABEL BYTE
-    mov r11d,DWORD PTR [r8+r10]
-    mov r9d,DWORD PTR [rbx+12]
-    lea r9d,[r9+4]
-    PUBLIC smt9_sound_row_argument_access
-smt9_sound_row_argument_access LABEL BYTE
-    mov r9d,DWORD PTR [r8+r9]
-    jmp row_status
+; The table MOV retains the previous key in R11D until it succeeds.
+; Keep this true on initial entry, repeat, waiter and resume paths.
 first_row_add:
     add r10d,14h
     PUBLIC smt9_sound_first_row_table_access
 smt9_sound_first_row_table_access LABEL BYTE
     mov r11d,DWORD PTR [r8+r10]
-    mov r9d,DWORD PTR [rbx+12]
-    lea r9d,[r9+4]
+    mov esi,DWORD PTR [rbx+12]
+    lea esi,[rsi+4]
     PUBLIC smt9_sound_first_row_argument_access
 smt9_sound_first_row_argument_access LABEL BYTE
-    mov r9d,DWORD PTR [r8+r9]
+    mov r9d,DWORD PTR [r8+rsi]
     jmp first_row_status
-row_compare:
-    mov r11d,edx
-    mov DWORD PTR [rbp+4],r11d
-    mov r9d,DWORD PTR [rbx+12]
-    add r9d,4
-    PUBLIC smt9_sound_first_argument
-smt9_sound_first_argument LABEL BYTE
-    mov r9d,DWORD PTR [r8+r9]
-first_row_status:
+
+; Only a completed empty APC observation enters this loop. Read faults
+; retry at the first-row loads and take the full poll on a miss.
+; No guest stack writes between polls. Reuse only ESP+4. Read the
+; argument every time, including after any table read fault or handoff.
+; Keep the repeat path at a fixed cache-line offset across links.
+SOUND_READ_ROW MACRO table_pc, argument_pc
+    add r10d,14h
+    PUBLIC table_pc
+table_pc LABEL BYTE
+    mov r11d,DWORD PTR [r8+r10]
+    PUBLIC argument_pc
+argument_pc LABEL BYTE
+    mov r9d,DWORD PTR [r8+rsi]
     cmp r11d,r9d
     je scan_match
-    test r15,r15
-    jz scan_yield
-    mov rax,QWORD PTR [rsp+32]
-    cmp QWORD PTR [rax],r15
-    je scan_site
-    call recomp_cont_invalid
-scan_site:
-    mov rax,2001BE209h
-    mov QWORD PTR [r15+8],rax
-    xor r15d,r15d
-    jmp scan_yield
-row_status:
-    cmp r11d,r9d
-    je scan_match
-scan_yield:
-    test r12,r12
-    jz scan_normal_service
+ENDM
+    ALIGN 64
+row_add:
+    SOUND_READ_ROW smt9_sound_row_table_access, smt9_sound_row_argument_access
+IFDEF SMT9_CHECKPOINT_TEST_HOOK
     smt9_scan_prefix scan_requests,rdx,scan_checkpoint,scan_hook,scan_gpu
-    mov ecx,DWORD PTR [r12]
-    test ecx,ecx
-    jz scan_waiters
-    add ecx,28h
-    PUBLIC smt9_sound_poll_thread
-smt9_sound_poll_thread LABEL BYTE
-    mov ecx,DWORD PTR [r8+rcx]
-    test ecx,ecx
-    jz scan_waiters
-    mov r8,QWORD PTR [r14]
-    lea eax,[rcx+49h]
-    PUBLIC smt9_sound_poll_pending
-smt9_sound_poll_pending LABEL BYTE
-    movzx eax,BYTE PTR [r8+rax]
-    test eax,eax
-    jne scan_pending_thread
+    smt9_scan_waiters scan_waiting
+ELSE
+    ; Keep the request snapshot for service selection on the taken edge.
+    mov rdx,QWORD PTR [g_smt9_scan_requests]
+    mov rax,QWORD PTR [g_smt9_scan_waiters]
+    or rax,rdx
+    jne scan_busy
+ENDIF
+scan_next:
+    test r11d,r11d
+    jns row_add
+scan_negative:
+    PUBLISH_SOUND_CMP
+    jmp row_sentinel
+IFNDEF SMT9_CHECKPOINT_TEST_HOOK
+scan_busy:
+    test rdx,rdx
+    jne scan_requests
+    jmp scan_waiting
+ENDIF
 scan_waiters:
     smt9_scan_waiters scan_waiting
-    test r12,r12
-    jz scan_rebind
-scan_next:
-    mov edx,r11d
-    test edx,edx
-    jns row_add
-    PUBLISH_SOUND_CMP
-    jmp row_repeat
+    jmp scan_next
 scan_waiting:
-    test r12,r12
-    jz waiter_fresh
-    ; Keep the scan's guest-memory base live on an ordinary blocked row.
-    smt9_waiter_clock_identity rsp+SOUND_CLOCK_AT,rdx,edx,ecx,waiter_read_clock
+    ; The waiter loop keeps the saved tick in RCX until it exits or calls out.
+    mov rcx,QWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_TICK]
+    jmp scan_waiting_live
+    ; A waiter was present on the last observation. Recheck both words
+    ; after every miss and go straight to the clock while it stays present.
+    ALIGN 16
+scan_next_waiting:
+    test r11d,r11d
+    js scan_negative
+    SOUND_READ_ROW smt9_sound_wait_table_access, smt9_sound_wait_argument_access
+    smt9_scan_prefix scan_requests,rdx,scan_checkpoint,scan_hook,scan_gpu
+    cmp QWORD PTR [g_smt9_scan_waiters],0
+    je scan_next
+PURGE SOUND_READ_ROW
+scan_waiting_live:
+    ; Each miss still reads both current shared clock values.
+    smt9_waiter_clock_identity rsp+SOUND_CLOCK_AT,rdx,eax,waiter_read_clock,rcx
 waiter_check_clock:
 SMT9_WAITER_CLOCK_POLICY MACRO milliseconds
     smt9_waiter_compare_quantum rsp+SOUND_CLOCK_AT,rax,r15,milliseconds,waiter_check_live,resident
-    je scan_next
+    je scan_next_waiting
 ENDM
     INCLUDE smt9_waiter_policy.inc
 PURGE SMT9_WAITER_CLOCK_POLICY
@@ -196,9 +208,10 @@ waiter_clock_resume:
 waiter_read_clock:
     mov r15,QWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_ORIGIN]
     mov QWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_TICK],rdx
-    mov DWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_MULTIPLIER],ecx
+    mov DWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_MULTIPLIER],eax
     SAVE_ROW
     call GetTickCount64
+    mov rcx,QWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_TICK]
     mov QWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_MILLISECONDS],rax
     RESTORE_ROW
     mov r8,QWORD PTR [r14]
@@ -208,6 +221,47 @@ waiter_fresh:
     test eax,eax
     jnz waiter_handoff
     jmp scan_rebind
+scan_yield:
+    test r12,r12
+    jz scan_normal_service
+    smt9_scan_prefix scan_requests,rdx,scan_checkpoint,scan_hook,scan_gpu
+    mov ecx,DWORD PTR [r12]
+    test ecx,ecx
+    jz scan_observed_waiters
+    add ecx,28h
+    PUBLIC smt9_sound_poll_thread
+smt9_sound_poll_thread LABEL BYTE
+    mov ecx,DWORD PTR [r8+rcx]
+    test ecx,ecx
+    jz scan_observed_waiters
+    mov r8,QWORD PTR [r14]
+    lea eax,[rcx+49h]
+    PUBLIC smt9_sound_poll_pending
+smt9_sound_poll_pending LABEL BYTE
+    movzx eax,BYTE PTR [r8+rax]
+    test eax,eax
+    jne scan_pending_thread
+    ; Guest APC producers acquire the CPU. This scan only reads guest RAM
+    ; between service boundaries. A read fault clears R12 and every service
+    ; rebinds it, so only later rows in this uninterrupted scan can reuse it.
+    test r12,r12
+    jz scan_observed_waiters
+    jmp scan_waiters
+scan_observed_waiters:
+    smt9_scan_waiters scan_observed_waiting
+    test r12,r12
+    jz scan_rebind
+scan_unconfirmed:
+    test r11d,r11d
+    js scan_negative
+    jmp first_row_add
+scan_observed_waiting:
+    test r12,r12
+    jz waiter_fresh
+    ; With no thread pointer there is no reusable APC observation.
+    ; Use the scheduler's live eligibility check and rebind after it.
+    PUBLISH_SOUND_CMP
+    jmp waiter_fresh
 scan_pending_thread:
     test r12,r12
     jz scan_pending_thread_ready
@@ -236,8 +290,21 @@ scan_normal_service:
 scan_publish:
     PUBLISH_SOUND_CMP
 scan_service:
+    xor r15d,r15d
+scan_enter:
     call smt9_scan_service
+    jmp scan_bind
+scan_resume:
+    ; Both archived entries still own the continuation in R15. A resumed
+    ; APC uses the full scheduler entry before binding the thread window.
+    cmp DWORD PTR [r15+12],0Ah
+    jne scan_bind
+    xor ecx,ecx
+    xor edx,edx
+    jmp scan_enter
 scan_rebind:
+    xor r15d,r15d
+scan_bind:
     lea rcx,[rsp+SOUND_CLOCK_AT+WAITER_ORIGIN]
     call smt9_scan_thread_window
     mov r12,rax
@@ -245,11 +312,12 @@ scan_rebind:
     mov DWORD PTR [rsp+SOUND_CLOCK_AT+WAITER_MULTIPLIER],0
     mov r8,QWORD PTR [r14]
     mov r10d,DWORD PTR [rbx]
-    mov edx,DWORD PTR [rbx+4]
+    mov r11d,DWORD PTR [rbx+4]
     jmp row_repeat
 scan_match:
     PUBLISH_SOUND_CMP
 scan_finished:
+    mov rsi,QWORD PTR [rsp+40]
     add rsp,96
     pop r12
     pop r15
@@ -257,5 +325,6 @@ scan_finished:
     pop rbp
     pop rbx
     ret
-smt9_sound_lookup_scan ENDP
+smt9_sound_scan_frame ENDP
+SOUND_SCAN_TEXT ENDS
 END

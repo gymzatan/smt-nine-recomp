@@ -38,6 +38,9 @@ typedef struct NativeGroupTrace {
 } NativeGroupTrace;
 
 #include "native_group/resume_sites.inc"
+#if defined(NATIVE_GROUP_RESIDENT_IMPORTS) && defined(NATIVE_GROUP_GROW_CALL_LOG_EXIT)
+#define NATIVE_GROUP_DEFER_IMPORTS
+#endif
 #ifdef NATIVE_GROUP_GRID_MIDDLE_EXIT
 #include "grid_frame.h"
 _Static_assert(NATIVE_GROUP_EBP_SLOT == 6, "street grid relative frame ABI");
@@ -74,11 +77,15 @@ typedef struct __declspec(align(16)) NativeGroupState {
     RecompFpMetadata entry_fp;
     uint16_t raw_control, mmx_tags;
     uint32_t fp_producer;
+#ifdef NATIVE_GROUP_SCAN_ARGUMENT_AT
+    uint32_t scan_argument;
+#endif
     uint64_t fp_address;
     const uint32_t *thread_window;
     uintptr_t observed;
 #ifdef NATIVE_GROUP_GROW_CALL_LOG_EXIT
-    NativeGroupCallRecord *call_begin, *call_cursor, *call_limit;
+    NativeGroupCallRecord *call_begin, *call_cursor;
+    uintptr_t call_limit_bias;
 #else
     uint32_t call_depth, call_returns[NATIVE_GROUP_MAX_DEPTH];
     uint32_t call_targets[NATIVE_GROUP_MAX_DEPTH];
@@ -94,11 +101,27 @@ typedef struct __declspec(align(16)) NativeGroupState {
 #endif
     const unsigned char *fp_resume;
     uint32_t logical_root;
+#ifdef NATIVE_GROUP_IMPORT_SSE_AT
+    uint32_t import_sse_parked;
+#endif
     NativeWaiterClock waiter_clock;
 #ifdef NATIVE_GROUP_RESIDENT_FP_AT
     NativeGroupHardwareFp *hardware_fp;
 #endif
+#ifdef NATIVE_GROUP_SERVICE_ORIGINS
+    uint32_t service_return;
+#ifdef NATIVE_GROUP_SOUND_SSE_IN_FRAME
+    NativeGroupActivation *service_parent;
+#endif
+#endif
+#ifdef NATIVE_GROUP_RESIDENT_IMPORTS
+    struct NativeGroupStack *owner;
+#endif
 } NativeGroupState;
+#ifdef NATIVE_GROUP_SCAN_ARGUMENT_AT
+_Static_assert(offsetof(NativeGroupState, scan_argument) == NATIVE_GROUP_SCAN_ARGUMENT_AT,
+               "native scan argument ABI");
+#endif
 
 typedef struct {
     RecompContFrame frame;
@@ -149,9 +172,14 @@ static RECOMP_TLS int group_spill_in_use;
 
 typedef struct NativeGroupStack {
     NativeGroupActivation local[NATIVE_GROUP_MAX_DEPTH];
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+    NativeGroupActivation *exposed_import;
+    int inside_import;
+#endif
     NativeGroupState *state;
+    size_t active;
 #ifdef NATIVE_GROUP_GROW_CALL_LOG_EXIT
-    NativeGroupCallRecord inline_log[NATIVE_GROUP_MAX_DEPTH];
+    NativeGroupCallRecord inline_log[NATIVE_GROUP_MAX_DEPTH + 1];
     NativeGroupActivation *first_page;
     NativeGroupActivation **pages;
     size_t page_count, page_capacity;
@@ -169,9 +197,20 @@ static size_t group_depth(const NativeGroupState *frame)
     return (size_t)(frame->call_cursor - frame->call_begin);
 }
 
+static void bind_call_log(NativeGroupState *frame, NativeGroupCallRecord *begin, size_t capacity)
+{
+    /* The first record in the allocation precedes the logical journal.
+     * A short native return may inspect it before testing for an outer exit. */
+    begin[-1].return_pc = 0;
+    frame->call_begin = begin;
+    /* Reserve the last slot exactly as in the native growth check. */
+    frame->call_limit_bias = (uintptr_t)0 - (uintptr_t)(begin + capacity - 1);
+}
+
 static size_t group_capacity(const NativeGroupState *frame)
 {
-    return (size_t)(frame->call_limit - frame->call_begin) + 1;
+    const uintptr_t limit = (uintptr_t)0 - frame->call_limit_bias;
+    return (limit - (uintptr_t)frame->call_begin) / sizeof *frame->call_begin + 1;
 }
 
 static void set_group_depth(NativeGroupState *frame, size_t depth)
@@ -184,23 +223,22 @@ static void grow_call_log(NativeGroupStack *stack)
     NativeGroupState *frame = stack->state;
     const size_t capacity = group_capacity(frame);
     const size_t depth = group_depth(frame);
-    if (capacity > SIZE_MAX / sizeof *frame->call_begin / 2)
+    if (capacity > (SIZE_MAX / sizeof *frame->call_begin - 1) / 2)
         recomp_cont_invalid();
-    const size_t size = (capacity * 2) * sizeof *frame->call_begin;
+    const size_t size = (capacity * 2 + 1) * sizeof *frame->call_begin;
     NativeGroupCallRecord *log;
-    if (frame->call_begin == stack->inline_log) {
+    if (frame->call_begin == stack->inline_log + 1) {
         log = malloc(size);
         if (!log)
             recomp_cont_invalid();
-        memcpy(log, frame->call_begin, depth * sizeof *log);
+        memcpy(log + 1, frame->call_begin, depth * sizeof *log);
     } else {
-        log = realloc(frame->call_begin, size);
+        log = realloc(frame->call_begin - 1, size);
         if (!log)
             recomp_cont_invalid();
     }
-    frame->call_begin = log;
-    frame->call_cursor = log + depth;
-    frame->call_limit = log + capacity * 2 - 1;
+    bind_call_log(frame, log + 1, capacity * 2);
+    set_group_depth(frame, depth);
 }
 
 #else
@@ -217,8 +255,8 @@ static void release_group_stack(RecompContFrame *root)
 {
 #ifdef NATIVE_GROUP_GROW_CALL_LOG_EXIT
     NativeGroupStack *stack = (NativeGroupStack *)root;
-    if (stack->state->call_begin != stack->inline_log)
-        free(stack->state->call_begin);
+    if (stack->state->call_begin != stack->inline_log + 1)
+        free(stack->state->call_begin - 1);
     for (size_t i = 0; i < stack->page_count; ++i) {
         NativeGroupActivation *page = stack->pages[i];
         if (page == group_spill_page)
@@ -323,6 +361,10 @@ void native_run_group(NativeGroupState *, unsigned char *);
 #ifdef NATIVE_GROUP_RESIDENT_FP_AT
 _Static_assert(offsetof(NativeGroupState, hardware_fp) == NATIVE_GROUP_RESIDENT_FP_AT,
                "native x87 residency ABI");
+#ifdef NATIVE_GROUP_SOUND_SSE_IN_FRAME
+_Static_assert(offsetof(NativeGroupState, service_return) == NATIVE_GROUP_RESIDENT_FP_AT + 8,
+               "native direct service origin ABI");
+#endif
 void native_flush_resident_fp(NativeGroupState *, NativeGroupHardwareFp *);
 #endif
 extern unsigned char native_group_code_begin[], native_group_code_end[];
@@ -331,12 +373,14 @@ typedef struct NativeGroupFpProducer {
     const unsigned char *host;
     uint32_t pc;
     uint16_t guest_opcode;
+    uint16_t clear_mmx_on_fault;
 } NativeGroupFpProducer;
 
 typedef struct NativeGroupFaultSite {
     const unsigned char *host, *divide_exit, *retry;
     uint32_t pc, first, count;
-    uint8_t state_flags, repeat_kind;
+    uint16_t state_flags;
+    uint8_t repeat_kind;
     uint16_t fp_owner_count;
     uint32_t fp_owner_first;
 } NativeGroupFaultSite;
@@ -381,8 +425,8 @@ int smt9_native_group_prepare(void)
     }
     for (size_t i = 0; i < calls; ++i) {
         const NativeGroupCall *call = native_group_calls + i;
-        native_group_index_add(&native_call_by_pc, owner_address_key(call->function, call->pc), i + 1);
-        native_group_index_add(&native_call_by_return, owner_address_key(call->function, call->return_pc), i + 1);
+        native_group_index_add(&native_call_by_pc, owner_address_key(call->function, call->pc), (uintptr_t)call);
+        native_group_index_add(&native_call_by_return, owner_address_key(call->function, call->return_pc), (uintptr_t)call);
     }
     return 1;
 }
@@ -406,7 +450,7 @@ _Static_assert(
 #ifdef NATIVE_GROUP_GROW_CALL_LOG_EXIT
                offsetof(NativeGroupState, call_begin) == NATIVE_GROUP_LOG_BEGIN_AT &&
                offsetof(NativeGroupState, call_cursor) == NATIVE_GROUP_LOG_CURSOR_AT &&
-               offsetof(NativeGroupState, call_limit) == NATIVE_GROUP_LOG_LIMIT_AT &&
+               offsetof(NativeGroupState, call_limit_bias) == NATIVE_GROUP_LOG_LIMIT_BIAS_AT &&
                sizeof(NativeGroupCallRecord) == 16 &&
                offsetof(NativeGroupCallRecord, target) == 4 &&
                offsetof(NativeGroupCallRecord, arguments) == 8 &&
@@ -431,6 +475,10 @@ _Static_assert(offsetof(NativeGroupState, trace_entries) == NATIVE_GROUP_LINK_RU
                offsetof(NativeGroupState, trace_details) == NATIVE_GROUP_LINK_RUNTIME_AT + 8 &&
                offsetof(NativeGroupState, trace_resume) == NATIVE_GROUP_LINK_RUNTIME_AT + 12,
                "native group trace ABI");
+#endif
+#ifdef NATIVE_GROUP_IMPORT_SSE_AT
+_Static_assert(offsetof(NativeGroupState, import_sse_parked) == NATIVE_GROUP_IMPORT_SSE_AT,
+               "native parked import SSE ABI");
 #endif
 #ifdef NATIVE_GROUP_LOGICAL_ROOT_AT
 _Static_assert(offsetof(NativeGroupState, logical_root) == NATIVE_GROUP_LOGICAL_ROOT_AT,
@@ -523,36 +571,32 @@ void smt9_native_cpuid(uint32_t leaf, uint32_t result[4])
 #endif
 
 static __forceinline void load_group(NativeGroupState *frame, uint32_t live_bp, int fp_ready,
-                                     const uint64_t **waiter_origin)
+                                     const uint64_t **waiter_origin, int bind_window)
 {
-    frame->regs.flags = native_rflags(g_eflags);
-    frame->regs.fs_base = 0;
-    frame->regs.bp = g_ebp;
-    if (frame->features & NATIVE_GROUP_FEATURE_INHERITED_BP)
-        frame->regs.bp = g_seh_ebp;
+    /* The Win64 group entry selects only OF and the five SAHF bits. */
+    frame->regs.flags = g_eflags;
+    frame->regs.fs_base = (frame->features & NATIVE_GROUP_FEATURE_FS) ? g_fs_base : 0;
     if (frame->features & NATIVE_GROUP_FEATURE_BP_STATE) {
         frame->regs.bp = live_bp;
         frame->published_bp = g_ebp;
         frame->published_seh = g_seh_ebp;
-    }
+    } else {
+        frame->regs.bp = (frame->features & NATIVE_GROUP_FEATURE_INHERITED_BP) ? g_seh_ebp : g_ebp;
 #ifdef NATIVE_GROUP_ARGUMENT_HOOKS
-    else {
         frame->published_bp = g_ebp;
-    }
 #endif
-    if (frame->features & NATIVE_GROUP_FEATURE_FS)
-        frame->regs.fs_base = g_fs_base;
+    }
     if (frame->features & NATIVE_GROUP_FEATURE_DIRECTION)
         frame->direction = (uint32_t)g_df;
     if ((frame->features & NATIVE_GROUP_FEATURE_FP) && !fp_ready)
         smt9_native_stage_group_fp(frame);
-    if (frame->features & NATIVE_GROUP_FEATURE_POLL) {
+    if (bind_window && (frame->features & NATIVE_GROUP_FEATURE_POLL)) {
         frame->thread_window = waiter_origin ? smt9_scan_thread_window(waiter_origin)
                                             : smt9_scan_rebind_thread_window();
     }
 }
 
-static inline void publish_flags_and_base(const NativeGroupState *frame, uint32_t flags, uint32_t bp)
+static __forceinline void publish_flags_and_base(const NativeGroupState *frame, uint32_t flags, uint32_t bp)
 {
     if (frame->features & NATIVE_GROUP_FEATURE_BP_STATE) {
         g_ebp = frame->published_bp;
@@ -563,7 +607,7 @@ static inline void publish_flags_and_base(const NativeGroupState *frame, uint32_
     g_eflags = guest_eflags(flags);
 }
 
-static inline void publish_group_flags_and_base(const NativeGroupState *frame, uint32_t flags, uint32_t bp)
+static __forceinline void publish_group_flags_and_base(const NativeGroupState *frame, uint32_t flags, uint32_t bp)
 {
     publish_flags_and_base(frame, flags, bp);
     if (frame->features & NATIVE_GROUP_FEATURE_DIRECTION)
@@ -726,11 +770,21 @@ static const NativeGroupFaultSite *find_fault_site(uintptr_t ip)
     return match ? native_group_fault_sites + match - 1 : NULL;
 }
 
-static const NativeGroupFpProducer *find_fault_producer(const NativeGroupFaultSite *site, uint32_t identity)
+static const NativeGroupFpProducer *find_fault_producer(const NativeGroupFaultSite *site, const CONTEXT *cpu)
 {
     const uint32_t *history = native_group_fault_history + site->first;
     if (site->count == 1)
         return native_group_fp_producers + history[0];
+    if (site->state_flags & NATIVE_GROUP_FAULT_MATRIX_RESUME) {
+        // Only direct entry at this instruction can skip its immediate predecessor.
+        return native_group_fp_producers + history[(uint32_t)cpu->R8 != site->pc];
+    }
+    if (site->state_flags & NATIVE_GROUP_FAULT_FP_FROM_ADDRESS) {
+        // The sorted pair is the entry image followed by one memory producer.
+        // Writing R9D clears the entry marker, even for the address 0xffffffff.
+        return native_group_fp_producers + history[cpu->R9 <= UINT32_MAX];
+    }
+    const uint32_t identity = (uint32_t)cpu->R8;
     uint32_t first = 0, end = site->count;
     while (first < end) {
         const uint32_t middle = first + (end - first) / 2;
@@ -744,6 +798,23 @@ static const NativeGroupFpProducer *find_fault_producer(const NativeGroupFaultSi
     }
     return NULL;
 }
+
+#ifdef NATIVE_GROUP_MATRIX_FIRST_OBSERVER
+static void restore_matrix_operand(const NativeGroupFaultSite *site, CONTEXT *cpu)
+{
+    const uint32_t index = site->pc - NATIVE_GROUP_MATRIX_FIRST_OBSERVER;
+    const uint32_t distance = native_matrix_operands[index].distance;
+    // A later continuation skipped this operand and still owns its entry FDP.
+    if (!distance || (uint32_t)cpu->R8 > site->pc - distance)
+        return;
+    const uint32_t base = (uint32_t)(native_matrix_operands[index].use_bp ? cpu->Rbp : cpu->Rax);
+    cpu->R9 = base + (uint32_t)native_matrix_operands[index].displacement;
+    // Freeze the committed address across retries that may change EAX/EBP.
+    // This marker is after its source but before the current instruction,
+    // so it cannot be mistaken for a direct entry or skip the next operand.
+    cpu->R8 = site->pc - 1;
+}
+#endif
 
 static int is_x87_exception(DWORD code)
 {
@@ -896,27 +967,9 @@ static int native_block_fault(EXCEPTION_POINTERS *exception,
     return 1;
 }
 
-static void restore_apu_pair_context(CONTEXT *cpu, const unsigned char *image)
-{
-    XMM_SAVE_AREA32 *fp = &cpu->FltSave;
-    const uint16_t tags = recomp_fp_get16(image + 8);
-    fp->ControlWord = recomp_fp_get16(image);
-    fp->StatusWord = recomp_fp_get16(image + 4);
-    fp->TagWord = 0;
-    for (unsigned physical = 0; physical < 8; ++physical) {
-        if (((tags >> (2 * physical)) & 3u) != 3u)
-            fp->TagWord |= (uint8_t)(1u << physical);
-    }
-    /* As in a native Windows memory-fault context, the guest pointers are
-     * reconstructed separately from the producer metadata. */
-    fp->ErrorOffset = fp->DataOffset = 0;
-    fp->ErrorSelector = fp->DataSelector = 0;
-    fp->ErrorOpcode = recomp_fp_get16(image + 18) & 0x07ffu;
-    cpu->MxCsr = fp->MxCsr = recomp_fp_get32(image + 208);
-    for (unsigned slot = 0; slot < 8; ++slot)
-        memcpy(&fp->FloatRegisters[slot], image + 28 + 10 * slot, 10);
-    memcpy(fp->XmmRegisters, image + 112, 6 * sizeof(M128A));
-}
+#ifdef NATIVE_GROUP_SCAN_ARGUMENT_AT
+static void expose_scan_fault(NativeGroupState *, const NativeGroupFaultSite *, const NativeGroupRegisters *);
+#endif
 
 int smt9_native_group_try_exception(EXCEPTION_POINTERS *exception, Smt9GridExceptionConsumer consume, LONG *result)
 {
@@ -961,12 +1014,22 @@ int smt9_native_group_try_exception(EXCEPTION_POINTERS *exception, Smt9GridExcep
         *result = EXCEPTION_CONTINUE_EXECUTION;
         return 1;
     }
-    if (x87_error) {
-        if (!floating || !site->fp_owner_count)
-            return 0;
-        const NativeGroupFpProducer *producer = find_fault_producer(site, (uint32_t)cpu->R8);
+    if (x87_error && (!floating || !site->fp_owner_count))
+        return 0;
+    const NativeGroupFpProducer *producer = NULL;
+    if (floating) {
+        producer = find_fault_producer(site, cpu);
         if (!producer)
             return -1;
+#ifdef NATIVE_GROUP_MATRIX_FIRST_OBSERVER
+        if (site->state_flags & NATIVE_GROUP_FAULT_MATRIX_RESUME)
+            restore_matrix_operand(site, cpu);
+#endif
+        // Only a completed producer can override the entry's MMX tags.
+        if (producer->clear_mmx_on_fault)
+            frame->mmx_tags = 0;
+    }
+    if (x87_error) {
         // The normal epilogue captures the pending x87 state and restores
         // Windows' floating-point state before entering the guest dispatcher.
         frame->pc = site->pc;
@@ -980,9 +1043,6 @@ int smt9_native_group_try_exception(EXCEPTION_POINTERS *exception, Smt9GridExcep
     NativeX87RetryPatch patch;
     RecompFpMetadata meta;
     if (floating) {
-        const NativeGroupFpProducer *producer = find_fault_producer(site, (uint32_t)cpu->R8);
-        if (!producer)
-            return -1;
         meta = producer_metadata(frame, producer, cpu->R9);
         patch = (NativeX87RetryPatch){
             .instruction = meta.instruction_pointer,
@@ -1002,13 +1062,35 @@ int smt9_native_group_try_exception(EXCEPTION_POINTERS *exception, Smt9GridExcep
         (uint32_t)cpu->Rbx, (uint32_t)cpu->Rsi, (uint32_t)cpu->Rdi,
         site->state_flags & NATIVE_GROUP_FAULT_SAVED_FLAGS ? (uint32_t)cpu->R11 : cpu->EFlags, 0, (uint32_t)cpu->Rbp
     };
-    if ((site->state_flags & NATIVE_GROUP_FAULT_POLL_FLAGS) && !cpu->R11) {
-        /* Recreate the original CMP before the observer can change its operands. */
+    /* SETO in AL and LAHF in AH give bit 9 set and bit 1 clear.
+     * A full PUSHFQ always sets bit 1. A deferred operand holds only 0 or 1. */
+    if ((site->state_flags & NATIVE_GROUP_FAULT_POLL_FLAGS) && (cpu->R11 & 0x202u) == 0x200u) {
+        regs.flags = (cpu->EFlags & ~(NATIVE_ARITHMETIC_FLAGS | 0x30000u)) |
+                     ((uint32_t)(cpu->R11 >> 8) & 0xd5u) | (((uint32_t)cpu->R11 & 1u) << 11);
+        cpu->R11 = regs.flags;
+    }
+    if ((site->state_flags & NATIVE_GROUP_FAULT_POLL_FLAGS) && cpu->R11 <= 1) {
+        /* Recover the arithmetic flags before the observer can edit the operands. */
         switch (site->pc) {
 #define RESTORE_POLL_COMPARE(address, left, right) \
         case address: regs.flags = poll_compare_flags(cpu->EFlags, regs.left, right); break;
         NATIVE_GROUP_DEFERRED_POLL_COMPARE_CASES(RESTORE_POLL_COMPARE)
 #undef RESTORE_POLL_COMPARE
+        /* DEC leaves CF unchanged. The saved counter is already decremented. */
+#define RESTORE_POLL_DECREMENT(address, reg) \
+        case address: \
+            regs.flags = (poll_compare_flags(cpu->EFlags, regs.reg + 1u, 1u) & ~1u) | (uint32_t)cpu->R11; \
+            break;
+        NATIVE_GROUP_DEFERRED_POLL_DECREMENT_CASES(RESTORE_POLL_DECREMENT)
+#undef RESTORE_POLL_DECREMENT
+        case NATIVE_GROUP_WORD_TEST_PC:
+            /* TEST AX,AX uses bit 15 for the sign and the low byte for parity. */
+            regs.flags = poll_compare_flags(cpu->EFlags, (uint32_t)(int16_t)regs.ax, 0);
+            break;
+        case NATIVE_GROUP_BYTE_TEST_PC:
+            /* TEST DL,DL has the same flags as comparing sign-extended DL with zero. */
+            regs.flags = poll_compare_flags(cpu->EFlags, (uint32_t)(int8_t)regs.dx, 0);
+            break;
         default: return -1;
         }
         cpu->R11 = regs.flags;
@@ -1023,33 +1105,45 @@ int smt9_native_group_try_exception(EXCEPTION_POINTERS *exception, Smt9GridExcep
         if (site->repeat_kind == 2)
             regs.si -= (uint32_t)cpu->R15;
     }
+#ifdef NATIVE_GROUP_SOUND_SSE_IN_FRAME
+    /* A parked return starts at the faultable CMP. Later instructions
+     * own their live flags. Restore the entry bits for the handler and
+     * any retry before the parked image is exposed below. */
+    if (frame->result == NATIVE_GROUP_SOUND_SSE_IN_FRAME && frame->pc == site->pc) {
+        cpu->EFlags = (cpu->EFlags & ~NATIVE_ARITHMETIC_FLAGS) | (frame->regs.flags & NATIVE_ARITHMETIC_FLAGS);
+        regs.flags = cpu->EFlags;
+    }
+#endif
     uintptr_t host_stack = (uintptr_t)cpu->Rsp;
     const unsigned deferred_pose = site->state_flags & NATIVE_GROUP_FAULT_DEFERRED_X87;
-    const unsigned deferred_pose_flags = deferred_pose && (site->state_flags & NATIVE_GROUP_FAULT_SAVED_FLAGS);
-    if (deferred_pose_flags)
+    const unsigned restore_arithmetic_flags =
+        (deferred_pose && (site->state_flags & NATIVE_GROUP_FAULT_SAVED_FLAGS)) ||
+        (site->state_flags & NATIVE_GROUP_FAULT_APU_TAIL_FLAGS);
+    if (restore_arithmetic_flags)
         cpu->EFlags = (cpu->EFlags & ~NATIVE_ARITHMETIC_FLAGS) | (regs.flags & NATIVE_ARITHMETIC_FLAGS);
     if (deferred_pose) {
         if (!floating)
             return -1;
         uint8_t *stage = (uint8_t *)(host_stack + NATIVE_GROUP_POSE_STAGE_AT);
         const unsigned pose_slot = site->state_flags & NATIVE_GROUP_FAULT_HARDWARE_POSE;
-        if (pose_slot && *stage == NATIVE_GROUP_POSE_REUSED_STAGE) {
-            /* The value already occupies the empty physical slot. Publish
-             * the view that the guest would see after the completed FLD. */
+        if (pose_slot && (*stage == NATIVE_GROUP_POSE_REUSED_STAGE ||
+                          *stage == NATIVE_GROUP_POSE_HARDWARE_STAGE)) {
+            /* Publish the completed FLD before dispatching the right read
+             * fault. The first load retained a normal binary32 or signed
+             * zero. Repeated loads already have the value in the free slot. */
             M128A *slots = cpu->FltSave.FloatRegisters;
-            const M128A value = slots[7];
+            M128A value = slots[7];
+            if (*stage == NATIVE_GROUP_POSE_HARDWARE_STAGE) {
+                float input;
+                memcpy(&input, (const void *)(host_stack + NATIVE_GROUP_POSE_SLOT_AT), sizeof(input));
+                recomp_fp80_store(&value, (double)input);
+            }
             const unsigned status = cpu->FltSave.StatusWord;
             const unsigned top = ((status >> 11) - 1u) & 7u;
             memmove(slots + 1, slots, 7 * sizeof(*slots));
             slots[0] = value;
             cpu->FltSave.TagWord |= (uint8_t)(1u << top);
             cpu->FltSave.StatusWord = (uint16_t)((status & 0xc7ffu) | (top << 11));
-        } else if (pose_slot && *stage == NATIVE_GROUP_POSE_HARDWARE_STAGE) {
-            /* The hardware load installed the slot and decremented TOP. The
-             * original translated load preserved the other status bits. */
-            const unsigned char *status = (const unsigned char *)(host_stack + NATIVE_GROUP_POSE_STATUS_AT);
-            cpu->FltSave.StatusWord = (cpu->FltSave.StatusWord & 0x3800u) |
-                                     (recomp_fp_get16(status) & 0xc7ffu);
         } else {
             const unsigned char *env = (const unsigned char *)(host_stack + NATIVE_GROUP_FAULT_ENV_AT);
             cpu->FltSave.ControlWord = recomp_fp_get16(env);
@@ -1062,32 +1156,64 @@ int smt9_native_group_try_exception(EXCEPTION_POINTERS *exception, Smt9GridExcep
     publish_guest_registers(&regs);
     publish_group_flags_and_base(frame, regs.flags, regs.bp);
     if (floating) {
-        if (site->state_flags & NATIVE_GROUP_FAULT_APU_DEFERRED_FP) {
-            const unsigned char *image = (const unsigned char *)(host_stack + NATIVE_GROUP_APU_IMAGE_AT);
-            if (site->pc < NATIVE_GROUP_APU_LOOP_ENTRY || image[NATIVE_GROUP_APU_LOOP_FP_PARKED])
-                restore_apu_pair_context(cpu, image);
+#if defined(NATIVE_GROUP_IMPORT_SSE_AT) || defined(NATIVE_GROUP_SOUND_SSE_IN_FRAME)
+        int parked = 0;
+#ifdef NATIVE_GROUP_IMPORT_SSE_AT
+        parked = frame->import_sse_parked;
+        frame->import_sse_parked = 0;
+#endif
+#ifdef NATIVE_GROUP_SOUND_SSE_IN_FRAME
+        if (frame->result == NATIVE_GROUP_SOUND_SSE_IN_FRAME) {
+            if (frame->features & NATIVE_GROUP_FEATURE_POLL)
+                frame->thread_window = smt9_scan_rebind_thread_window();
+            frame->result = 0;
+            parked = 1;
         }
+#endif
+        if (parked) {
+            /* The interrupted integer run still has the Windows MXCSR.
+             * Rebuild the two host values before exposing guest state. */
+            memcpy((void *)host_stack, frame->hardware_fp->host_x87_image, sizeof(uint16_t));
+            memcpy((void *)(host_stack + 24), &cpu->MxCsr, sizeof(cpu->MxCsr));
+            /* Expose all guest lanes before the handler can edit them.
+             * The retry now uses hardware, including the live x87 masks. */
+            cpu->MxCsr = cpu->FltSave.MxCsr = recomp_fp_get32(frame->fx + 24);
+            memcpy(cpu->FltSave.XmmRegisters, frame->fx + 160, sizeof(((RecompFpuState *)0)->xmm));
+        }
+#endif
         publish_group_fp(frame, &cpu->FltSave, meta);
     }
+#ifdef NATIVE_GROUP_SCAN_ARGUMENT_AT
+    if (site->pc >= 0x1be1fcu && site->pc <= 0x1be218u)
+        expose_scan_fault(frame, site, &regs);
+#endif
     *result = consume(exception);
     if (*result == EXCEPTION_CONTINUE_EXECUTION && in_native_group((uintptr_t)cpu->Rip)) {
         if ((uintptr_t)cpu->Rsp != host_stack || (uintptr_t)cpu->R14 != owner)
             return -1;
+        if (site->state_flags & NATIVE_GROUP_FAULT_MATRIX_BASES) {
+            // The handler may have changed either guest pointer before retry.
+            cpu->R10 = cpu->R15 + (uint32_t)cpu->Rbp;
+            cpu->R11 = cpu->R15 + (uint32_t)cpu->Rax;
+        }
+        /* A retried or emulated resource read may have queued an APC. */
+        if (site->state_flags & NATIVE_GROUP_FAULT_RESOURCE_SCAN)
+            cpu->R13 = (uintptr_t)frame->thread_window;
         /* The handler may have changed live control flags. */
         if (site->state_flags & NATIVE_GROUP_FAULT_POLL_FLAGS)
             cpu->R11 |= UINT64_C(1) << NATIVE_GROUP_POLL_FULL_FLAGS_BIT;
-        if (deferred_pose_flags)
+        if ((site->state_flags & NATIVE_GROUP_FAULT_MIX_POLL_STORE) &&
+            cpu->Rip == (uintptr_t)NATIVE_GROUP_MIX_POLL_STORE_NEXT)
+            cpu->Rip = (uintptr_t)NATIVE_GROUP_MIX_POLL_BRANCH_ENTRY;
+        if (restore_arithmetic_flags)
             cpu->R11 = cpu->EFlags;
         if (site->retry && cpu->Rip == (uintptr_t)site->host)
             cpu->Rip = (uintptr_t)site->retry;
         /* Some MMIO handlers consume the instruction and advance the context.
          * Restore the pointers before resuming at the handler-selected address. */
         if (floating) {
-            /* The retry restores the handler's state and borrows the slot
-             * scratch. Its low dword retains the original producer identity. */
+            /* Keep the original producer identity across the retry. */
             cpu->R8 = (uint32_t)cpu->R8;
-            if (site->state_flags & NATIVE_GROUP_FAULT_APU_PAIR)
-                cpu->R8 |= UINT64_C(1) << 63;
             patch.retry = cpu->Rip;
             memcpy((void *)(uintptr_t)(cpu->Rsp + NATIVE_GROUP_FAULT_PATCH_AT), &patch, sizeof patch);
             cpu->Rip = (uintptr_t)native_retry_after_x87;
@@ -1120,22 +1246,24 @@ _Static_assert(sizeof(NativeGroupFunction) == 32 &&
                sizeof(((NativeGroupActivation *)0)->locals) / sizeof(uint32_t) <= UINT16_MAX,
                "native group frame descriptor");
 
-static uint64_t enter_group_frame(NativeGroupActivation *activation, const NativeGroupFunction *description)
+static uint64_t enter_group_frame(NativeGroupActivation *activation, const NativeGroupFunction *description,
+                                  uint32_t flags, uint32_t bp, uint32_t seh)
 {
     // The group shares a maximum-sized activation. The descriptor bounds this function's slots.
     memset(activation->locals, 0, NATIVE_GROUP_INLINE_LOCAL_WORDS * sizeof(uint32_t));
     if (description->local_words > NATIVE_GROUP_INLINE_LOCAL_WORDS)
         memset(activation->locals + NATIVE_GROUP_INLINE_LOCAL_WORDS, 0,
                (description->local_words - NATIVE_GROUP_INLINE_LOCAL_WORDS) * sizeof(uint32_t));
-    activation->active_call = NULL;
-    activation->locals[5] = g_eflags & 1u;
+    /* No binding can match a plain return until the parent is linked. */
+    activation->active_binding = UINT64_C(1) << 32;
+    activation->locals[5] = flags & 1u;
     activation->tracks_ebp = description->frame_base != 0;
     if (activation->tracks_ebp)
         activation->locals[NATIVE_GROUP_EBP_SLOT] =
-            description->frame_base == NATIVE_GROUP_EBP_FROM_SEH ? g_seh_ebp : g_ebp;
+            description->frame_base == NATIVE_GROUP_EBP_FROM_SEH ? seh : bp;
     else if (description->fault_count ||
              (description->features & (NATIVE_GROUP_FEATURE_INHERITED_BP | NATIVE_GROUP_FEATURE_ARCHIVE_SEH_BP)))
-        activation->locals[NATIVE_GROUP_EBP_SLOT] = g_seh_ebp;
+        activation->locals[NATIVE_GROUP_EBP_SLOT] = seh;
     if (!recomp_cont_enter_relative(&activation->cont, description->pc, native_group_locals + description->first,
                                      description->count))
         return 0;
@@ -1189,7 +1317,26 @@ static const NativeGroupCall *find_call(uint32_t function, uint32_t address, int
     const size_t match = native_group_index_find(index, owner_address_key(function, address));
     if (!match)
         recomp_cont_invalid();
-    return native_group_calls + match - 1;
+    // Both indexes refer directly to immutable process-local call descriptors.
+    return (const NativeGroupCall *)(uintptr_t)match;
+}
+
+static inline const NativeGroupCall *find_live_service(uint32_t function, uint32_t first)
+{
+    if (first >= NATIVE_GROUP_SERVICE_CALL_COUNT)
+        recomp_cont_invalid();
+
+    const NativeGroupCall *call = &native_group_calls[first];
+    if (call->function == function)
+        return call;
+
+    const uint32_t pc = call->pc;
+    const NativeGroupCall *end = native_group_calls + NATIVE_GROUP_SERVICE_CALL_COUNT;
+    for (++call; call != end && call->pc == pc; ++call) {
+        if (call->function == function)
+            return call;
+    }
+    recomp_cont_invalid();
 }
 
 #ifdef NATIVE_GROUP_PATCHED_CALLS
@@ -1269,25 +1416,65 @@ static inline const NativeGroupFunction *call_callee_description(const NativeGro
     return find_function(target);
 }
 
-static inline const NativeGroupCall *active_group_call(NativeGroupActivation *parent,
-    uint32_t return_pc, const uint32_t *reported_target, uint32_t child_function)
+static inline void bind_group_call(NativeGroupActivation *parent, const NativeGroupCall *call,
+                                   uint32_t target, uint64_t site)
 {
-    const NativeGroupCall *call = parent->active_call;
-    /* A retained edge already resolved this immutable row and target. */
-    if (call && call->function == parent->cont.function && call->return_pc == return_pc &&
-        parent->active_site == parent->cont.site && parent->active_target == child_function &&
-        (call->callee || *reported_target == parent->active_target))
-        return call;
+    /* Variable fields follow the fixed flag locals. Both slot numbers
+     * fit in a local index as checked by the frame descriptor assertion. */
+    parent->active_binding = call->return_pc | ((uint64_t)call->target_slot << 32) |
+                             ((uint64_t)call->argument_slot << 48);
+    parent->active_target = target;
+    parent->active_site = site;
+}
 
-    call = find_call(parent->cont.function, return_pc, 1);
+static inline int active_group_call(NativeGroupActivation *parent,
+    uint32_t return_pc, const uint32_t *reported_target, const NativeGroupActivation *child,
+    const NativeGroupCall **first_changed)
+{
+    /* Only a linked parent can have a nonzero return. Refresh the live
+     * locals below even when no descriptor lookup is needed. */
+    if (parent->active_return && parent->active_return == return_pc && parent->active_site == parent->cont.site &&
+        (!parent->active_target_slot || *reported_target == parent->active_target))
+        return 1;
+
+    const NativeGroupCall *call = find_call(parent->cont.function, return_pc, 1);
     const uint32_t target = call_callee(call, reported_target);
     const uint64_t site = call_site(call);
-    if (site != parent->cont.site || target != child_function)
-        return NULL;
-    parent->active_call = call;
-    parent->active_site = site;
-    parent->active_target = target;
-    return call;
+    if (site != parent->cont.site || target != child->cont.function) {
+        *first_changed = call;
+        return 0;
+    }
+    bind_group_call(parent, call, target, site);
+    return 1;
+}
+
+/* Specialize the shared walk once per exit. The overlapping portion can
+ * fit in the inline page even if the journal or the old chain is deeper.
+ * A caller that already resolved the changed edge needs only live bases
+ * refreshed on the checked direct prefix. */
+static __forceinline size_t sync_group_prefix(NativeGroupStack *stack, const NativeGroupState *frame,
+                                             size_t limit, int local, const NativeGroupCall **first_changed)
+{
+    size_t common = 1;
+    while (common < limit) {
+        const size_t slot = common - 1;
+        NativeGroupActivation *parent = local ? &stack->local[slot] : group_activation(stack, slot);
+        const NativeGroupActivation *child = local ? &stack->local[common] : group_activation(stack, common);
+        const uint32_t ret = GROUP_RETURN(frame, slot);
+        /* Direct calls without locals have both slot fields clear. */
+        if (first_changed && (parent->active_binding != ret || parent->active_site != parent->cont.site)) {
+            if (!active_group_call(parent, ret, &GROUP_TARGET(frame, slot), child, first_changed))
+                break;
+            if (parent->active_target_slot)
+                parent->locals[parent->active_target_slot] = parent->active_target;
+            if (parent->active_argument_slot)
+                parent->locals[parent->active_argument_slot] = GROUP_ARGUMENTS(frame, slot);
+        }
+        if (parent->tracks_ebp)
+            parent->locals[NATIVE_GROUP_EBP_SLOT] = GROUP_BP(frame, slot);
+        ++common;
+    }
+    return common;
 }
 
 static int resume_service_call(const NativeGroupState *frame, const NativeGroupCall *call,
@@ -1462,15 +1649,19 @@ static int call_service_with_native_fp(NativeGroupState *frame, const NativeGrou
     xbox_DeferGuestFp(publish_completed_group_fp, frame);
     __try {
         if (call->runtime_call == NATIVE_GROUP_DIRECT_SERVICE) {
-            RECOMP_ABI_CALL(target, entry);
+            RECOMP_ABI_ICALL(target, entry);
         } else {
             /* The deferred non-direct entry was returned by the import resolver. */
             observe_resolved_native_service(call->pc, target);
             RECOMP_CHECKED_CALL(target, entry, RECOMP_BEFORE_KERNEL_IMPORT);
         }
     } __finally {
-        if (AbnormalTermination())
+        if (AbnormalTermination()) {
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+            recomp_cont_current();
+#endif
             xbox_MaterializeGuestFp();
+        }
         untouched = xbox_EndDeferredGuestFp();
     }
 #ifdef NATIVE_GROUP_RESIDENT_FP_AT
@@ -1494,39 +1685,72 @@ static int call_service_with_native_fp(NativeGroupState *frame, const NativeGrou
     return untouched;
 }
 
-static int call_service(NativeGroupState *frame, NativeGroupActivation *parent,
-                        const NativeGroupCall *call, uint32_t *live_bp, int publish_fp)
+static __forceinline int finish_service(NativeGroupState *frame, NativeGroupActivation *parent,
+                                        uint32_t return_pc, int fp_ready)
+{
+    recomp_cont_site(&parent->cont, 0);
+    frame->pc = return_pc;
+    return fp_ready;
+}
+
+#ifdef NATIVE_GROUP_DIRECT_SERVICES
+static __forceinline int call_direct_service(NativeGroupState *frame, NativeGroupActivation *parent,
+                                             const NativeGroupCall *call, uint32_t target, int publish_fp)
+{
+    int fp_ready = 0;
+    int preserves_fp = 0;
+    const recomp_func_t entry = native_group_direct_entry(target, &preserves_fp);
+    const uint32_t return_pc = call->return_pc;
+    if (!entry || !return_pc)
+        recomp_cont_invalid();
+    if (publish_fp && !preserves_fp)
+        publish_completed_group_fp(frame);
+    recomp_cont_site(&parent->cont, call_site(call));
+    if (publish_fp && preserves_fp)
+        fp_ready = call_service_with_native_fp(frame, call, target, entry);
+    else
+        RECOMP_ABI_ICALL(target, entry);
+    return finish_service(frame, parent, return_pc, fp_ready);
+}
+#endif
+
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+static __forceinline void record_import(NativeGroupState *frame, const NativeGroupCall *call);
+#endif
+
+/* The resident import entry knows the call kind before crossing into C.
+ * Keep its resolver, observation, exception and continuation handling shared
+ * with normal exits and restored calls. */
+static __forceinline int call_service(NativeGroupState *frame, NativeGroupActivation *parent,
+                                      const NativeGroupCall *call, uint32_t *live_bp,
+                                      int publish_fp, int resident_import)
 {
     int fp_ready = 0;
 #ifdef NATIVE_GROUP_DIRECT_SERVICES
-    if (call->runtime_call == NATIVE_GROUP_DIRECT_SERVICE) {
-        const uint32_t target = call->callee;
-        int preserves_fp = 0;
-        const recomp_func_t entry = native_group_direct_entry(target, publish_fp ? &preserves_fp : NULL);
-        if (!entry || !call->return_pc)
-            recomp_cont_invalid();
-        if (publish_fp && !preserves_fp)
-            publish_completed_group_fp(frame);
-        recomp_cont_site(&parent->cont, call_site(call));
-        if (preserves_fp)
-            fp_ready = call_service_with_native_fp(frame, call, target, entry);
-        else
-            RECOMP_ABI_CALL(target, entry);
-    } else
+    if (!resident_import && call->runtime_call == NATIVE_GROUP_DIRECT_SERVICE)
+        return call_direct_service(frame, parent, call, call->callee, publish_fp);
 #endif
+    const uint32_t return_pc = call->return_pc;
     {
-        const uint32_t target = parent->locals[call->target_slot];
+        const uint32_t target = parent ? parent->locals[call->target_slot] : frame->stage;
         int preserves_fp = 0;
-        const recomp_func_t entry = call->kernel_import
+        const recomp_func_t entry = (resident_import || call->kernel_import)
             ? xbox_kernel_resolve_import(call->kernel_import, target, publish_fp ? &preserves_fp : NULL)
             : recomp_resolve_indirect(target);
         if (publish_fp && !preserves_fp)
             publish_completed_group_fp(frame);
-        if (!entry && (!call->runtime_call || call->kernel_import || RECOMP_ICALL_IS_KERNEL(target)))
+        if (!entry && (resident_import || !call->runtime_call || call->kernel_import || RECOMP_ICALL_IS_KERNEL(target)))
             recomp_cont_invalid();
-        if (!call->return_pc && (!entry || entry != recomp_lookup_kernel(target)))
+        if (!return_pc && (!entry || entry != recomp_lookup_kernel(target)))
             recomp_cont_invalid();
-        recomp_cont_site(&parent->cont, call_site(call));
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+        if (!parent) {
+            record_import(frame, call);
+            if (!preserves_fp)
+                recomp_cont_current();
+        } else
+#endif
+            recomp_cont_site(&parent->cont, call_site(call));
         if (preserves_fp) {
             fp_ready = call_service_with_native_fp(frame, call, target, entry);
         } else if (entry) {
@@ -1537,12 +1761,78 @@ static int call_service(NativeGroupState *frame, NativeGroupActivation *parent,
             RECOMP_ICALL_OBSERVE(target, RECOMP_ICALL_SEEN_RESOLVED);
         }
     }
-    if (!call->return_pc)
+    /* Only a non-returning kernel service may enter with no return PC. */
+    if (!return_pc)
         recomp_cont_invalid();
-    recomp_cont_site(&parent->cont, 0);
-    frame->pc = call->return_pc;
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+    if (!parent) {
+        NativeGroupStack *stack = frame->owner;
+        stack->inside_import = 0;
+        parent = stack->exposed_import;
+        if (!parent) {
+            frame->pc = return_pc;
+            return fp_ready;
+        }
+    }
+#endif
+    return finish_service(frame, parent, return_pc, fp_ready);
+}
+
+static __forceinline int dispatch_live_service(NativeGroupState *frame, NativeGroupActivation *leaf,
+                                               uint32_t *live_bp, int publish_fp, int resident_import,
+                                               uint32_t first)
+{
+    const NativeGroupCall *call = leaf ? find_live_service(leaf->cont.function, first)
+                                       : native_group_calls + first;
+    frame->pc = call->pc;
+    if (resident_import ? (!call->kernel_import || call->runtime_call)
+                        : (!call->kernel_import && !call->runtime_call))
+        recomp_cont_invalid();
+    if (leaf && (resident_import || call->runtime_call != NATIVE_GROUP_DIRECT_SERVICE)) {
+        leaf->locals[call->target_slot] = frame->stage;
+        leaf->locals[call->argument_slot] = (uint32_t)frame->observed;
+    }
+    const int fp_ready = call_service(frame, leaf, call, live_bp, publish_fp, resident_import);
+#ifdef NATIVE_GROUP_SERVICE_ORIGINS
+    if (!resident_import && call->runtime_call == NATIVE_GROUP_DIRECT_SERVICE) {
+        frame->service_return = frame->pc;
+#ifdef NATIVE_GROUP_SOUND_SSE_IN_FRAME
+        frame->service_parent = leaf;
+#endif
+    }
+#endif
     return fp_ready;
 }
+
+#ifdef NATIVE_GROUP_SOUND_SSE_IN_FRAME
+/* The generated integer chain cannot push or pop an activation. Only a
+ * synchronized direct return can enter here, with guest SSE already saved. */
+uintptr_t smt9_native_continue_sound(NativeGroupState *frame, uint32_t flags, uint32_t first)
+{
+    NativeGroupActivation *leaf = frame->service_parent;
+    if (first >= NATIVE_GROUP_SERVICE_CALL_COUNT ||
+        native_group_service_origins[first] != frame->service_return)
+        recomp_cont_invalid();
+    uint32_t live_bp = frame->regs.bp;
+    /* The verified integer region only compares, pops, pushes and calls.
+     * The saved frame pointers and direction still match the thread.
+     * A fault returns through full publication, including handler edits. */
+    g_eflags = guest_eflags(flags);
+    if (leaf->tracks_ebp)
+        leaf->locals[NATIVE_GROUP_EBP_SLOT] = live_bp;
+    const NativeGroupCall *call = find_live_service(leaf->cont.function, first);
+    if (call->runtime_call != NATIVE_GROUP_DIRECT_SERVICE || call->callee != NATIVE_GROUP_SOUND_TARGET)
+        recomp_cont_invalid();
+    frame->pc = call->pc;
+    const int fp_ready = call_direct_service(frame, leaf, call, NATIVE_GROUP_SOUND_TARGET, 1);
+    frame->service_return = frame->pc;
+    const uintptr_t bias = (uintptr_t)g_xbox_mem_offset;
+    /* The verified integer continuation cannot poll before its next
+     * service. Both a side exit and a fault bind before leaving it. */
+    load_group(frame, live_bp, fp_ready, 0, 0);
+    return bias;
+}
+#endif
 
 static void call_indirect_tail(NativeGroupActivation *parent, const NativeGroupCall *call, uint32_t ebp)
 {
@@ -1678,7 +1968,7 @@ static void observe_frame_trace(uint32_t function, uint32_t pc, uint32_t kind)
 #endif
 
 static int finish_external_tail(NativeGroupState *frame, NativeGroupStack *stack,
-                                size_t *active, uint32_t *live_bp, unsigned trace_mode)
+                                uint32_t *live_bp, unsigned trace_mode)
 {
 #ifndef NATIVE_GROUP_TRACE
     (void)trace_mode;
@@ -1687,10 +1977,10 @@ static int finish_external_tail(NativeGroupState *frame, NativeGroupStack *stack
         const size_t depth = group_depth(frame) - 1;
         set_group_depth(frame, depth);
         const uint32_t ret = GROUP_RETURN(frame, depth);
-        recomp_cont_leave(&group_activation(stack, --*active)->cont);
+        recomp_cont_leave(&group_activation(stack, --stack->active)->cont);
         if (ret & NATIVE_GROUP_TAIL_RETURN)
             continue;
-        RecompContFrame *caller = &group_activation(stack, *active - 1)->cont;
+        RecompContFrame *caller = &group_activation(stack, stack->active - 1)->cont;
         recomp_cont_site(caller, 0);
         frame->pc = ret;
 #ifdef NATIVE_GROUP_ADJACENT_RETURNS
@@ -1711,7 +2001,7 @@ static int finish_external_tail(NativeGroupState *frame, NativeGroupStack *stack
             *live_bp = GROUP_BP(frame, depth);
             return 1;
         }
-        for (size_t i = *active; i; --i) {
+        for (size_t i = stack->active; i; --i) {
             const NativeGroupActivation *parent = group_activation(stack, i - 1);
             if (parent->tracks_ebp) {
                 *live_bp = parent->locals[NATIVE_GROUP_EBP_SLOT];
@@ -1722,6 +2012,339 @@ static int finish_external_tail(NativeGroupState *frame, NativeGroupStack *stack
     }
     return 0;
 }
+
+static __forceinline NativeGroupActivation *sync_group_stack(NativeGroupStack *stack, NativeGroupState *frame,
+                                                              size_t depth, uint32_t origin, uint32_t live_bp,
+                                                              uint32_t flags, uint32_t bp, uint32_t seh,
+                                                              const NativeGroupCall *first_changed)
+{
+    /* Keep the still-active prefix, then reconstruct only changed caller
+     * frames using the actual native CALL return addresses. */
+#ifndef NATIVE_GROUP_SERVICE_ORIGINS
+    (void)origin;
+#endif
+    size_t common;
+    /* A retired branch leaves only checked direct ancestors, with no
+     * target or argument slots. Their live frame bases still need refresh.
+     * The next edge is already resolved for the surviving parent. */
+    if (first_changed) {
+        common = sync_group_prefix(stack, frame, stack->active, 1, 0);
+    } else
+#ifdef NATIVE_GROUP_SERVICE_ORIGINS
+    /* Only the next native run can reuse a direct service's synchronized
+     * ancestors. The leaf still publishes its current registers and site. */
+    if (origin && stack->active == depth + 1 && frame->result == NATIVE_GROUP_SERVICE_EXIT &&
+        frame->pc < NATIVE_GROUP_SERVICE_CALL_COUNT && native_group_service_origins[frame->pc] == origin) {
+        common = stack->active;
+    } else
+#endif
+    {
+        const size_t overlap = stack->active <= depth ? stack->active : depth + 1;
+        common = overlap <= NATIVE_GROUP_MAX_DEPTH
+            ? sync_group_prefix(stack, frame, overlap, 1, &first_changed)
+            : sync_group_prefix(stack, frame, overlap, 0, &first_changed);
+    }
+    while (stack->active > common)
+        recomp_cont_leave(&group_activation(stack, --stack->active)->cont);
+    /* Activation pages stay put while the journal grows. Carry each new child
+     * into the next edge and leave the final frame ready for the service. */
+    NativeGroupActivation *leaf = group_activation(stack, stack->active - 1);
+    while (stack->active <= depth) {
+        const size_t slot = stack->active - 1;
+        NativeGroupActivation *parent = leaf;
+        /* The first changed edge was already resolved for this surviving parent.
+         * Leaving its children does not change the native call journal. */
+        const NativeGroupCall *call = first_changed;
+        first_changed = 0;
+        if (!call)
+            call = find_call(parent->cont.function, GROUP_RETURN(frame, slot), 1);
+        const uint32_t target = call_callee(call, &GROUP_TARGET(frame, slot));
+        if (!call->callee)
+            parent->locals[call->target_slot] = target;
+        if (call->argument_slot)
+            parent->locals[call->argument_slot] = GROUP_ARGUMENTS(frame, slot);
+        if (call->return_pc & NATIVE_GROUP_TAIL_RETURN)
+            parent->locals[NATIVE_GROUP_EBP_SLOT] = seh;
+        if (parent->tracks_ebp)
+            parent->locals[NATIVE_GROUP_EBP_SLOT] = GROUP_BP(frame, slot);
+        bind_group_call(parent, call, target, call_site(call));
+        recomp_cont_site(&parent->cont, parent->active_site);
+        leaf = group_activation(stack, stack->active++);
+        if (enter_group_frame(leaf, call_callee_description(call, target), flags, bp, seh))
+            recomp_cont_invalid();
+    }
+    if (leaf->tracks_ebp)
+        leaf->locals[NATIVE_GROUP_EBP_SLOT] = live_bp;
+    return leaf;
+}
+
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+/* Only ordinary resident imports can run without publishing a frame. One
+ * thread has at most one unpublished group: entering a new continuation
+ * first observes its parent. Journal storage is private to this thread,
+ * not multiplied by native recursion depth. */
+typedef struct {
+    NativeGroupCallRecord log[NATIVE_GROUP_MAX_DEPTH];
+    const NativeGroupCall *call;
+    uint32_t depth, flags, bp, seh, live_bp, target, arguments;
+} PendingImport;
+
+static RECOMP_TLS struct {
+    NativeGroupStack *owner;
+    unsigned count;
+    PendingImport calls[8];
+} pending_imports;
+
+/* At the next synchronous exit, a whole completed subtree may be dead.
+ * The common ancestors must already be linked, with unchanged direct
+ * calls. Their tracked bases will be refreshed by the next sync. The
+ * diverging edges must not write any parent locals. */
+static const NativeGroupCall *retire_import_branch(NativeGroupStack *stack, size_t depth)
+{
+    const NativeGroupCallRecord *live = stack->state->call_begin;
+    const PendingImport *last = pending_imports.calls + pending_imports.count - 1;
+    /* Check the linked ancestors as we find the first different edge.
+     * The last journal already matches every preceding live return. */
+    size_t split = 0;
+    size_t limit = depth < last->depth ? depth : last->depth;
+    if (limit > stack->active)
+        limit = stack->active;
+    while (split < limit) {
+        const uint32_t ret = live[split].return_pc;
+        if (last->log[split].return_pc != ret)
+            break;
+        const NativeGroupActivation *parent = &stack->local[split];
+        if (parent->active_binding != ret || parent->active_site != parent->cont.site)
+            return 0;
+        ++split;
+    }
+    if (split == limit)
+        return 0;
+    const uint32_t owner = stack->local[split].cont.function;
+    const NativeGroupCall *previous = 0;
+    for (const PendingImport *item = pending_imports.calls; item <= last; ++item) {
+        if (item != last) {
+            if (item->depth <= split)
+                return 0;
+            size_t i = 0;
+            for (; i + 1 < split; i += 2) {
+                if (item->log[i].return_pc != live[i].return_pc ||
+                    item->log[i + 1].return_pc != live[i + 1].return_pc)
+                    return 0;
+            }
+            if (i < split && item->log[i].return_pc != live[i].return_pc)
+                return 0;
+        }
+        const uint32_t ret = item->log[split].return_pc;
+        if (!ret || (ret & NATIVE_GROUP_TAIL_RETURN))
+            return 0;
+        if (!previous || ret != previous->return_pc) {
+            previous = find_call(owner, ret, 1);
+            if (!previous->callee || previous->target_slot || previous->argument_slot)
+                return 0;
+        }
+    }
+    /* Two archive sites may share an owner. Require a different direct
+     * callee so the existing prefix comparison also drops this child. */
+    const NativeGroupCall *next = find_call(owner, live[split].return_pc, 1);
+    if (!next->callee || next->callee == previous->callee)
+        return 0;
+    /* Even a return to the old branch must create a fresh child. */
+    while (stack->active > split + 1)
+        recomp_cont_leave(&group_activation(stack, --stack->active)->cont);
+    return next;
+}
+
+static void publish_imports(void)
+{
+    NativeGroupStack *stack = pending_imports.owner;
+    const unsigned count = pending_imports.count;
+    pending_imports.count = 0;
+    NativeGroupState history;
+    for (unsigned i = 0; i < count; ++i) {
+        PendingImport *item = pending_imports.calls + i;
+        history.call_begin = item->log;
+        NativeGroupActivation *leaf = sync_group_stack(stack, &history, item->depth, 0, item->live_bp,
+                                                        item->flags, item->bp, item->seh, 0);
+        const NativeGroupCall *call = item->call;
+        if (leaf->cont.function != call->function)
+            recomp_cont_invalid();
+        leaf->locals[call->target_slot] = item->target;
+        leaf->locals[call->argument_slot] = item->arguments;
+        if (i + 1 == count && stack->inside_import) {
+            recomp_cont_site(&leaf->cont, call_site(call));
+            stack->exposed_import = leaf;
+        } else {
+            recomp_cont_site(&leaf->cont, 0);
+        }
+    }
+}
+
+static const NativeGroupCall *flush_imports(NativeGroupStack *stack, size_t depth)
+{
+    if (pending_imports.count) {
+        if (pending_imports.owner != stack || stack->inside_import)
+            recomp_cont_invalid();
+        recomp_cont_defer(0);
+        const NativeGroupCall *next = retire_import_branch(stack, depth);
+        if (next) {
+            pending_imports.count = 0;
+            return next;
+        }
+        publish_imports();
+    }
+    return 0;
+}
+
+#ifdef NATIVE_GROUP_SCAN_ARGUMENT_AT
+/* The original six-word continuation keeps _flags untouched. The two
+ * signed operands have the same representation as the unsigned pair. */
+static void scan_operands(NativeGroupActivation *leaf, uint32_t left, uint32_t right, uint32_t flags)
+{
+    leaf->locals[1] = leaf->locals[3] = left;
+    leaf->locals[2] = leaf->locals[4] = right;
+    leaf->locals[5] = flags & 1u;
+}
+
+static void expose_scan_fault(NativeGroupState *frame, const NativeGroupFaultSite *site,
+                              const NativeGroupRegisters *regs)
+{
+    /* A native CALL can have moved to this scan while its preceding
+     * imports are still deferred. Materialize the real interrupted leaf. */
+    NativeGroupStack *stack = frame->owner;
+    const size_t depth = group_depth(frame);
+    const NativeGroupCall *next = flush_imports(stack, depth);
+    NativeGroupActivation *leaf = sync_group_stack(stack, frame, depth, 0, regs->bp,
+                                                   g_eflags, g_ebp, g_seh_ebp, next);
+    if (leaf->cont.function != 0x1be1fcu)
+        recomp_cont_invalid();
+    const int initial = site->host == native_sound_initial_argument;
+    if (site->pc == 0x1be1fcu || initial) {
+        recomp_cont_site(&leaf->cont, 0);
+        scan_operands(leaf, 0, 0, regs->flags);
+        if (initial)
+            leaf->locals[1] = regs->cx;
+        return;
+    }
+    if (site->pc == 0x1be210u || site->pc == 0x1be212u) {
+        /* ADD already committed. Only the left operand of CMP has
+         * changed if the row read also completed. */
+        scan_operands(leaf, regs->ax, 0x14u, regs->flags);
+        if (site->pc == 0x1be212u)
+            leaf->locals[1] = regs->cx;
+    } else if (site->pc == 0x1be218u) {
+        /* A matching CMP and a terminating TEST both compare equal keys. */
+        scan_operands(leaf, regs->cx, regs->cx, regs->flags);
+    } else {
+        scan_operands(leaf, regs->cx, frame->scan_argument, regs->flags);
+    }
+    recomp_cont_site(&leaf->cont, poll_site(leaf->cont.function, 0x1be209u));
+}
+#endif
+
+static __forceinline void record_import(NativeGroupState *frame, const NativeGroupCall *call)
+{
+    NativeGroupStack *stack = frame->owner;
+    if (!pending_imports.count) {
+        pending_imports.owner = stack;
+        recomp_cont_defer(publish_imports);
+    }
+    PendingImport *item = pending_imports.calls + pending_imports.count++;
+    const size_t depth = group_depth(frame);
+    const NativeGroupCallRecord *log = frame->call_begin;
+
+    /* Each arm enters the same descending copy at the last live record. */
+    _Static_assert(NATIVE_GROUP_MAX_DEPTH <= 16, "inline import snapshot range");
+    switch (depth) {
+    case 15: memcpy(&item->log[14], &log[14], sizeof *log);
+    case 14: memcpy(&item->log[13], &log[13], sizeof *log);
+    case 13: memcpy(&item->log[12], &log[12], sizeof *log);
+    case 12: memcpy(&item->log[11], &log[11], sizeof *log);
+    case 11: memcpy(&item->log[10], &log[10], sizeof *log);
+    case 10: memcpy(&item->log[9], &log[9], sizeof *log);
+    case 9: memcpy(&item->log[8], &log[8], sizeof *log);
+    case 8: memcpy(&item->log[7], &log[7], sizeof *log);
+    case 7: memcpy(&item->log[6], &log[6], sizeof *log);
+    case 6: memcpy(&item->log[5], &log[5], sizeof *log);
+    case 5: memcpy(&item->log[4], &log[4], sizeof *log);
+    case 4: memcpy(&item->log[3], &log[3], sizeof *log);
+    case 3: memcpy(&item->log[2], &log[2], sizeof *log);
+    case 2: memcpy(&item->log[1], &log[1], sizeof *log);
+    case 1: memcpy(&item->log[0], &log[0], sizeof *log);
+    }
+    item->depth = (uint32_t)depth;
+    item->call = call;
+    item->flags = g_eflags;
+    item->bp = g_ebp;
+    item->seh = g_seh_ebp;
+    item->live_bp = frame->regs.bp;
+    item->target = frame->stage;
+    item->arguments = (uint32_t)frame->observed;
+    stack->inside_import = 1;
+    stack->exposed_import = 0;
+}
+#endif
+
+#ifdef NATIVE_GROUP_RESIDENT_IMPORTS
+/* Shared calls and restored activations require a published caller.
+ * Keeping this path together also leaves the deferred call's target and
+ * arguments in the native frame until an observer requests the chain. */
+static __declspec(noinline) int dispatch_active_import(NativeGroupState *frame, size_t depth,
+                                                       uint32_t *live_bp, uint32_t first)
+{
+    const NativeGroupCall *next = 0;
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+    next = flush_imports(frame->owner, depth);
+#endif
+    NativeGroupActivation *leaf = sync_group_stack(frame->owner, frame, depth, 0, *live_bp,
+                                                   g_eflags, g_ebp, g_seh_ebp, next);
+    return dispatch_live_service(frame, leaf, live_bp, 1, 1, first);
+}
+
+/* The same journal and continuation chain as a dispatcher exit. The caller
+ * has parked guest SSE and restored the Windows control state. */
+uintptr_t smt9_native_continue_import(NativeGroupState *frame)
+{
+    frame->fp_resume = NULL;
+#ifdef NATIVE_GROUP_SERVICE_ORIGINS
+    frame->service_return = 0;
+#endif
+    uint32_t live_bp = frame->regs.bp;
+    const size_t depth = group_depth(frame);
+    if (depth >= group_capacity(frame))
+        recomp_cont_invalid();
+    publish_group_flags_and_base(frame, frame->regs.flags, live_bp);
+    int bind_window = 1;
+    int fp_ready;
+    const uint32_t first = frame->pc;
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+    if (first >= NATIVE_GROUP_SERVICE_CALL_COUNT)
+        recomp_cont_invalid();
+    /* A shared guest PC needs the exact caller to choose its descriptor.
+     * A restored chain or a deep call also needs the live activation now. */
+    const int shared = NATIVE_GROUP_SHARED_IMPORT(first);
+    const int immediate = shared || depth >= NATIVE_GROUP_MAX_DEPTH || recomp_cont_restore_pending();
+    if (!immediate) {
+        if (pending_imports.count == sizeof pending_imports.calls / sizeof *pending_imports.calls)
+            /* The next logged call owns the live prefix. Use the same
+             * retirement check as a synchronous exit before reusing the
+             * journal. The next observation resolves its own first edge. */
+            (void)flush_imports(frame->owner, depth);
+        fp_ready = dispatch_live_service(frame, 0, &live_bp, 1, 1, first);
+        /* A deferred leaf returns on the same guest thread. Leaving the
+         * CPU materializes FP, and an observer exposes the journal. Keep
+         * only a previously eligible TLS address, never its contents. */
+        if (fp_ready && !frame->owner->exposed_import &&
+            (frame->features & NATIVE_GROUP_FEATURE_POLL) && frame->thread_window)
+            bind_window = 0;
+    } else
+#endif
+        fp_ready = dispatch_active_import(frame, depth, &live_bp, first);
+    const uintptr_t bias = (uintptr_t)g_xbox_mem_offset;
+    load_group(frame, live_bp, fp_ready, 0, bind_window);
+    return bias;
+}
+#endif
 
 void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
 {
@@ -1738,12 +2361,14 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
     frame.logical_root = root;
 #endif
     stack.state = &frame;
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+    stack.inside_import = 0;
+#endif
 #ifdef NATIVE_GROUP_GROW_CALL_LOG_EXIT
     stack.pages = &stack.first_page;
     stack.page_count = 0;
     stack.page_capacity = 1;
-    frame.call_begin = stack.inline_log;
-    frame.call_limit = stack.inline_log + NATIVE_GROUP_MAX_DEPTH - 1;
+    bind_call_log(&frame, stack.inline_log + 1, NATIVE_GROUP_MAX_DEPTH);
 #endif
     set_group_depth(&frame, 0);
     frame.fp_resume = NULL;
@@ -1753,10 +2378,15 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
 #else
     frame.link_runtime = 0;
 #endif
-    size_t active = 1;
+#ifdef NATIVE_GROUP_RESIDENT_IMPORTS
+    frame.owner = &stack;
+#endif
+    stack.active = 1;
     uint32_t live_bp = entry->frame_base == NATIVE_GROUP_EBP_FROM_SEH ? g_seh_ebp : g_ebp;
     unsigned trace_mode = 0;
 #ifdef NATIVE_GROUP_TRACE
+    frame.trace_entries = 0;
+    frame.trace_details = 0;
     frame.trace_resume = 0;
     trace_mode = (frame.features & NATIVE_GROUP_FEATURE_TRACE) ? recomp_trace_mode() : 0;
     if (trace_mode)
@@ -1770,7 +2400,7 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
         frame.features |= NATIVE_GROUP_FEATURE_RESIDENT_FP;
 #endif
     NativeGroupActivation *root_activation = group_activation(&stack, 0);
-    uint64_t saved = enter_group_frame(root_activation, entry);
+    uint64_t saved = enter_group_frame(root_activation, entry, g_eflags, g_ebp, g_seh_ebp);
     root_activation->cont.on_leave = release_group_stack;
 #ifdef NATIVE_GROUP_FRAME_WAIT_PC
     if (!saved && root == NATIVE_GROUP_FRAME_WAIT_PC)
@@ -1778,7 +2408,7 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
 #endif
     int restored_bp_owner = 0;
     while (saved) {
-        NativeGroupActivation *parent = group_activation(&stack, active - 1);
+        NativeGroupActivation *parent = group_activation(&stack, stack.active - 1);
 #ifdef NATIVE_GROUP_GRID_MIDDLE_EXIT
         if (parent->cont.function == NATIVE_GROUP_GRID_OWNER &&
             smt9_grid_run_middle(saved, &parent->cont, parent->locals, NULL)) {
@@ -1823,7 +2453,7 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
         if (call->transfer == NATIVE_GROUP_INDIRECT_TAIL_CALL &&
             !(frame.link_runtime && has_native_target(call, parent->locals[call->target_slot]))) {
             call_indirect_tail(parent, call, live_bp);
-            if (!finish_external_tail(&frame, &stack, &active, &live_bp, trace_mode)) {
+            if (!finish_external_tail(&frame, &stack, &live_bp, trace_mode)) {
                 recomp_cont_leave(&root_activation->cont);
                 return;
             }
@@ -1839,7 +2469,7 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
         if (resume_service_call(&frame, call, parent)) {
             /* The dispatch entry consumes its own saved frame. */
             frame.regs.bp = live_bp;
-            call_service(&frame, parent, call, &live_bp, 0);
+            call_service(&frame, parent, call, &live_bp, 0, 0);
             /* A resumed kernel callback can own g_ebp at entry. Use the
              * register it restores unless a caller supplied its own EBP. */
             if (call->kernel_import && !restored_bp_owner)
@@ -1847,7 +2477,7 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
             saved = 0;
             break;
         }
-        if (active >= group_capacity(&frame))
+        if (stack.active >= group_capacity(&frame))
 #ifdef NATIVE_GROUP_GROW_CALL_LOG_EXIT
             grow_call_log(&stack);
 #else
@@ -1872,14 +2502,15 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
         if (trace_mode)
             observe_frame_trace(target, target, NATIVE_TRACE_ENTRY);
 #endif
-        saved = enter_group_frame(group_activation(&stack, active++), call_callee_description(call, target));
+        saved = enter_group_frame(group_activation(&stack, stack.active++), call_callee_description(call, target),
+                                  g_eflags, g_ebp, g_seh_ebp);
         if (!saved)
             recomp_cont_invalid();
     }
-    NativeGroupActivation *resuming = group_activation(&stack, active - 1);
+    NativeGroupActivation *resuming = group_activation(&stack, stack.active - 1);
     if (saved >> 32 == 7 && find_function(resuming->cont.function)->external_resume) {
         RECOMP_ITAIL((uint32_t)saved);
-        if (!finish_external_tail(&frame, &stack, &active, &live_bp, trace_mode)) {
+        if (!finish_external_tail(&frame, &stack, &live_bp, trace_mode)) {
             recomp_cont_leave(&root_activation->cont);
             return;
         }
@@ -1927,19 +2558,29 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
         frame.waiter_clock.multiplier = 0;
     }
     int fp_ready = 0;
+#ifdef NATIVE_GROUP_SERVICE_ORIGINS
+    frame.service_return = 0;
+#endif
     const uint64_t **waiter_origin = &frame.waiter_clock.origin;
     for (;;) {
         uintptr_t bias = (uintptr_t)g_xbox_mem_offset;
 #ifdef NATIVE_GROUP_TRACE
-        if (trace_mode)
+        if (trace_mode) {
             trace_mode = recomp_trace_mode();
-        frame.trace_entries = trace_mode & 1;
-        frame.trace_details = trace_mode & 2;
+            frame.trace_entries = trace_mode & 1;
+            frame.trace_details = trace_mode & 2;
+        }
 #endif
-        load_group(&frame, live_bp, fp_ready, waiter_origin);
+        load_group(&frame, live_bp, fp_ready, waiter_origin, 1);
         waiter_origin = NULL;
         fp_ready = 0;
         native_run_group(&frame, (unsigned char *)bias);
+#ifdef NATIVE_GROUP_SERVICE_ORIGINS
+        const uint32_t origin = frame.service_return;
+        frame.service_return = 0;
+#else
+        const uint32_t origin = 0;
+#endif
         frame.fp_resume = NULL;
         live_bp = frame.regs.bp;
         const size_t depth = group_depth(&frame);
@@ -1966,6 +2607,11 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
             depth >= group_capacity(&frame))
             recomp_cont_invalid();
         publish_group_flags_and_base(&frame, frame.regs.flags, frame.regs.bp);
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+        /* Growth resumes the same journal without a following sync. */
+        if (pending_imports.count && (!frame.result || frame.result == NATIVE_GROUP_GROW_CALL_LOG_EXIT))
+            recomp_cont_current();
+#endif
         if (!frame.result && (frame.features & NATIVE_GROUP_FEATURE_SEH_RETURN_BP))
             g_seh_ebp = frame.regs.bp;
         const int publish_fp = (frame.features & NATIVE_GROUP_FEATURE_FP) != 0;
@@ -1987,50 +2633,12 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
             break;
         }
 
-        /* Keep the still-active prefix, then reconstruct only changed caller
-         * frames using the actual native CALL return addresses. */
-        size_t common = 1;
-        while (common < active && common <= depth) {
-            const size_t slot = common - 1;
-            NativeGroupActivation *parent = group_activation(&stack, slot);
-            const uint32_t child_function = group_activation(&stack, common)->cont.function;
-            const NativeGroupCall *call = active_group_call(parent, GROUP_RETURN(&frame, slot),
-                &GROUP_TARGET(&frame, slot), child_function);
-            if (!call)
-                break;
-            if (parent->tracks_ebp)
-                parent->locals[NATIVE_GROUP_EBP_SLOT] = GROUP_BP(&frame, slot);
-            if (!call->callee)
-                parent->locals[call->target_slot] = child_function;
-            if (call->argument_slot)
-                parent->locals[call->argument_slot] = GROUP_ARGUMENTS(&frame, slot);
-            ++common;
-        }
-        while (active > common)
-            recomp_cont_leave(&group_activation(&stack, --active)->cont);
-        while (active <= depth) {
-            const size_t slot = active - 1;
-            NativeGroupActivation *parent = group_activation(&stack, slot);
-            const NativeGroupCall *call = find_call(parent->cont.function, GROUP_RETURN(&frame, slot), 1);
-            const uint32_t target = call_callee(call, &GROUP_TARGET(&frame, slot));
-            if (!call->callee)
-                parent->locals[call->target_slot] = target;
-            if (call->argument_slot)
-                parent->locals[call->argument_slot] = GROUP_ARGUMENTS(&frame, slot);
-            if (call->return_pc & NATIVE_GROUP_TAIL_RETURN)
-                parent->locals[NATIVE_GROUP_EBP_SLOT] = g_seh_ebp;
-            if (parent->tracks_ebp)
-                parent->locals[NATIVE_GROUP_EBP_SLOT] = GROUP_BP(&frame, slot);
-            parent->active_call = call;
-            parent->active_site = call_site(call);
-            parent->active_target = target;
-            recomp_cont_site(&parent->cont, parent->active_site);
-            if (enter_group_frame(group_activation(&stack, active++), call_callee_description(call, target)))
-                recomp_cont_invalid();
-        }
-        NativeGroupActivation *leaf = group_activation(&stack, active - 1);
-        if (leaf->tracks_ebp)
-            leaf->locals[NATIVE_GROUP_EBP_SLOT] = live_bp;
+        const NativeGroupCall *next = 0;
+#ifdef NATIVE_GROUP_DEFER_IMPORTS
+        next = flush_imports(&stack, depth);
+#endif
+        NativeGroupActivation *leaf = sync_group_stack(&stack, &frame, depth, origin, live_bp,
+                                                         g_eflags, g_ebp, g_seh_ebp, next);
 #ifdef NATIVE_GROUP_TRACE
         if (frame.result == NATIVE_GROUP_TRACE_EXIT) {
             const uint32_t index = frame.stage;
@@ -2051,7 +2659,7 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
             leaf->locals[call->target_slot] = frame.stage;
             g_seh_ebp = live_bp;
             call_indirect_tail(leaf, call, live_bp);
-            if (!finish_external_tail(&frame, &stack, &active, &live_bp, trace_mode))
+            if (!finish_external_tail(&frame, &stack, &live_bp, trace_mode))
                 break;
         } else if (frame.result == NATIVE_GROUP_X87_EXCEPTION_EXIT) {
             if (!is_x87_delivery(leaf->cont.function, frame.pc))
@@ -2069,14 +2677,7 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
             call_crt_jump(&frame, leaf);
 #endif
         } else if (frame.result == NATIVE_GROUP_SERVICE_EXIT) {
-            const NativeGroupCall *call = find_call(leaf->cont.function, frame.pc, 0);
-            if (!call->kernel_import && !call->runtime_call)
-                recomp_cont_invalid();
-            if (call->runtime_call != NATIVE_GROUP_DIRECT_SERVICE) {
-                leaf->locals[call->target_slot] = frame.stage;
-                leaf->locals[call->argument_slot] = (uint32_t)frame.observed;
-            }
-            fp_ready = call_service(&frame, leaf, call, &live_bp, publish_fp);
+            fp_ready = dispatch_live_service(&frame, leaf, &live_bp, publish_fp, 0, frame.pc);
 #ifdef NATIVE_GROUP_FRAME_WAIT_EXIT
         } else if (frame.result == NATIVE_GROUP_FRAME_WAIT_EXIT) {
             if (frame.pc != NATIVE_GROUP_FRAME_WAIT_PC)
@@ -2102,12 +2703,16 @@ void smt9_native_group_entry_from(uint32_t index, uint32_t pc)
             live_bp = leaf->locals[NATIVE_GROUP_EBP_SLOT];
 #endif
         } else {
+#ifdef NATIVE_GROUP_SCAN_ARGUMENT_AT
+            if (frame.pc == 0x1be209u)
+                scan_operands(leaf, g_ecx, frame.scan_argument, g_eflags);
+#endif
             recomp_cont_site(&leaf->cont, poll_site(leaf->cont.function, frame.pc));
             smt9_scan_service(frame.stage, frame.observed);
         }
     }
 
-    while (active)
-        recomp_cont_leave(&group_activation(&stack, --active)->cont);
+    while (stack.active)
+        recomp_cont_leave(&group_activation(&stack, --stack.active)->cont);
 }
 

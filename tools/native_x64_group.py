@@ -97,37 +97,90 @@ _FAULT_COMPARE_FLAGS = 4
 _FAULT_HOST_SSE = 8
 _FAULT_POLL_FLAGS = 16
 _FAULT_HARDWARE_POSE = 32
-_FAULT_APU_PAIR = 64
-_FAULT_APU_DEFERRED_FP = 128
+_FAULT_MIX_POLL_STORE = 256
+_FAULT_APU_TAIL_FLAGS = 512
+_FAULT_RESOURCE_SCAN = 1024
+_FAULT_FP_FROM_ADDRESS = 2048
+_FAULT_MATRIX_BASES = 4096
+_FAULT_MATRIX_RESUME = 8192
 _APU_PAIR_WRITES = (0x2A79B6, 0x2A79E4)
 _QUEUE_CALLBACK_ENTRY = 0x19874
 _QUEUE_CALLBACK_STORE = 0x19878
-_APU_PAIR_REPAIR = (0x2A79BB, 0x2A79C9, 0x2A79D2, 0x2A79DB)
+_APU_PAIR_ENTRY = 0x2A799F
+_APU_PAIR_BACKEDGE = 0x2A79F7
 _APU_PAIR_BYTES = bytes.fromhex(
+    "85c90fb702a3f80282fe8b45fcc705fc0282fe01000000"
     "a3000382fe8b0774050d00004000a3040382fe8b448dd0a3600382fe"
-    "8b448ddca3640382fe8b448de8a3680382fec705fc0282fe00000000")
+    "8b448ddca3640382fe8b448de8a3680382fec705fc0282fe00000000"
+    "0fb646644142423bc872a6")
 _APU_LOOP_ENTRY = 0x2A7A4C
 _APU_LOOP_COMMIT = 0x2A7A7D
+_APU_VOLUME_LOCK = 0x202FC
 _APU_VOLUME_PACKET_OFFSETS = {
-    _APU_PAIR_WRITES[0]: (0x202F8, 0x202FC, 0x20300),
-    _APU_PAIR_WRITES[1]: (0x20304, 0x20360, 0x20364, 0x20368, 0x202FC),
-    _APU_LOOP_COMMIT: (0x202F8, 0x202FC, 0x20360, 0x20364, 0x20368, 0x202FC),
+    _APU_PAIR_WRITES[0]: (0x202F8, _APU_VOLUME_LOCK, 0x20300),
+    _APU_PAIR_WRITES[1]: (0x20304, 0x20360, 0x20364, 0x20368, _APU_VOLUME_LOCK),
+    _APU_LOOP_COMMIT: (0x202F8, _APU_VOLUME_LOCK, 0x20360, 0x20364, 0x20368, _APU_VOLUME_LOCK),
 }
 _APU_LOOP_BACKEDGE = 0x2A7A90
-_APU_LOOP_REPAIR = (0x2A7A4C, 0x2A7A55, 0x2A7A69, 0x2A7A73, 0x2A7A87)
+# The byte load is the only instruction in either tail that can forward
+# the incoming arithmetic flags before CMP replaces all six of them.
+_APU_TAIL_FLAGS = {
+    _APU_PAIR_WRITES[1]: (0x2A79EE, bytes.fromhex("0fb646644142423bc8")),
+    _APU_LOOP_COMMIT: (0x2A7A87, bytes.fromhex("0fb656644041413bc2")),
+}
 _APU_LOOP_BYTES = bytes.fromhex(
     "0fb7118915f80282fe8b5485d4c705fc0282fe010000008915600382fe"
     "8b5485e08915640382fe8b5485ec8915680382fec705fc0282fe00000000"
     "0fb656644041413bc272ba")
-_APU_LOOP_FP_PARKED = 212  # after the existing MXCSR dword, within the 224-byte image
 _POLL_FULL_FLAGS_BIT = 63
-_GPU_RING_POLL_EDGES = {(0x2F6E19, 0x2F6E00), (0x2F6F3B, 0x2F6F33)}
+_MIX_POLL_CMP, _MIX_POLL_STORE = 0x2A6ABE, 0x2A6AC1
+_MIX_POLL_BRANCH, _MIX_POLL_TARGET = 0x2A6AC4, 0x2A6A11
+_RESOURCE_SCAN_EDGE = (0x2F6E19, 0x2F6E00)
+_STRING_SCAN_EDGE = (0x239D13, 0x239D0E)
+_WORD_TEST_EDGE = (0x15F8E2, 0x15F8B5)
+_TABLE_SCAN_EDGE = (0xE8E71, 0xE8E65)
+_SOUND_SCAN_EDGE = (0x1BE216, 0x1BE209)
+_SOUND_ARGUMENT_AT = 628  # Alignment space between fp_producer and fp_address
+# Verified read-only bodies and the loads that can invalidate an empty APC observation.
+_READ_ONLY_SCANS = {
+    _SOUND_SCAN_EDGE: (sound_lookup.INSTRUCTIONS[26:-2], (0x1BE210, 0x1BE212)),
+    _RESOURCE_SCAN_EDGE: ("8d04498b7485043b3277030372443b74241072134123cb3bcf75e5",
+                          (0x2F6E03, 0x2F6E07, 0x2F6E0B, 0x2F6E0E)),
+    _STRING_SCAN_EDGE: ("8a104084d275f9", (0x239D0E,)),
+    _TABLE_SCAN_EDGE: ("3bca740a83c0508b0883f9ff75f2", (0xE8E6C,)),
+}
+_GPU_COMPLETION_EDGE = (0x2F6F3B, 0x2F6F33)
+_GPU_INLINE_POST_POLL_EDGES = {
+    _RESOURCE_SCAN_EDGE, _GPU_COMPLETION_EDGE,
+    (0x1857A, 0x18557),
+    _STRING_SCAN_EDGE,
+    (0x241606, 0x240ADA),
+    (0x2F0FD6, 0x2F0F60),
+    (0x2FFD4F, 0x2FFD40),
+}
+_PACK_ARITHMETIC = (" seto al", " lahf")
+_UNPACK_ARITHMETIC = (" add al,07Fh", " sahf")
 # Operand fields match Smt9NativeRegisters for fault-time reconstruction.
+_FP_POLL_DECREMENTS = {
+    (0x2F073F, 0x2F06F0): "ecx",
+    (0x1B8405, 0x1B83B2): "edx",
+}
+_POLL_DECREMENTS = {
+    **_FP_POLL_DECREMENTS,
+    (0x2EAF3E, 0x2EAF38): "edx",
+    (0x2F0D3A, 0x2F0D30): "esi",
+    (0x2FFD4F, 0x2FFD40): "eax",
+}
+_POSE_POLL_EDGES = {(0x16975, 0x16920), (0x16AB5, 0x16A60)}
+_DIVIDE_POLL_EDGE = (0xE91F7, 0xE91B0)
 _DEFERRED_POLL_COMPARES = {
-    (0x2F6E19, 0x2F6E00): ("cx", "di"),
-    (0x2F6F3B, 0x2F6F33): ("ax", "di"),
+    _DIVIDE_POLL_EDGE: ("bp", "cx"),
+    **{edge: ("cx", "si") for edge in sorted(_POSE_POLL_EDGES)},
+    _RESOURCE_SCAN_EDGE: ("cx", "di"),
+    _GPU_COMPLETION_EDGE: ("ax", "di"),
     (0x2FCBAC, 0x2FCB80): ("dx", 0x10),
     (0x2FCC06, 0x2FCBC0): ("di", 0x41760),
+    (0x2FB236, 0x2FB1D0): ("si", 0x30BD20),
 }
 _FS_BASE_AT = 32
 _FEATURES_AT = 52
@@ -156,7 +209,7 @@ _CALL_DEPTH_AT = 656
 _CALL_RETURNS_AT = 660
 _LOG_BEGIN_AT = 656
 _LOG_CURSOR_AT = 664
-_LOG_LIMIT_AT = 672
+_LOG_LIMIT_BIAS_AT = 672
 _LOG_DIRECTION_AT = 680
 _LOG_RECORD_BYTES = 16
 _SERVICE_EXIT = 4
@@ -194,6 +247,9 @@ _INLINE_CONTINUATION_SITE = re.compile(
 _PUBLISH_SITE = re.compile(r"recomp_cont_site(?:_inline)?\(&(?:_cont_frame|_cont_state\.frame), (0x2([0-9A-F]{8}))ULL\);\s+guest_cpu_yield\(\);")
 _FRAME_LOCAL = re.compile(r'\{"([^"]+)", &(\w+), sizeof (\w+)\}')
 _LEGACY_INACTIVE_LOCAL = re.compile(r"_cont_(?:target|esp)_([0-9A-F]{8})")
+_PFB_WBC_DISPLACEMENT = 0x100410
+_USER_DMA_GET_DISPLACEMENT = 0x44
+_USER_DMA_PUT_DISPLACEMENT = 0x40
 _NV2A_READ = re.compile(r"nv2a_guest_read(8|32)\(")
 _NV2A_WRITE = re.compile(r"nv2a_guest_write(8|32)\(([^(),]+), (.+)\);")
 _APU_BASE = 0xFE800000
@@ -237,6 +293,17 @@ _MATRIX_REUSE_SOURCE = ("    MEM32(esp - 0x14) = 0x001B6494u; /* preserve the or
                         "    goto loc_001B6494; /* reuse the completed original zero matrix */\n")
 _MATRIX_REUSE_FIRST = bytes.fromhex("d9ee83ec0cd95c2408d9ee8d44241cd95c2404d9eed91c2450e80cae0600")
 _MATRIX_REUSE_SECOND = _MATRIX_REUSE_FIRST[:-4] + bytes.fromhex("eead0600")
+# Keep the first comparison and prioritize observed return PCs within each callee.
+_FREQUENT_RETURNS = {
+    0x239CF5: (0x1A7165, 0x1A71C1),
+    0x23D189: (0x23AAC6, 0x23AB57),
+    0x220A9D: (0x1830F, 0x18441),
+    0x240A74: (0x241520, 0x2415A5),
+    0x2A51B2: (0x2A795B, 0x2A7A1C),
+    0x2A51E5: (0x2A7A02, 0x2A7A9A),
+    0x2F5530: (0x2FB445,),
+    0x2FF4C0: (0x2FFA03, 0x2FFC90),
+}
 # Both authored pose loops perform one compare and reuse it for two more
 # reads and pops. This table binds the same lowering to each retail layout.
 _POSE_KEYS = {
@@ -1054,8 +1121,58 @@ def _verify_scaled_store(bodies, decoded, owner, shared):
     return True
 
 
+_ROTATION_MATRIX = 0x2211A0
+_ROTATION_INPUT = 0x2211A6
+_ROTATION_OUTPUT = 0x2211FF
+_ROTATION_CODE = "500318f85f3a13dbe0c4571da1955aab563a7358328d5bb78cc962a8ec7ba1fe"
+
+
 def _pose_code_digest(instructions):
     return sha256("".join(f"{ins.address:08x}:{ins.bytes_hex};" for ins in instructions).encode()).hexdigest()
+
+
+def _rotation_matrix_body(decoded, entries, shared, successors):
+    # Between the two pointer loads and LEAVE, only x87 operations
+    # interleave with the MOVs. EBP and EAX stay in guest address space.
+    code = decoded.get(_ROTATION_MATRIX)
+    if not code:
+        return set()
+    if _pose_code_digest(code) != _ROTATION_CODE:
+        raise ValueError("Rotation matrix instruction sequence changed")
+    body = {row.address for row in code[3:-2]}
+    middle = body - {_ROTATION_INPUT}
+    if (body & (shared.keys() | entries) or
+            any(target in middle for pc, targets in successors.items() if pc not in body
+                for target in targets) or
+            any(tuple(successors[row.address]) != (row.end_address,) for row in code[3:-2])):
+        raise ValueError("Rotation matrix control flow changed")
+    return body
+
+
+def _matrix_operand_history(body, rows, memory):
+    # A register-only x87 op changes FIP but carries FDP forward. Keep the
+    # initial load, the last address before EAX changes, and the exit store
+    # explicit. Between them both guest bases are stable until a fault.
+    loads = body & memory
+    deferred = {pc for pc in loads if pc != min(loads) and
+                rows[pc][0].end_address in body and rows[pc][0].end_address != _ROTATION_OUTPUT}
+    operands = {}
+    source = None
+    for pc in sorted(body):
+        if source is not None:
+            if pc - source > 255:
+                raise ValueError("Rotation matrix operand history exceeds one byte")
+            operands[pc] = (pc - source, displacement, use_bp)
+        if pc in loads:
+            source = None
+        if pc in deferred:
+            _, row = rows[pc]
+            mem, = [arg.mem for arg in row.operands if arg.type == X86_OP_MEM]
+            base = row.reg_name(mem.base)
+            if (mem.index or mem.segment or base not in ("eax", "ebp") or not -128 <= mem.disp <= 127):
+                raise ValueError(f"Rotation matrix operand changed at {pc:#x}")
+            source, displacement, use_bp = pc, mem.disp, int(base == "ebp")
+    return deferred, operands
 
 
 def pose_key_project_edits(batch, row, instructions=None):
@@ -1152,8 +1269,8 @@ def _pose_classify_f32(exact, special):
 
 
 def _pose_fp_lines(pc, operation, operand, shared_environment=False, *, ax_overwritten=False,
-                   hardware_pair=False, slot_sources=(), capture_slot=False, remember_slot=None,
-                   reuse_slot=False):
+                   hardware_pair=False, slot_sources=(), remember_slot=None,
+                   reuse_slot=False, status_test=False):
     # The read is at the original instruction. Until it succeeds the
     # complete guest state, including the previous FP address, stays live.
     read = [*mark(pc), f" mov r13d,{operand}", " mov r9d,r10d"]
@@ -1163,8 +1280,8 @@ def _pose_fp_lines(pc, operation, operand, shared_environment=False, *, ax_overw
     restore_env = f" fldenv [rsp+{_RETRY_ENV_AT}]"
     # Paired pose execution leaves the host control flags live; guest DF
     # resides in the group frame. Restore only the six guest arithmetic flags.
-    if ax_overwritten:
-        restore_flags = _restore_arithmetic_flags("r11w", ax_overwritten=True)
+    if ax_overwritten or status_test:
+        restore_flags = _restore_arithmetic_flags("r11w", ax_overwritten=True, overflow_overwritten=status_test)
     else:
         restore_flags = (_restore_arithmetic_flags("r11d", "r10") if shared_environment
                          else [" push r11", " popfq"])
@@ -1182,7 +1299,10 @@ def _pose_fp_lines(pc, operation, operand, shared_environment=False, *, ax_overw
             return [*read, *pop, *restore_flags]
         # The preceding load found the same value in the empty physical slot.
         # Its comparison would keep the prior result and clear an already-clear C1.
-        status = [" fnstsw ax", " mov r13w,ax"] if ax_overwritten else []
+        # Both verified key scans keep the previous FNSTSW result in AX
+        # through the tests and the repeated operand reads. An independent
+        # entry or fault retry cannot retain the slot-reuse stage.
+        status = [" mov r13w,ax"] if ax_overwritten else []
         return [*read, f" cmp {mode},{_POSE_REUSED_STAGE}", f" jne {staged}",
                 *status, *slot_ready, f" jmp {done}",
                 f"{staged}:", *pop, *slot_unavailable, f"{done}:", *restore_flags]
@@ -1236,21 +1356,22 @@ def _pose_fp_lines(pc, operation, operand, shared_environment=False, *, ax_overw
         operand_slot = f"DWORD PTR [rsp+{_RETRY_PATCH_AT}]"
         status = f"WORD PTR [rsp+{_POSE_STATUS_AT}]"
         if load:
-            # Keep the caller's control word live. The following compare
-            # defines all condition bits. A fault can still see this FLD.
-            load_slot = prior_value if capture_slot else operand_slot
-            call = [*_pose_classify_f32(hardware, staged), f" fnstsw {status}",
-                    f" mov {load_slot},r13d", " ffree st(7)", f" fld {load_slot}",
+            # A normal binary32 or signed zero widens exactly. Keep its
+            # bits through the next read so a fault can publish the FLD.
+            call = [*_pose_classify_f32(hardware, staged), f" mov {prior_value},r13d",
                     f" mov {mode},{_POSE_HARDWARE_STAGE}", f" jmp {done}",
                     f"{staged}:", save_env, " call native_guest_pose_expand"]
             tail = [f" mov {mode},1"]
         else:
+            # Only a special right operand needs the pre-load status.
+            push_left = [" ffree st(7)", f" fld {prior_value}"]
             special = f"native_pose_special_operand_{pc:08X}"
             staged_status = f"WORD PTR [rsp+{_RETRY_ENV_AT + 4}]"
             call = [f" cmp {mode},{_POSE_HARDWARE_STAGE}", f" jne {staged}",
                     *_pose_classify_f32(hardware, special), f" mov {operand_slot},r13d",
-                    f" fcomp {operand_slot}", *slot_ready, *restore_flags, f" jmp {done}",
-                    f"{special}:", save_env, f" mov r10w,{status}", " and r10w,0C7FFh",
+                    *push_left, f" fcomp {operand_slot}", *slot_ready, *restore_flags, f" jmp {done}",
+                    f"{special}:", f" fnstsw {status}", *push_left, save_env,
+                    f" mov r10w,{status}", " and r10w,0C7FFh",
                     f" and {staged_status},03800h", f" or {staged_status},r10w",
                     f" mov {mode},0", f" jmp {saved}", f"{staged}:", *call]
             tail = slot_unavailable
@@ -1451,8 +1572,10 @@ def _packet_word_lines(pc, spec):
     address, source, shift, mask = spec
     source = "r12d" if source == "esp" else source
     prepare = f" and r13d,{imm(0x1FFC0000)}" if shift is None else f" shl r13d,{shift}"
-    return [" pushfq", " pop r11", f" mov r13d,{source}", prepare,
-            f" or r13d,{imm(mask)}", " push r11", " popfq", *mark(pc),
+    # Read the source before LAHF changes AH. Restore the guest flags and
+    # the entire address register before the original faultable store.
+    return [f" mov r13d,{source}", " mov r10,rax", " lahf", " seto al", prepare,
+            f" or r13d,{imm(mask)}", " add al,07fh", " sahf", " mov rax,r10", *mark(pc),
             f" mov DWORD PTR [r15+r{address[1:]}],r13d"]
 
 
@@ -1671,20 +1794,56 @@ def _nv2a_lines(row, mark, base, size):
     done = f"nv2a_done_{row.address:08X}"
     operand_size, result = ("BYTE", "r10b") if width == 8 else ("DWORD", "r10d")
     ram = f"{operand_size} PTR [r15+r10]"
+    # R13 holds the offset only until the address check or device call.
+    # R10 must still carry the RAM address or the device response.
+    restore = _restore_arithmetic_flags("r11d", "r13")
     if store:
         ordinary = f" mov {ram},{argument}"
         load_value = "movzx" if width == 8 and other.type == X86_OP_REG else "mov"
-        device = [f" {load_value} r13d,{argument}", f" call native_nv2a_write{width}", " push r11", " popfq"]
-    elif row.mnemonic == "test":
-        ordinary = f" test {ram},{argument}"
-        device = [" call native_nv2a_read32", f" test r10d,{argument}"]
+        device = [f" {load_value} r13d,{argument}", f" call native_nv2a_write{width}"]
+        if width == 32 and memory.mem.disp == _PFB_WBC_DISPLACEMENT:
+            wbc = f"nv2a_wbc_{row.address:08X}"
+            written = f"nv2a_written_{row.address:08X}"
+            device = [" cmp r13d,DWORD PTR [nv2a_pfb_wbc_read]", f" je {wbc}",
+                      *device, f" jmp {written}", f"{wbc}:", f" mov r13d,{argument}",
+                      " call native_nv2a_pfb_wbc_write", f"{written}:"]
+        elif width == 32 and memory.mem.disp == _USER_DMA_PUT_DISPLACEMENT:
+            register_write = f"nv2a_register_write_{row.address:08X}"
+            written = f"nv2a_written_{row.address:08X}"
+            device = [" cmp r13d,DWORD PTR [nv2a_user_dma_put]", f" jne {register_write}",
+                      f" mov r13d,{argument}", " call native_nv2a_user_put",
+                      " test r10d,r10d", f" jnz {written}", f" lea r10d,[{address}]",
+                      f"{register_write}:", *device, f"{written}:"]
+        device.extend(restore)
     else:
-        ordinary = f" mov {argument},{ram}"
-        device = [f" call native_nv2a_read{width}", " push r11", " popfq", f" mov {argument},{result}"]
+        device = [f" call native_nv2a_read{width}"]
+        if width == 32 and memory.mem.disp == _PFB_WBC_DISPLACEMENT:
+            # The title's WBC reads can also address RAM or a different MMIO
+            # register. Only use the PFB response for the exact resolved offset.
+            wbc = f"nv2a_wbc_{row.address:08X}"
+            loaded = f"nv2a_loaded_{row.address:08X}"
+            device = [" cmp r13d,DWORD PTR [nv2a_pfb_wbc_read]", f" je {wbc}",
+                      *device, f" jmp {loaded}", f"{wbc}:",
+                      " mov r10d,DWORD PTR [nv2a_pfb_wbc_read+4]", f"{loaded}:"]
+        elif width == 32 and memory.mem.disp == _USER_DMA_GET_DISPLACEMENT:
+            # USER GET in channel zero has only the original integer read.
+            # All other effective addresses use the general MMIO path.
+            user_get = f"nv2a_user_get_{row.address:08X}"
+            loaded = f"nv2a_loaded_{row.address:08X}"
+            device = [" cmp r13d,DWORD PTR [nv2a_user_dma_get]", f" je {user_get}",
+                      *device, f" jmp {loaded}", f"{user_get}:",
+                      " call native_nv2a_user_get", f"{loaded}:"]
+        if row.mnemonic == "test":
+            ordinary = f" test {ram},{argument}"
+            device.append(f" test r10d,{argument}")
+        else:
+            ordinary = f" mov {argument},{ram}"
+            device.extend(restore)
+            device.append(f" mov {argument},{result}")
     return [
         f" lea r10d,[{address}]", " pushfq", " pop r11",
         f" lea r13d,[r10+{imm(-base & 0xffffffff)}]", f" cmp r13d,{imm(size)}", f" jb {chip}",
-        " push r11", " popfq", *mark(row.address), ordinary, f" jmp {done}",
+        *restore, *mark(row.address), ordinary, f" jmp {done}",
         f"{chip}:", *device, f"{done}:",
     ]
 
@@ -1692,17 +1851,13 @@ def _nv2a_lines(row, mark, base, size):
 def _device_thunk(name, target, arguments, *, return_register=None, stack_argument_bytes=0,
                   guest_sse_only=False, capture_x87_top=False, fp_optional=False,
                   preserve_x87_env=False, switch_fp=True, deferred_host_fp=False,
-                  integer_selector=None, integer_fp_call=False,
-                  apu_image_delta=None, reuse_apu_image=False, select_apu_loop_image=False,
-                  defer_apu_restore=False):
+                  integer_selector=None, integer_fp_call=False, parked_import=None,
+                  keep_parked_sse=False):
     """Call a synchronous Win64 helper without changing live guest CPU state.
 
     The optional integer selector leaves floating state live. A nonzero value
     is passed to the helper through r10. Zero bypasses the helper.
-    The first APU batch may leave the saved image for a linked second batch.
     """
-    if defer_apu_restore and (not integer_fp_call or apu_image_delta is None or reuse_apu_image):
-        raise ValueError("An APU pair must record the guest image before deferring restoration")
     save_start = 32 + stack_argument_bytes
     fp_start = save_start + 48
     legacy_env = fp_start + 512
@@ -1718,28 +1873,11 @@ def _device_thunk(name, target, arguments, *, return_register=None, stack_argume
         mxcsr = xmm_start + 96
         frame_size = mxcsr + 8
         xmm_slots = tuple((f"xmm{n}", xmm_start + 16 * n) for n in range(6))
-        if apu_image_delta is None:
-            save_fp = [f" fnsave [rsp+{fp_start}]",
-                       *(f" movdqa XMMWORD PTR [rsp+{at}],{reg}" for reg, at in xmm_slots),
-                       f" stmxcsr DWORD PTR [rsp+{mxcsr}]"]
-        else:
-            frame_size = fp_start + 8
-            saved["r10"] = fp_start
-            save_fp = ([" fninit"] if reuse_apu_image else
-                       [f" lea rax,[r10+{apu_image_delta}]", *_save_apu_pair_fp("rax")])
-            if select_apu_loop_image:
-                reuse = f"{name}_reuse_image"
-                ready = f"{name}_image_ready"
-                position = apu_image_delta + _APU_LOOP_FP_PARKED
-                parked = [f" mov BYTE PTR [r10+{position}],1"] if defer_apu_restore else []
-                save_fp = [f" cmp BYTE PTR [r10+{position}],0", f" jne {reuse}", *save_fp, *parked,
-                           f" jmp {ready}", f"{reuse}:", " fninit", f"{ready}:"]
+        save_fp = [f" fnsave [rsp+{fp_start}]",
+                   *(f" movdqa XMMWORD PTR [rsp+{at}],{reg}" for reg, at in xmm_slots),
+                   f" stmxcsr DWORD PTR [rsp+{mxcsr}]"]
         save_fp.append(" mov rax,[r14+56]")
-        control = "rax"
-        if deferred_host_fp:
-            save_fp.extend((f" mov rdx,[rax+{_HOST_X87_SOURCE_AT}]", " test rdx,rdx", " cmovz rdx,rax"))
-            control = "rdx"
-        save_fp.extend((f" fldcw WORD PTR [{control}]", " ldmxcsr DWORD PTR [rax+24]"))
+        save_fp.extend((" fldcw WORD PTR [rax]", " ldmxcsr DWORD PTR [rax+24]"))
     elif deferred_host_fp and switch_fp and not guest_sse_only:
         ready = f"{name}_host_fp_ready"
         save_fp += [f" mov rdx,[rax+{_HOST_X87_SOURCE_AT}]", " test rdx,rdx", f" jz {ready}",
@@ -1751,13 +1889,9 @@ def _device_thunk(name, target, arguments, *, return_register=None, stack_argume
     if integer_fp_call:
         # FRSTOR waits for existing x87 exceptions. Clear the Windows
         # status before restoring the guest, which may itself have a pending exception.
-        if apu_image_delta is None:
-            restore_fp = [f" ldmxcsr DWORD PTR [rsp+{mxcsr}]",
-                          *(f" movdqa {reg},XMMWORD PTR [rsp+{at}]" for reg, at in xmm_slots),
-                          " fnclex", f" frstor [rsp+{fp_start}]"]
-        else:
-            restore_fp = [f" mov rax,[rsp+{fp_start}]", f" add rax,{apu_image_delta}",
-                          *_restore_apu_pair_fp("rax")]
+        restore_fp = [f" ldmxcsr DWORD PTR [rsp+{mxcsr}]",
+                      *(f" movdqa {reg},XMMWORD PTR [rsp+{at}]" for reg, at in xmm_slots),
+                      " fnclex", f" frstor [rsp+{fp_start}]"]
     if preserve_x87_env:
         # FXSAVE's one-bit tags do not preserve every value loaded by FLDENV.
         frame_size += 32
@@ -1766,6 +1900,8 @@ def _device_thunk(name, target, arguments, *, return_register=None, stack_argume
         restore_fp.append(f" fldenv [rsp+{legacy_env}]")
     fp_test = f" test DWORD PTR [r14+{_FEATURES_AT}],{_FEATURE_FP}"
     check_fp = not guest_sse_only or fp_optional
+    if keep_parked_sse and (not guest_sse_only or capture_x87_top or not switch_fp):
+        raise ValueError("Only integer helpers preserving x87 may keep guest SSE parked")
     if guest_sse_only:
         xmm_start = fp_start + (160 if capture_x87_top else 0)
         xmm_slots = tuple((f"xmm{n}", xmm_start + 16 * n) for n in range(6))
@@ -1774,11 +1910,19 @@ def _device_thunk(name, target, arguments, *, return_register=None, stack_argume
             save_fp = [f" fxsave [rsp+{fp_start}]"]
             image_args = [f" lea rcx,[rsp+{fp_start + 32}]"]
         else:
-            save_fp = [*(f" movdqa XMMWORD PTR [rsp+{at}],{reg}" for reg, at in xmm_slots),
-                       f" stmxcsr [rsp+{mxcsr}]"]
+            save_fp = [f" movdqa XMMWORD PTR [rsp+{at}],{reg}" for reg, at in xmm_slots]
+            save_mxcsr = f" stmxcsr [rsp+{mxcsr}]"
+            if parked_import and keep_parked_sse:
+                # Windows MXCSR is already live. Preserve its volatile sticky
+                # flags without reading the scratch header or moving guest lanes.
+                save_fp[:0] = [save_mxcsr, f" cmp DWORD PTR {parked_import},0", f" jne {name}_call"]
+            else:
+                save_fp.append(save_mxcsr)
         save_fp += [" mov rax,[r14+56]", " ldmxcsr [rax+24]"]
         restore_fp = [
             f" ldmxcsr [rsp+{mxcsr}]",
+            *([f" cmp DWORD PTR {parked_import},0", f" jne {name}_restore"]
+              if parked_import and keep_parked_sse else ()),
             *(f" movdqa {reg},XMMWORD PTR [rsp+{at}]" for reg, at in xmm_slots),
         ]
     if not switch_fp:
@@ -1795,19 +1939,25 @@ def _device_thunk(name, target, arguments, *, return_register=None, stack_argume
         *(f" mov [rsp+{at}],{reg}" for reg, at in saved.items()),
         *selection,
         *([fp_test, f" jz {name}_call"] if check_fp else ()),
+        # Out-of-line helpers can run before the next guest FP instruction.
+        # A Win64 call may have used the host image header as home space.
+        # Reload before saving guest lanes or reading the Windows image.
+        *([f" cmp DWORD PTR {parked_import},0", f" je {name}_sse_live",
+           " call load_import_sse", f" mov rcx,[rsp+{saved['rcx']}]",
+           f"{name}_sse_live:"] if parked_import and switch_fp and not keep_parked_sse else ()),
         *save_fp,
         f"{name}_call:", *image_args, *arguments, f" call {target}",
         *({"eax": [" mov r10d,eax"], "rax": [" mov r10,rax"],
            "xmm0": [" movd r10d,xmm0"], None: []}[return_register]),
-        *([fp_test, f" jz {name}_restore"] if check_fp and not defer_apu_restore else ()),
-        *(restore_fp if not defer_apu_restore else ()),
+        *([fp_test, f" jz {name}_restore"] if check_fp else ()),
+        *restore_fp,
         f"{name}_restore:",
         *(f" mov {reg},[rsp+{at}]" for reg, at in saved.items()),
         f" add rsp,{frame_size}", " ret", f"{name} ENDP",
     ]
 
 
-def _pose_load_thunks():
+def _pose_load_thunks(device_thunk=_device_thunk):
     # Normal binary32 and signed zero widen exactly in every Windows
     # MXCSR mode. Special encodings use the authored conversion, including
     # its exception and DAZ behavior. R13 contains the input to that call.
@@ -1818,36 +1968,58 @@ def _pose_load_thunks():
         " movd xmm8,r13d", " cvtss2sd xmm8,xmm8", " mov r10,[r14+56]",
         f" movq QWORD PTR [r10+{_RETRY_PATCH_AT}],xmm8", " xor r10d,r10d", " ret",
         "native_guest_pose_load ENDP",
-        *_device_thunk("native_guest_pose_expand", "smt9_native_pose_extend",
+        *device_thunk("native_guest_pose_expand", "smt9_native_pose_extend",
                        [f" lea rcx,[rax+{_RETRY_PATCH_AT}]", " mov edx,r13d"],
                        return_register="eax", guest_sse_only=True),
     ]
 
 
-def _waiter_thunk(clock_at, *, mark_host_calls=False):
+def _waiter_quantum(clock, live):
+    return [
+        "SMT9_WAITER_CLOCK_POLICY MACRO milliseconds",
+        f" smt9_waiter_compare_quantum {clock},r10,r13,milliseconds,{live}",
+        "ENDM", " include smt9_waiter_policy.inc", "PURGE SMT9_WAITER_CLOCK_POLICY",
+    ]
+
+
+def _cached_waiter_probe(clock, refresh, live):
+    return [f" smt9_waiter_clock_identity {clock},r10,r13d,{refresh}",
+            *_waiter_quantum(clock, live)]
+
+
+def _expand_poll_flags(label):
+    # Only complete snapshots and SETO/LAHF pairs reach these boundaries.
+    # A complete snapshot already has bit 1 set. Keep R10 and R13 live.
+    return [" test r11b,2", f" jnz {label}", " push rax", " mov eax,r11d",
+            *_UNPACK_ARITHMETIC, " pop rax", " pushfq", " pop r11", f"{label}:"]
+
+
+def _waiter_thunk(clock_at, poll_thunk=_device_thunk):
     # R10 and R13 are private to the group. Only the Windows clock and
     # final kernel gate need the full host-call boundary.
     clock = f"r14+{clock_at}"
-    # The sound loop may keep its FP image only on an entirely native check.
-    host_boundary = [f" bts r11,{_POLL_FULL_FLAGS_BIT}"] if mark_host_calls else []
+    # Both slow paths must request full flag restoration on return.
+    host_boundary = f" bts r11,{_POLL_FULL_FLAGS_BIT}"
     return [
+        "native_scan_expand_flags PROC", *_expand_poll_flags("native_scan_flags_ready"),
+        " ret", "native_scan_expand_flags ENDP",
         "native_scan_waiter_eligible PROC",
-        f" smt9_waiter_clock_identity {clock},r10,r10d,r13d,native_scan_waiter_refresh",
+        f" smt9_waiter_clock_identity {clock},r10,r13d,native_scan_waiter_refresh",
         "native_scan_waiter_check::",
-        "SMT9_WAITER_CLOCK_POLICY MACRO milliseconds",
-        f" smt9_waiter_compare_quantum {clock},r10,r13,milliseconds,native_scan_waiter_live",
-        "ENDM", " include smt9_waiter_policy.inc", "PURGE SMT9_WAITER_CLOCK_POLICY",
+        *_waiter_quantum(clock, "native_scan_waiter_live"),
         " jne native_scan_waiter_live", " xor r10d,r10d", " ret",
-        "native_scan_waiter_live:", *host_boundary, " jmp native_scan_waiter_live_gate",
+        "native_scan_waiter_live::", *_expand_poll_flags("native_scan_waiter_live_ready"),
+        host_boundary, " jmp native_scan_waiter_live_gate",
         "native_scan_waiter_eligible ENDP",
         "native_scan_waiter_refresh PROC FRAME", " sub rsp,40", " .allocstack 40", " .endprolog",
         f" mov QWORD PTR [{clock}+WAITER_TICK],r10", f" mov DWORD PTR [{clock}+WAITER_MULTIPLIER],r13d",
-        *host_boundary, " call native_scan_waiter_read_clock",
+        *_expand_poll_flags("native_scan_waiter_refresh_ready"),
+        host_boundary, " call native_scan_waiter_read_clock",
         f" mov QWORD PTR [{clock}+WAITER_MILLISECONDS],r10",
         " call native_scan_waiter_check", " add rsp,40", " ret", "native_scan_waiter_refresh ENDP",
-        *_device_thunk("native_scan_waiter_read_clock", "GetTickCount64", [],
+        *poll_thunk("native_scan_waiter_read_clock", "GetTickCount64", [],
                        return_register="rax", guest_sse_only=True, fp_optional=True),
-        *_device_thunk("native_scan_waiter_live_gate", "smt9_scan_waiter_gate", [],
+        *poll_thunk("native_scan_waiter_live_gate", "smt9_scan_waiter_gate", [],
                        return_register="eax", guest_sse_only=True, fp_optional=True),
     ]
 
@@ -2109,6 +2281,9 @@ def _apu_voice_operations(bodies, rows, scopes, shared, computed, edits):
             if expected is not None:
                 if tuple(offset for offset, _ in writes) != expected:
                     raise ValueError(f"Native APU volume packet offsets changed at {sites[-1]:#x}")
+                if any(operand != ("1" if index == 1 else "0")
+                       for index, (offset, operand) in enumerate(writes) if offset == _APU_VOLUME_LOCK):
+                    raise ValueError(f"Native APU volume packet lock value changed at {sites[-1]:#x}")
                 volume_regions[sites[-1]] = tuple(sites)
             slots = defaultdict(list)
             for index, (_, operand) in enumerate(writes):
@@ -2137,18 +2312,13 @@ def _apu_pair_available(rows, operations, entries):
     if (operations[first][0] != "write" or operations[first][1][-1] != 3
             or last not in operations or operations[last][0] != "write" or operations[last][1][-1] != 5):
         raise ValueError("The original two-batch APU submission changed")
-    start = first + len(bytes.fromhex(rows[first][0].bytes_hex))
-    end = last + len(bytes.fromhex(rows[last][0].bytes_hex))
-    # Only the internal conditional edge can enter this integer interval
-    # after the first submit parks the x87 and volatile XMM state.
-    inside = {pc for pc in rows if start <= pc <= last}
+    region = {pc for pc in rows if _APU_PAIR_ENTRY <= pc <= _APU_PAIR_BACKEDGE}
+    inside = region - {_APU_PAIR_ENTRY}
     branch_sources = {pc for pc, (ins, _) in rows.items()
                       if ins.jump_target in inside or ins.call_target in inside}
-    image = b"".join(bytes.fromhex(rows[pc][0].bytes_hex) for pc in sorted(inside | {first}))
-    if (end - first != len(_APU_PAIR_BYTES) or image != _APU_PAIR_BYTES
-            or inside & entries or branch_sources != {0x2A79BD}
-            or any(pc not in inside for pc in _APU_PAIR_REPAIR)):
-        raise ValueError("The original two-batch APU integer interval or its entry points changed")
+    image = b"".join(bytes.fromhex(rows[pc][0].bytes_hex) for pc in sorted(region))
+    if image != _APU_PAIR_BYTES or inside & entries or branch_sources != {0x2A79BD}:
+        raise ValueError("The original two-batch APU loop or its entry points changed")
     return True
 
 
@@ -2165,31 +2335,33 @@ def _apu_loop_available(rows, operations, entries):
     return True
 
 
-def _apu_image_stack_offset(command_count):
-    frame_bytes = _HOST_STACK_BYTES + ((8 * command_count + 15) & ~15)
-    return (frame_bytes + 15) & ~15
+def _apu_tail_flags(rows, commits, entries, handoffs):
+    reads = {}
+    incoming = {target for ins, _ in rows.values()
+                for target in (ins.jump_target, ins.call_target) if target is not None}
+    for commit, (read, body) in _APU_TAIL_FLAGS.items():
+        if commit not in commits:
+            continue
+        end = read + len(body)
+        following = {pc for pc in rows if read <= pc < end}
+        original = b"".join(bytes.fromhex(rows[pc][0].bytes_hex) for pc in sorted(following))
+        if (rows[commit][0].end_address != read or original != body or
+                following & (entries | incoming | handoffs)):
+            raise ValueError(f"The APU submit tail or its entry points changed at {commit:#x}")
+        reads[commit] = read
+    return reads
 
 
-def _save_apu_pair_fp(pointer):
-    return [f" fnsave [{pointer}]",
-            *(f" movdqa XMMWORD PTR [{pointer}+{112+16*i}],xmm{i}" for i in range(6)),
-            f" stmxcsr DWORD PTR [{pointer}+208]"]
-
-
-def _restore_apu_pair_fp(pointer, image_offset=0):
-    base = f"{pointer}+{image_offset}" if image_offset else pointer
-    return [f" ldmxcsr DWORD PTR [{pointer}+{image_offset+208}]",
-            *(f" movdqa xmm{i},XMMWORD PTR [{pointer}+{image_offset+112+16*i}]" for i in range(6)),
-            " fnclex", f" frstor [{base}]"]
-
-
-def _apu_loop_restore_thunk(image_at):
-    # The only callers are in the native group's original loop or its poll.
-    image_offset = image_at + 8
-    parked = f"BYTE PTR [rsp+{image_offset + _APU_LOOP_FP_PARKED}]"
-    return ["native_restore_apu_loop_fp PROC", f" cmp {parked},0", " je apu_loop_fp_restored",
-            f" mov {parked},0", *_restore_apu_pair_fp("rsp", image_offset),
-            "apu_loop_fp_restored:", " ret", "native_restore_apu_loop_fp ENDP"]
+def _apu_volume_thunks(device_thunk, args, loop):
+    # These fixed Win64 paths only update integer registers and RAM under
+    # the voice mutex. They leave x87 live and never access parked SSE.
+    # The general packet dispatcher can run other methods and needs a full save.
+    entries = [("record", "routing"), ("reuse", "format")]
+    if loop:
+        entries.append(("loop", "select"))
+    for name, method in entries:
+        yield from device_thunk(f"native_apu_{name}_batch", f"apu_write_generated_volume_{method}",
+                                args, guest_sse_only=True, fp_optional=True, keep_parked_sse=True)
 
 
 def _apu_fifo_free_reads(rows):
@@ -2206,15 +2378,32 @@ def _apu_fifo_free_reads(rows):
     return reads
 
 
-def _apu_lines(row, mark, operation, pair=False, loop=False, *, packed=False):
+def _apu_volume_argument_slots(commit):
+    methods = _APU_VOLUME_PACKET_OFFSETS[commit]
+    return {slot: index for index, slot in enumerate(
+        slot for slot, method in enumerate(methods) if method != _APU_VOLUME_LOCK
+    )}
+
+
+def _apu_lines(row, mark, operation, pair=False, loop=False, *, packed=None, defer_flags=False):
     kind, data = operation
     if kind == "read":
         register, offset = data
-        entry = "native_apu_read_fifo_free" if offset == _APU_VP_FIFO_FREE else "native_apu_read"
-        return [" pushfq", " pop r11", f" mov r10d,{imm(offset)}", f" call {entry}",
-                " push r11", " popfq", f" mov {register},r10d"]
-    slot_stride = 4 if packed else 8
-    value_offset = 0 if packed else 4
+        observed_read = [" pushfq", " pop r11", f" mov r10d,{imm(offset)}",
+                         " call native_apu_read", " push r11", " popfq", f" mov {register},r10d"]
+        if offset != _APU_VP_FIFO_FREE:
+            return observed_read
+        trace = f"apu_fifo_read_observed_{row.address:08X}"
+        ready = f"apu_fifo_read_ready_{row.address:08X}"
+        done = f"apu_fifo_read_done_{row.address:08X}"
+        # JRCXZ tests device and trace state without consuming the guest flags.
+        return [" mov r11,rcx", " mov rcx,[g_apu_state]", f" jrcxz {trace}",
+                " movzx ecx,BYTE PTR [g_dbg]", f" jrcxz {ready}",
+                f"{trace}:", " mov rcx,r11", *observed_read, f" jmp {done}",
+                f"{ready}:", " mov rcx,r11",
+                f" mov {register},DWORD PTR [mcpx_apu_vp_free_bytes]", f"{done}:"]
+    slot_stride = 8 if packed is None else 4
+    value_offset = 4 if packed is None else 0
     if kind == "load":
         register, slots = data
         setup, operands, _ = _lower_operands(row)
@@ -2222,11 +2411,17 @@ def _apu_lines(row, mark, operation, pair=False, loop=False, *, packed=False):
         return [*((" " + setup,) if setup else ()), *mark(row.address),
                 f" {row.mnemonic} {register}, {source}",
                 *(f" mov DWORD PTR [rsp+{_HOST_STACK_BYTES + slot_stride * slot + value_offset}],{register}"
-                  for slot in slots)]
+                  for slot in (slots if packed is None else (packed[index] for index in slots)))]
     index, method, operand, count = data
-    slot = _HOST_STACK_BYTES + slot_stride * index
-    lines = [] if packed else [f" mov DWORD PTR [rsp+{slot}],{imm(method)}"]
-    if isinstance(operand, str):
+    lines = []
+    if packed is None:
+        slot = _HOST_STACK_BYTES + slot_stride * index
+        lines.append(f" mov DWORD PTR [rsp+{slot}],{imm(method)}")
+    elif index in packed:
+        slot = _HOST_STACK_BYTES + slot_stride * packed[index]
+    else:
+        slot = None
+    if slot is not None and isinstance(operand, str):
         lines.append(f" mov DWORD PTR [rsp+{slot + value_offset}],{operand}")
     if count:
         entry = "native_apu_write_batch"
@@ -2236,8 +2431,14 @@ def _apu_lines(row, mark, operation, pair=False, loop=False, *, packed=False):
             entry = "native_apu_reuse_batch"
         elif loop and row.address == _APU_LOOP_COMMIT:
             entry = "native_apu_loop_batch"
-        lines.extend((" pushfq", " pop r11", f" lea r10,[rsp+{_HOST_STACK_BYTES}]",
-                      f" mov r13d,{count}", f" call {entry}", " push r11", " popfq"))
+        lines.extend((" pushfq", " pop r11", f" lea r10,[rsp+{_HOST_STACK_BYTES}]"))
+        if entry == "native_apu_write_batch":
+            lines.append(f" mov r13d,{count}")
+        lines.append(f" call {entry}")
+        if not defer_flags:
+            # R10 held the packet address. Preserve EAX even when the next
+            # instruction replaces it, since the guest load can fault.
+            lines.extend(_restore_arithmetic_flags("r11d", "r10"))
     return lines
 
 
@@ -5023,12 +5224,13 @@ def _signed_divide_by_three_sites(rows, owner, successors, divides):
 def _signed_divide_by_three_lines():
     # For a sign-extended dword, the high half of n * ceil(2**32 / 3)
     # minus its sign mask gives the quotient rounded toward zero.
-    # LAHF/SETO and ADD/SAHF preserve the six flags that IDIV leaves undefined.
+    # Hold the guest flags in AH and AL throughout. R10 keeps the
+    # signed dividend until the remainder is ready and R11 holds the quotient.
     return [
-        " mov r10d,eax", " lahf", " seto al", " mov r11w,ax",
-        " movsxd rax,r10d", " imul rax,rax,055555556h", " sar rax,32",
-        " sub eax,edx", " lea edx,[rax+rax*2]", " sub r10d,edx", " mov edx,r10d",
-        " mov r10d,eax", " mov eax,r11d", " add al,07fh", " sahf", " mov eax,r10d",
+        " movsxd r10,eax", " lahf", " seto al",
+        " imul r11,r10,055555556h", " sar r11,32", " sub r11d,edx",
+        " lea edx,[r11+r11*2]", " sub r10d,edx", " mov edx,r10d",
+        " add al,07fh", " sahf", " mov eax,r11d",
     ]
 
 
@@ -5138,11 +5340,14 @@ def _repeat_lines(pc, mnemonic, direction_at, mmio_base):
     backward = f"repeat_backward_{suffix}"
     scalar = f"repeat_scalar_{suffix}"
     host = f"repeat_host_{suffix}"
+    split = f"repeat_split_{suffix}"
+    clear = f"repeat_clear_{suffix}"
+    adjust = f"repeat_adjust_{suffix}"
     restore = f"repeat_restore_{suffix}"
     advance = f"repeat_scalar_advance_{suffix}"
     last_ram_element = imm(mmio_base - width)
     result = [" pushfq", " pop r11", " test ecx,ecx", f" jz {restore}",
-              f"{chunk}:", " mov r13d,ecx", f" cmp DWORD PTR [r14+{direction_at}],0",
+              f"{chunk}:", " xor r13d,r13d", f" cmp DWORD PTR [r14+{direction_at}],0",
               f" jne {backward}"]
     # Forward copies are limited by the higher address. Below it, both
     # operands can use the same hardware chunk up to the device boundary.
@@ -5155,7 +5360,19 @@ def _repeat_lines(pc, mnemonic, direction_at, mmio_base):
                    f" mov r10d,{imm(mmio_base)}", " sub r10d,edi"]
     if shift:
         result.append(f" shr r10d,{shift}")
-    result.extend((f" jmp {host}", f"{backward}:"))
+    # Keep the original count live through REP when the whole range fits.
+    # A fault reports the unfinished chunk in RCX and the untouched tail in R13D.
+    result += [" cmp ecx,r10d", f" ja {split}", f"{host}:", " lea rdi,[r15+rdi]"]
+    if copies:
+        result.append(" lea rsi,[r15+rsi]")
+    # Only the reverse path sets host DF. The frame direction stays
+    # unchanged on a partial REP and its Windows fault retry.
+    result += [*mark(pc), f" {mnemonic}", f" cmp DWORD PTR [r14+{direction_at}],0",
+               f" jne {clear}", f"{adjust}:", " sub edi,r15d"]
+    if copies:
+        result += [" sub esi,r15d"]
+    result += [" mov ecx,r13d", " test ecx,ecx", f" jnz {chunk}", f" jmp {restore}",
+               f"{clear}:", " cld", f" jmp {adjust}", f"{backward}:"]
     for register in registers:
         result += [f" cmp {register},{last_ram_element}", f" ja {scalar}"]
     # After both operands are in RAM, the lower address is the first to wrap.
@@ -5165,22 +5382,15 @@ def _repeat_lines(pc, mnemonic, direction_at, mmio_base):
     if shift:
         result.append(f" shr r10d,{shift}")
     result += [" inc r10d", " std"]
-    # The untouched tail is in R13D. At a hardware fault, RCX is the number
-    # remaining in this chunk and RSI/RDI still contain biased host pointers.
-    result += [f"{host}:", " cmp ecx,r10d", " cmova ecx,r10d", " sub r13d,ecx", " lea rdi,[r15+rdi]"]
-    if copies:
-        result.append(" lea rsi,[r15+rsi]")
-    result += [*mark(pc), f" {mnemonic}", " cld", " sub edi,r15d"]
-    if copies:
-        result += [" sub esi,r15d"]
-    result += [" mov ecx,r13d", " test ecx,ecx", f" jnz {chunk}", f" jmp {restore}",
-               f"{scalar}:", " mov ecx,r13d", f" mov r10d,{width}",
+    result += [" cmp ecx,r10d", f" jbe {host}", f"{split}:",
+               " mov r13d,ecx", " sub r13d,r10d", " mov ecx,r10d", f" jmp {host}",
+               f"{scalar}:", " mov r13d,ecx", f" mov r10d,{width}",
                f" cmp DWORD PTR [r14+{direction_at}],0", f" je {advance}", " neg r10d",
                f"{advance}:"]
     # The scalar path also handles an access near a mapping boundary before
     # ESI or EDI wraps back into the guest address space.
     result.extend(_string_element(pc, width, copies, repeat=True))
-    result += [" dec ecx", f" jnz {chunk}", f"{restore}:", " push r11", " popfq"]
+    result += [" dec ecx", f" jnz {chunk}", f"{restore}:", *_restore_arithmetic_flags("r11d", "r10")]
     return result
 
 def _repeat_compare_lines(pc, mnemonic, direction_at):
@@ -5238,43 +5448,193 @@ def _gpu_post_thunk():
         " mov r10d,1", " ret",
         "native_scan_gpu_sync:", " xor r10d,r10d", " ret",
         # Merely observing an already queued request leaves guest state live.
-        "native_scan_gpu_post_publish:", f" bts r11,{_POLL_FULL_FLAGS_BIT}",
+        "native_scan_gpu_post_publish:", *_expand_poll_flags("native_scan_gpu_post_ready"),
+        f" bts r11,{_POLL_FULL_FLAGS_BIT}",
         " jmp native_scan_gpu_publish", "native_scan_gpu_post ENDP",
         *_device_thunk("native_scan_gpu_publish", "nv2a_pb_publish_progress_worker",
                        [" mov rcx,r10"], return_register="eax", switch_fp=False),
     ]
 
 
-def _poll_compare_sources(rows, polls, entries, successors):
-    """Find conditional back edges reached only from their preceding CMP."""
+# A service exit consumes this marker before the C dispatcher sees the result.
+_SOUND_SSE_IN_FRAME = 16
+
+
+def _needs_native_fp(ins, row, string):
+    if ins.is_call or ins.is_branch or ins.is_ret or string or ins.mnemonic in ("push", "pop"):
+        return False
+    return ins.mnemonic not in _INTEGER or any(
+        row.reg_name(arg.reg).startswith("xmm") for arg in row.operands if arg.type == X86_OP_REG)
+
+
+def _import_sse_boundaries(rows, successors, kernel_returns, special):
+    """Find the first operations needing live guest SSE after a resident import."""
+    seen, stops = set(), set()
+    pending = [rows[pc][0].end_address for pc in kernel_returns]
+    while pending:
+        pc = pending.pop()
+        if pc in seen:
+            continue
+        seen.add(pc)
+        if pc in rows:
+            ins, row = rows[pc]
+            # Integer operations and native edges keep the guest lanes in
+            # the frame. Stop at special lowerings requiring live FP state.
+            if pc in special or _needs_native_fp(ins, row, False):
+                stops.add(pc)
+                continue
+        pending.extend(successors[pc])
+    return stops
+
+
+def _sound_integer_returns(rows, origins, resident_calls, trace_events):
+    """Only the original contiguous chain of CMP, POP, Jcc, PUSH and CALL."""
+    calls = (0x1B33EE, 0x1B3403, 0x1B3418, 0x1B343C, 0x1B345D, 0x1B347E)
+    if any(calls[0] <= pc <= calls[-1] for _, pc, *_ in trace_events):
+        return {}
+    if not set(calls) <= resident_calls:
+        return {}
+    if any(origins.get(end) != start + 5 for start, end in pairwise(calls)):
+        return {}
+    # Bind the comparisons, side exits and the argument stack operations.
+    data = bytes.fromhex("".join(rows[pc][0].bytes_hex for pc in range(calls[0], calls[-1] + 5) if pc in rows))
+    if sha256(data).hexdigest() != "6dbc504a44f17fedb63c0635f2f7953f2045989d637abf9e11ddd5cd6ecd3a1d":
+        return {}
+    return {end: origins[end] for end in calls[1:]}
+
+
+def _direct_service_origins(rows, owner, direct_calls, successors, excluded):
+    """A preceding direct service ends the native run. No intervening edge
+    may enter this path from a different call journal, even at equal depth.
+    """
+    if len(direct_calls) < 2:
+        return {}
+    functions = {owner[pc] for pc in direct_calls}
+    incoming = defaultdict(list)
+    for source, targets in successors.items():
+        for target in targets:
+            if owner.get(target) in functions:
+                incoming[target].append(source)
+    origins = {}
+    for end in direct_calls:
+        pc = end
+        while pc not in excluded and len(incoming[pc]) == 1:
+            source, = incoming[pc]
+            if source not in rows or source >= pc or source in excluded or owner[source] != owner[end]:
+                break
+            ins = rows[source][0]
+            if source in direct_calls:
+                if ins.end_address == pc:
+                    origins[end] = pc
+                break
+            if ins.is_call or ins.is_ret or not (ins.end_address == pc or
+                                                (ins.is_cond_jump and ins.jump_target == pc)):
+                break
+            pc = source
+    return origins
+
+
+def _poll_flag_sources(rows, polls, entries, successors, *, cold_entries=()):
+    """Find conditional back edges with a single proven flag producer."""
     branches = {origin for origin, _ in polls if origin not in entries and rows[origin][0].is_cond_jump}
+    if (_MIX_POLL_BRANCH in cold_entries and (_MIX_POLL_BRANCH, _MIX_POLL_TARGET) in polls
+            and rows[_MIX_POLL_BRANCH][0].is_cond_jump):
+        branches.add(_MIX_POLL_BRANCH)
+    tracked = branches | ({_MIX_POLL_STORE} if _MIX_POLL_BRANCH in branches else set())
     predecessors = defaultdict(list)
     for pc, targets in successors.items():
         for target in targets:
-            if target in branches:
+            if target in tracked:
                 predecessors[target].append(pc)
     sources = {}
-    for branch, incoming in predecessors.items():
+    for branch in branches:
+        incoming = predecessors[branch]
         if len(incoming) != 1:
             continue
         source, = incoming
         if source not in rows:
             continue
         ins, native = rows[source]
-        if ins.end_address != branch or native.mnemonic != "cmp":
+        if branch == _MIX_POLL_BRANCH:
+            # A faulting MOV must be the only instruction between CMP and JB.
+            # Only external exception entries have a separate marked route.
+            if (source == _MIX_POLL_STORE and (source not in entries or source in cold_entries)
+                    and predecessors[source] == [_MIX_POLL_CMP] and _MIX_POLL_CMP in rows
+                    and rows[_MIX_POLL_CMP][0].end_address == source
+                    and rows[_MIX_POLL_CMP][0].bytes_hex == "83fe08"
+                    and ins.end_address == branch and ins.bytes_hex == "8975fc"
+                    and rows[branch][0].jump_target == _MIX_POLL_TARGET):
+                sources[_MIX_POLL_CMP] = branch
+            continue
+        if ins.end_address != branch:
+            continue
+        edge = (branch, rows[branch][0].jump_target)
+        if edge == _WORD_TEST_EDGE and ins.bytes_hex == "6685c0":
+            sources[source] = branch
+            continue
+        if edge == _STRING_SCAN_EDGE and ins.bytes_hex == "84d2":
+            # The scan keeps DL live through the taken branch.
+            sources[source] = branch
+            continue
+        if native.mnemonic == "dec" and native.op_str == _POLL_DECREMENTS.get(edge):
+            sources[source] = branch
+            continue
+        if native.mnemonic != "cmp":
             continue
         left, right = native.operands
-        expected = _DEFERRED_POLL_COMPARES.get((branch, rows[branch][0].jump_target))
-        approved_immediate = (expected is not None and right.type == X86_OP_IMM
-                              and right.imm == expected[1])
+        expected = _DEFERRED_POLL_COMPARES.get(edge)
+        approved_immediate = (right.type == X86_OP_IMM and
+                              ((expected is not None and right.imm == expected[1]) or
+                               (expected is None and left.type == X86_OP_REG
+                                and native.reg_name(left.reg) != "esp")))
         if (left.type == X86_OP_REG and left.size == 4 and right.size == 4
                 and (right.type == X86_OP_REG or approved_immediate)):
             sources[source] = branch
     return sources
 
 
+def _resource_scan_reads(rows, polls, entries, successors, *, cold_entries=frozenset()):
+    """Keep a negative R13 only during uninterrupted read-only iterations."""
+    scans = {}
+    for edge, (body, reads) in _READ_ONLY_SCANS.items():
+        if edge not in polls:
+            continue
+        end, start = edge
+        pcs = {pc for pc in rows if start <= pc <= end}
+        if "".join(rows[pc][0].bytes_hex for pc in sorted(pcs)) != body:
+            continue
+        # The first table item enters at the sentinel test. All other side
+        # entries there are exception resumes with their own window load.
+        table = edge == _TABLE_SCAN_EDGE
+        side = entries & (pcs - {start})
+        if side and not (table and side <= cold_entries):
+            continue
+        if table and (0xE8E63 not in rows or rows[0xE8E63][0].bytes_hex != "eb09"):
+            continue
+        if any(start < target <= end and not (table and pc == 0xE8E63 and target == 0xE8E6E)
+               and not (edge == _SOUND_SCAN_EDGE and pc == 0x1BE207 and target == 0x1BE212)
+               for pc, targets in successors.items() if pc not in pcs for target in targets):
+            continue
+        scans[edge] = reads
+    return scans
+
+
+def _sound_scan_branch(label, matched):
+    # Only an uninterrupted walk can retain an empty APC observation.
+    # The two guest loads remain in order. Do not reread the argument
+    # after a scheduler observation or discard a transient request.
+    return [f" je {matched}", "IFNDEF SMT9_CHECKPOINT_TEST_HOOK",
+            " test r13,r13", f" jns poll_{label}",
+            f" smt9_scan_prefix sound_request,r10,checkpoint_{label},hook_{label},gpu_{label}",
+            " smt9_scan_waiters sound_waiter", "sound_checked:", " test ecx,ecx", f" jns {loc(0x1BE20D)}",
+            " cmp ecx,r11d", " pushfq", " pop r11", " test ecx,ecx", " jmp sound_negative",
+            "ELSE", f" jmp poll_{label}", "ENDIF"]
+
+
 def _poll_lines(origin, target, label, publish_identity, stage, offsets, mask=None, *,
-                flags_dead=False, flags_compare=None, apu_loop=False):
+                flags_dead=False, flags_compare=None, mix_poll_store=False,
+                resource_scan=False, waiter_clock=None, resume_after=None, counter_reg=None,
+                register_compares=None, compare_source=None):
     """Read the existing Win64 producers in the kernel service's order."""
     # Host calls and fault retries can change flags outside the six
     # arithmetic flags that the native scan itself modifies.
@@ -5288,63 +5648,195 @@ def _poll_lines(origin, target, label, publish_identity, stage, offsets, mask=No
                 " movzx ecx,BYTE PTR [r13+rcx]", f" jecxz poll_boundary_{label}",
                 " mov ecx,r10d", f" jmp {loc(target)}",
                 f"poll_boundary_{label}:", " mov ecx,r10d"]
+    # A scheduler fault or service can still observe arithmetic flags even
+    # when the guest overwrites them immediately after a quiet back edge.
+    packed = (flags_compare is None and counter_reg is None
+              and not (resource_scan or mix_poll_store))
     # With no service or fault, neither guest comparison operand has changed.
     if flags_dead:
         restore = []
     elif flags_compare is not None:
         restore = [flags_compare]
+    elif counter_reg is not None:
+        # DEC kept the incoming carry. Recreate its other five flags using
+        # the counter result, without writing back to the guest register.
+        restore = [f" lea r13d,[{counter_reg}+1]", " bt r11d,0", " dec r13d"]
+    elif packed:
+        restore = [" mov r13,rax", " mov eax,r11d", *_UNPACK_ARITHMETIC, " mov rax,r13"]
     else:
         restore = _restore_arithmetic_flags("r11d", "r13")
     full_resume = f"resume_poll_full_{label}"
-    resume_pc = "native_apu_loop_body" if apu_loop else loc(target)
-    # Time and waiter eligibility are read-only. Actual guest handoff and
-    # device work must see the guest state and can invalidate its snapshot.
-    restore_apu = [" call native_restore_apu_loop_fp"] if apu_loop else []
-    ring = (origin, target) in _GPU_RING_POLL_EDGES
+    resume_pc = loc(target)
+    # Flag-killing targets keep their compact snapshot until an observer.
+    # Use the shared queued-progress and cached-clock probes on both edges.
+    direct_repeat = packed and flags_dead
+    inline_gpu_post = (origin, target) in _GPU_INLINE_POST_POLL_EDGES or direct_repeat
     operands = _DEFERRED_POLL_COMPARES.get((origin, target))
-    deferred = False
-    if operands is not None and flags_compare is not None and not flags_dead and not apu_loop:
+    # TEST leaves DL intact. A quiet repeated read needs no flags image.
+    # Scheduler faults recover TEST from the live signed byte.
+    byte_test = (resource_scan and (origin, target) == _STRING_SCAN_EDGE
+                 and flags_compare == " test dl, dl" and not flags_dead)
+    # A proven DEC preserves CF. R11 holds only 0 or 1 until a caller
+    # needs PUSHFQ (which always has bit 1 set) or a fault supplies flags.
+    carry_only = counter_reg is not None
+    # The next MOVSX/CMP kills the flags. Keep AX live for scheduler faults.
+    word_test = ((origin, target) == _WORD_TEST_EDGE and flags_dead
+                 and flags_compare == " test ax, ax")
+    deferred = mix_poll_store or byte_test or word_test or carry_only
+    if operands is not None and flags_compare is not None and not flags_dead:
         left, right = operands
         right_operand = f"e{right}" if isinstance(right, str) else imm(right).lower()
         deferred = flags_compare.replace(" ", "").lower() == f"cmpe{left},{right_operand}"
 
+    elif (operands is None and compare_source is not None and register_compares is not None
+          and flags_compare and mask is None and not (resource_scan or mix_poll_store)):
+        # The sole incoming CMP reached this poll unchanged. Use the decoder's
+        # operands for faults, including sign extension of byte immediates.
+        left, right = compare_source.operands
+        lhs = compare_source.reg_name(left.reg)
+        rhs = compare_source.reg_name(right.reg) if right.type == X86_OP_REG else right.imm & 0xffffffff
+        if lhs != "esp" and rhs != "esp":
+            register_compares[origin, target] = (lhs[1:], rhs[1:] if isinstance(rhs, str) else rhs)
+            deferred = True
+            # The same operands can reconstruct flags for an observer even
+            # when the next iteration overwrites them on the quiet path.
+            direct_repeat = flags_dead
+
+    # A cached check preserves the live operands or the saved flag image.
+    # A fault, APC, wake, clock refresh or host gate sets bit 63.
+    inline_waiter = (resource_scan or carry_only or word_test or (packed and inline_gpu_post)
+                     or (deferred and (origin, target) != _RESOURCE_SCAN_EDGE))
+    # The shared clock check uses only R10 and R13 on a cache hit. Its
+    # callers with saved flags can use the same marked return as a quiet poll.
+    waiter_resume = (full_resume if deferred and not inline_waiter
+                     else f"resume_poll_{label}")
+
     def secure_flags(edge):
+        if packed:
+            # The shared waiter and GPU thunks unpack on the actual call.
+            # The wake path is reachable only after publication.
+            return [" call native_scan_expand_flags"] if edge in ("apc", "service", "publish") else []
         if not deferred:
             return []
         saved = f"poll_flags_saved_{edge}_{label}"
+        if carry_only:
+            return [" cmp r11,1", f" ja {saved}", " bt r11d,0",
+                    f" lea r11d,[{counter_reg}+1]", " dec r11d", " pushfq", " pop r11", f"{saved}:"]
         return [" test r11,r11", f" jnz {saved}", flags_compare, " pushfq", " pop r11", f"{saved}:"]
 
-    if ring or deferred:
+    bind = [f" mov r13,[r14+{_POLL_WINDOW_AT}]"]
+    if inline_waiter:
+        # The cached check only uses R10 and R13.
+        if waiter_clock is None:
+            raise ValueError("Deferred waiter check requires the group waiter clock")
+        clock = f"r14+{waiter_clock}"
+        # The clock probe borrows R13. On an uninterrupted cache hit the
+        # read-only walk still owns its thread window (or its empty APC
+        # observation). No instruction retry is active during a poll.
+        window = f"[rsp+{_RETRY_ENV_AT}]"
+        waiter = [
+            *([f" mov {window},r13"] if resource_scan else []),
+            *_cached_waiter_probe(clock, f"refresh_{label}", f"live_{label}"),
+            # MOV preserves the DPC count comparison. A refresh needs the
+            # multiplier in R13 and branches before this restore.
+            *([f" mov r13,{window}"] if resource_scan else []), f" je {waiter_resume}",
+            f"live_{label}:", *secure_flags("waiter"), " call native_scan_waiter_live",
+            f" jmp waiter_result_{label}",
+            f"refresh_{label}:", *secure_flags("refresh"), " call native_scan_waiter_refresh",
+            f"waiter_result_{label}:",
+        ]
+    else:
+        waiter = [*secure_flags("waiter"), " call native_scan_waiter_eligible"]
+
+    pending = [
+        f" smt9_scan_pending r13,{imm(apc_pending)},blockers_{label},pending_{label},"
+        f"native_sched_thread_{label},native_sched_pending_{label}",
+    ]
+    # A Win64 user pointer is nonnegative. Only a completed zero pending-byte
+    # read can install the negative marker. A missing PCR or thread bypasses it.
+    if resource_scan and (mask is not None or (origin, target) not in _READ_ONLY_SCANS
+                          or ((origin, target) == _RESOURCE_SCAN_EDGE and not deferred)):
+        raise ValueError("Resource scan comparison or poll entry changed")
+    if inline_gpu_post or deferred or resource_scan:
         # A queued request has no host effects. The thread scan overwrites R10.
         gpu_post = [
             *_gpu_progress_probe(f"gpu_sync_{label}", f" jnz thread_scan_{label}"),
+            *(secure_flags("publish") if packed else []),
             # Publication only updates the worker request and preserves guest operands.
             *([f" bts r11,{_POLL_FULL_FLAGS_BIT}"] if not deferred else []),
-            " call native_scan_gpu_publish",
+            " call native_scan_gpu_publish", *(bind if resource_scan else []),
         ]
     else:
         gpu_post = [" call native_scan_gpu_post"]
+    if mix_poll_store:
+        # The ordinary comparison clears R11. Retry and direct entries
+        # already carry the full flags from the interrupted instruction.
+        capture = []
+    elif packed:
+        capture = [" mov r10,rax", *_PACK_ARITHMETIC, " movzx r11d,ax", " mov rax,r10"]
+    elif carry_only:
+        capture = [" mov r11d,0", " setc r11b"]
+    else:
+        capture = [" xor r11d,r11d"] if deferred else [" pushfq", " pop r11"]
+    resume = []
+    if resume_after is not None:
+        # A direct exception resume at the branch can bypass the flag producer.
+        # Test its supplied flags and retain them through a taken poll.
+        if not deferred or mask is not None:
+            raise ValueError("Loop comparison no longer reaches its poll directly")
+        if (origin, target) == _DIVIDE_POLL_EDGE:
+            entry, inverse = f"divide_poll_resume_{origin:08X}", "jle"
+        elif word_test:
+            entry, inverse = _fp_resume_label(origin), "jl"
+        elif (origin, target) in _POSE_POLL_EDGES:
+            entry, inverse = _fp_resume_label(origin), "jae"
+        elif carry_only and (origin, target) in _FP_POLL_DECREMENTS:
+            entry, inverse = _fp_resume_label(origin), "je"
+        else:
+            raise ValueError("Unknown poll resume condition")
+        resume = [f"PUBLIC {entry}", f"{entry} LABEL BYTE", f" {inverse} {loc(resume_after)}",
+                  " pushfq", " pop r11", f" bts r11,{_POLL_FULL_FLAGS_BIT}", f" jmp poll_bound_{label}"]
+        capture.append(f"poll_bound_{label}:")
+    if (origin, target) == _SOUND_SCAN_EDGE:
+        # R11D contains the actual memory operand, even when an interrupt
+        # or fault would change the value at ESP+4. Only publish it here.
+        snapshot = [f" mov DWORD PTR [r14+{_SOUND_ARGUMENT_AT}],r11d", " cmp ecx,r11d",
+                    " pushfq", " pop r11"]
+        resume = ["IFNDEF SMT9_CHECKPOINT_TEST_HOOK", "sound_request:", " sets r10b",
+                  *snapshot, " test r10b,r10b", f" jne checkpoint_{label}", f" jmp gpu_{label}",
+                  # The direct walk has already established an empty APC.
+                  # A cached clock hit needs neither a flags snapshot nor
+                  # another guest load. Preserve the argument in R11D.
+                  "sound_waiter:", *_cached_waiter_probe(clock, "sound_refresh", "sound_live"),
+                  " mov r13,-1", " je sound_checked",
+                  "sound_live:", *snapshot, f" jmp live_{label}",
+                  "sound_refresh:", *snapshot, f" jmp refresh_{label}", "ENDIF"]
+        capture = snapshot
+        restore = []  # TEST consumes ECX and the negative exit reads AF from R11.
+    # A quiet back edge can branch straight to a flag-killing target.
+    # Keep the full image on the fault, observer and explicit resume paths.
+    repeat = f"repeat_{label}" if resource_scan else resume_pc
+    ordinary = ([f" jns {repeat}"] if direct_repeat else
+                [f" js {full_resume}", *restore, f" jmp {repeat}"])
     return [
-        f"poll_{label}:", *gate,
-        *([" xor r11d,r11d"] if deferred else [" pushfq", " pop r11"]),
-        f" mov r13,[r14+{_POLL_WINDOW_AT}]", " test r13,r13", f" jz entry_{label}",
+        *resume, f"poll_{label}:", *gate, *capture,
+        *([] if resource_scan else bind), " test r13,r13", f" jz entry_{label}",
         f" smt9_scan_prefix requests_{label},r10,checkpoint_{label},hook_{label},gpu_{label}",
         # The request check and Win64 GPU helpers preserve the current window in r13.
         f"thread_scan_{label}:",
-        f" smt9_scan_pending r13,{imm(apc_pending)},blockers_{label},pending_{label},"
-        f"native_sched_thread_{label},native_sched_pending_{label}",
+        *([" test r13,r13", f" jns observe_{label}"] if resource_scan else pending),
         f"blockers_{label}:",
         f" smt9_scan_waiters waiters_{label}",
-        f"resume_poll_{label}:", " test r11,r11", f" js resume_poll_full_{label}",
-        *restore, f" jmp {resume_pc}",
+        f"resume_poll_{label}:", " test r11,r11", *ordinary,
         f"{full_resume}:", f" btr r11,{_POLL_FULL_FLAGS_BIT}",
         " push r11", " popfq", f" jmp {resume_pc}",
+        *([f"observe_{label}:", *pending, " mov r13,-1", f" jmp blockers_{label}"] if resource_scan else []),
         f"pending_{label}:", f" lea r10d,[r10+{imm(apc_enabled - apc_pending)}]",
         f"PUBLIC native_sched_apc_enable_{label}", f"native_sched_apc_enable_{label} LABEL BYTE",
         " cmp BYTE PTR [r15+r10],0", f" je blockers_{label}",
         f" lea r13d,[r10-{imm(apc_enabled)}]", *secure_flags("apc"),
         f" bts r11,{_POLL_FULL_FLAGS_BIT}",
-        *restore_apu, " call native_scan_apc_eligible",
+        " call native_scan_apc_eligible",
         " test r10d,r10d", f" jz blockers_{label}", " mov r10d,r13d",
         f" mov r13d,{stage['APC_READY']}", f" jmp service_{label}",
         "IFDEF SMT9_CHECKPOINT_TEST_HOOK",
@@ -5354,18 +5846,23 @@ def _poll_lines(origin, target, label, publish_identity, stage, offsets, mask=No
         # On entry the prefix CMP still owns the sign flag.
         f" js checkpoint_{label}", "ENDIF",
         f"gpu_{label}:",
-        *restore_apu, *gpu_post, " test r10d,r10d",
-        f" jz gpu_sync_{label}", f" jns thread_scan_{label}",
+        # Positive means queued. Only a synchronous result or a wake
+        # needs the second dispatch branch.
+        *gpu_post, " test r10d,r10d",
+        f" jg thread_scan_{label}", f" jz gpu_sync_{label}",
         *secure_flags("gpu_wake"),
         *([f" bts r11,{_POLL_FULL_FLAGS_BIT}"] if deferred else []),
         " call native_scan_gpu_wake", f" jmp thread_scan_{label}",
         f"gpu_sync_{label}:", f" mov r13d,{stage['GPU_SYNCHRONOUS']}", f" jmp no_observation_{label}",
         f"checkpoint_{label}:", f" mov r13d,{stage['CHECKPOINT']}", f" jmp no_observation_{label}",
-        f"waiters_{label}:", *secure_flags("waiter"), " call native_scan_waiter_eligible", " test r10d,r10d",
-        f" jz {full_resume}", f" mov r13d,{stage['HANDOFF_READY']}", f" jmp no_observation_{label}",
+        f"waiters_{label}:", *waiter, " test r10d,r10d",
+        # A clock refresh or a live gate crossed a host call. Discard
+        # the previous observation and rebind the actual thread window.
+        *(bind if resource_scan else []),
+        f" jz {waiter_resume}", f" mov r13d,{stage['HANDOFF_READY']}", f" jmp no_observation_{label}",
         f"entry_{label}:", f" mov r13d,{stage['ENTRY']}",
         f"no_observation_{label}:", " mov r10d,0",
-        f"service_{label}:", *secure_flags("service"), *restore_apu,
+        f"service_{label}:", *secure_flags("service"),
         " mov [r14+48],r13d", f" mov [r14+{_POLL_OBSERVED_AT}],r10",
         f" mov DWORD PTR [r14+40],{imm(target)}", publish_identity(origin),
         " jmp publish_poll_exit",
@@ -5417,13 +5914,29 @@ def _emit_address_lookup(entries, operand, greater, hit, miss):
     return result
 
 
-def _emit_native_pc_lookup(routes, name, pc_register, host_register, miss, *, ready=None, saved_at=None):
+def _emit_native_pc_lookup(routes, name, pc_register, host_register, miss, *,
+                           ready=None, saved_at=None, priority_pcs=(), profiled=False):
     """Index exact guest PCs and hold relative Win64 entry addresses in one table."""
     multiplier = -0x61C8864F
     bits = (2 * len(routes) - 1).bit_length()
     slots = [None] * (1 << bits)
     mask = len(slots) - 1
-    for pc, entry in sorted(routes.items()):
+    ordered = sorted(routes)
+    if priority_pcs:
+        # Reserve short probe chains for service returns without another runtime lookup.
+        ordered.sort(key=priority_pcs.__contains__, reverse=True)
+    # These factors separate the recorded service callers after direct edges
+    # are removed. Only omit probing if the complete current key set fits.
+    single_probe = False
+    if profiled:
+        for factor in (-0x47B8DF5D, -0x5EACA6D7):
+            indices = {((pc * factor) & 0xFFFFFFFF) >> (32 - bits) for pc in ordered}
+            if len(indices) == len(ordered):
+                multiplier = factor
+                single_probe = True
+                break
+    for pc in ordered:
+        entry = routes[pc]
         if not 0 < pc <= 0xFFFFFFFF:
             raise ValueError(f"Invalid guest PC for native dispatch at {pc:#x}")
         index = ((pc * multiplier) & 0xFFFFFFFF) >> (32 - bits)
@@ -5440,13 +5953,16 @@ def _emit_native_pc_lookup(routes, name, pc_register, host_register, miss, *, re
         f" mov [rsp+{saved_at + 8 * index}],{reg}" for index, reg in enumerate(registers)]
     restore = [] if saved_at is None else [
         f" mov {reg},[rsp+{saved_at + 8 * index}]" for index, reg in enumerate(registers)]
+    check = [f" jne {absent}"] if single_probe else [
+        f" je {hit}",
+        " cmp DWORD PTR [r9+r8*8],0", f" je {absent}",
+        " inc r8d", f" and r8d,{mask}", f" jmp {probe}",
+    ]
     lookup = [
         f" test {pc_register},{pc_register}", f" jz {miss}",
         *spill, f" imul r8d,{pc_register},-{imm(-multiplier)}", f" shr r8d,{32 - bits}",
         f" lea r9,{table}", f"{probe}:",
-        f" cmp DWORD PTR [r9+r8*8],{pc_register}", f" je {hit}",
-        " cmp DWORD PTR [r9+r8*8],0", f" je {absent}",
-        " inc r8d", f" and r8d,{mask}", f" jmp {probe}",
+        f" cmp DWORD PTR [r9+r8*8],{pc_register}", *check,
         f"{hit}:", f" movsxd {host_register},DWORD PTR [r9+r8*8+4]",
         f" add {host_register},r9", *restore, f" jmp {ready or host_register}",
         f"{absent}:", *restore, f" jmp {miss}",
@@ -5467,10 +5983,11 @@ def _emit_native_pc_lookup(routes, name, pc_register, host_register, miss, *, re
     return lookup, data
 
 
-def _restore_arithmetic_flags(saved, scratch=None, *, ax_overwritten=False):
+def _restore_arithmetic_flags(saved, scratch=None, *, ax_overwritten=False, overflow_overwritten=False):
     # SAHF restores the low arithmetic flags. Adding 0 or 8 to 0x78
     # restores OF separately without changing the host control flags.
-    from_ax = [" ror ax,8", " and al,8", " add al,078h", " sahf"]
+    overflow = [] if overflow_overwritten else [" and al,8", " add al,078h"]
+    from_ax = [" ror ax,8", *overflow, " sahf"]
     if ax_overwritten:
         # The next guest instruction replaces AX before anything can observe it.
         return [f" mov ax,{saved}", *from_ax]
@@ -5479,11 +5996,16 @@ def _restore_arithmetic_flags(saved, scratch=None, *, ax_overwritten=False):
     return [preserve, f" mov eax,{saved}", *from_ax, restore]
 
 
+# Merge the preserved AF in AL into the logical result in AH. OR leaves
+# overflow clear, as required by AND, OR, XOR and TEST.
+_MERGE_LOGICAL_AF = (" and ah,0EFh", " or ah,al", " sahf")
+
+
 def _logical_with_auxiliary_flag(operation, setup=()):
     # Logical operations clear OF and leave AF undefined. LAHF/SAHF retain
     # the project's current AF without a POPFQ in each loop iteration.
     return [" mov r11d,eax", " lahf", " mov al,ah", " and al,010h", *setup, operation,
-            " lahf", " and ah,0EFh", " or ah,al", " sahf", " mov eax,r11d"]
+            " lahf", *_MERGE_LOGICAL_AF, " mov eax,r11d"]
 
 
 def _retry_exit_lines(pc, target, after):
@@ -5564,28 +6086,63 @@ def _copy_x87_image(destination, source, scratch="rax"):
     return lines
 
 
-def _transfer_native_sse(image, direction, count=8, *, first=0):
+def _fx_xmm_offset(slot):
+    return 160 + 16 * slot
+
+
+def _transfer_native_sse(image, direction, count=8, *, first=0, skip=None):
     lines = [] if first else [f" {direction}mxcsr [{image}+24]"]
     for slot in range(first, count):
+        if slot == skip:
+            continue
         register = f"xmm{slot}"
-        memory = f"XMMWORD PTR [{image}+{160 + 16 * slot}]"
+        memory = f"XMMWORD PTR [{image}+{_fx_xmm_offset(slot)}]"
         dest, source = (register, memory) if direction == "ld" else (memory, register)
         lines.append(f" movdqa {dest}, {source}")
     return lines
 
 
-def _resident_fp_parts(pointer_at):
+_ENTER_FP_IDENTITY = (f" mov r9,[r14+{_RESULT_FP_ADDRESS_AT}]", " mov r8d,0")
+
+
+def _restore_group_host_flags(ready, scratch="r11", *, published=False):
+    # The epilogue overwrites the arithmetic flags. The Windows callback
+    # also requires the original non-arithmetic bits before using home space.
+    # A resident import already has the hardware flags in R10. The path
+    # from the guest PUSHFQ to the callback only changes arithmetic flags.
+    capture = [] if published else [" pushfq", f" pop {scratch}"]
+    return [" mov r13,[rsp+512]", *capture, f" xor {scratch},r13",
+            f" test {scratch},NOT 08D5h", f" jz {ready}", " push r13", " popfq", f"{ready}:"]
+
+
+def _resident_control_words(reg, word="ax", offset=0, base="rsp"):
+    control = f"{base}+{offset}" if offset else base
+    return [f" mov {word},WORD PTR [{reg}]", f" mov WORD PTR [{control}],{word}",
+            f" stmxcsr [{base}+{offset + 24}]"]
+
+
+def _resident_fp_parts(pointer_at, *, saved_xmm8=False, kernel_returns=False):
     pointer = f"[r14+{pointer_at}]"
     floating = f"test DWORD PTR [r14+{_FEATURES_AT}],{_FEATURE_FP}"
     allowed = f"test DWORD PTR [r14+{_FEATURES_AT}],{_FEATURE_RESIDENT_FP}"
+    parked = f"[r14+{pointer_at - 36}]"  # after logical_root
     active = 160
     host_nonvolatile = 6
+    # The unwind prologue and epilogue handle this lane when polling uses XMM8.
+    saved_lane = 8 if saved_xmm8 else None
+
+    def resident_header(reg, inactive="save_host_fp", *, parked=False):
+        # The outer image owns x87. Only the control word and MXCSR in
+        # the first 32 bytes of the scratch image are needed on reentry.
+        check = [f" cmp DWORD PTR [{reg}+{active}],0", f" je {inactive}"]
+        return check if parked else check + _resident_control_words(reg)
+
     cold_entry = [
         f" {floating}", " jz clear_host_x87_source",
         f" {allowed}", " jz save_host_fp", f" mov r13,{pointer}",
-        f" cmp DWORD PTR [r13+{active}],0", " je save_host_fp",
-        " stmxcsr [rsp+24]",
-        *_transfer_native_sse("rsp", "st", _HOST_XMM_FIRST, first=host_nonvolatile),
+        *resident_header("r13"),
+        *([] if kernel_returns else
+          _transfer_native_sse("rsp", "st", _HOST_XMM_FIRST, first=host_nonvolatile, skip=saved_lane)),
         f" mov [rsp+{_HOST_X87_SOURCE_AT}],r13",
         " jmp lookup_entry", "save_host_fp:", " fxsave [rsp]", "clear_host_x87_source:",
         f" mov QWORD PTR [rsp+{_HOST_X87_SOURCE_AT}],0",
@@ -5593,20 +6150,22 @@ def _resident_fp_parts(pointer_at):
     # Host SSE is current at every entry. The x87 image stays in the enclosing
     # scope until a full restore needs it, while the guest x87 remains live.
     enter = [
-        "enter_guest:", f" {floating}", " jz enter_registers",
-        f" {allowed}", " jz enter_full_fp", f" mov rax,{pointer}",
-        f" cmp DWORD PTR [rax+{active}],0", " je enter_full_fp",
+        # Address lookup leaves the host source set by cold_entry intact.
+        "enter_guest:", f" cmp QWORD PTR [rsp+{_HOST_X87_SOURCE_AT}],0", " je enter_saved_fp",
         *_transfer_native_sse(f"r14+{_FP_IMAGE_AT}", "ld"),
-        " jmp enter_fp_identity", "enter_full_fp:",
+        " jmp enter_fp_identity", "enter_saved_fp:", f" {floating}", " jz enter_registers",
         f" fxrstor [r14+{_FP_IMAGE_AT}]",
         *_transfer_native_sse("rsp", "ld", 16, first=_HOST_XMM_FIRST),
         f" fldenv [r14+{_FP_ENV_AT}]",
-        "enter_fp_identity:", f" mov r9,[r14+{_RESULT_FP_ADDRESS_AT}]", " mov r8d,0",
+        "enter_fp_identity:", *_ENTER_FP_IDENTITY,
     ]
     publish = [
         # Use a separate marker internally so the public exit ABI stays 4.
         f" cmp DWORD PTR [r14+44],{_RESIDENT_SERVICE_EXIT}", " jne publish_full_fp",
         f" mov DWORD PTR [r14+44],{_SERVICE_EXIT}",
+        # An uninterrupted integer run cannot change x87 masks or R9.
+        # A guest fault, FP instruction or observer clears the parked state.
+        *([f" cmp DWORD PTR {parked},0", " jne import_sse_saved"] if kernel_returns else []),
         f" {floating}", " jz leave_host",
         f" {allowed}", " jz publish_full_fp", f" mov r13,{pointer}",
         # Only masked guest exceptions may remain in the hardware while C runs.
@@ -5619,9 +6178,12 @@ def _resident_fp_parts(pointer_at):
         *_copy_x87_image("r13", "rsp"),
         f" mov DWORD PTR [r13+{active}],1",
         "restore_host_sse:", " ldmxcsr [rsp+24]",
-        *_transfer_native_sse("rsp", "ld", _HOST_XMM_FIRST, first=host_nonvolatile),
+        *(["import_sse_saved:", " test r11,r11", " jnz continue_import"] if kernel_returns else []),
+        *_transfer_native_sse("rsp", "ld", _HOST_XMM_FIRST, first=host_nonvolatile, skip=saved_lane),
         " jmp leave_host",
         "publish_full_fp:", f" {floating}", " jz leave_host",
+        *([f" cmp DWORD PTR {parked},0", " je publish_sse_live",
+           " call load_import_sse", "publish_sse_live:"] if kernel_returns else []),
         f" mov [r14+{_RESULT_FP_ADDRESS_AT}],r9", f" fxsave [r14+{_FP_IMAGE_AT}]",
         "restore_host:", f" {floating}", " jz leave_host",
         f" mov rdx,[rsp+{_HOST_X87_SOURCE_AT}]", " test rdx,rdx", " jz restore_host_image",
@@ -5651,12 +6213,12 @@ def _resident_fp_parts(pointer_at):
         f" mov QWORD PTR [rax+{_HOST_X87_SOURCE_AT}],0",
         " ret", "native_fill_host_x87 ENDP",
     ]
-    return cold_entry, enter, publish, flush + materialize
+    return cold_entry, enter, publish, flush + materialize, resident_header
 
 
 def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp_addresses,
                producers, exit_history, indirect, domains, external_calls, argument_deltas, max_depth, tails,
-               divides, repeats, single_strings, terminal_calls, exception_entries, frame_bases,
+               divides, repeats, single_strings, post_service, exception_entries, frame_bases,
                frame_setups, frame_calls, call_frame_bases,
                seh_returns, runtime_calls, runtime_fp_targets, shared_returns, trace_points, fp_resumes,
                computed, nv2a, ports, windows_cache, debug_calls, debug_slides, implicit_returns, overlapping_rets,
@@ -5668,10 +6230,12 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                shared, tail_sources, mixed_tails, frame_publication_variants, cpu_control, legacy_fp, crt_jumps,
                record_shortcut, poll_masks, post_instruction_branches, battle_camera, patched_calls, movie_decode,
                retry_exits=(), window_transition=False, disc_anchor=False, pose_environment_pairs=None,
-               scaled_store=False, computed_tails=None, indexed_call_targets=None, resident_calls=(),
-               pose_status_reads=(), argument_delta_variants=None, grid_middle=False, pose_slot_sources=None,
-               argument_return_sites=None, poll_compare_sources=None, identity_ram=None,
-               signed_divide_by_three=None):
+               scaled_store=False, computed_tails=None, indexed_call_targets=None, resident_calls=(), kernel_returns=(),
+               pose_status_reads=(), pose_status_tests=(), argument_delta_variants=None, grid_middle=False,
+               pose_slot_sources=None, poll_resumes=(),
+               argument_return_sites=None, poll_flag_sources=None, identity_ram=None,
+               signed_divide_by_three=None, *, service_call_indices, scans=(), sound_returns=None,
+               matrix_body=frozenset(), matrix_observers=frozenset(), import_sse_stops=()):
     callback_notification = _QUEUE_CALLBACK_ENTRY in roots
     if callback_notification and (
         _QUEUE_CALLBACK_STORE not in rows
@@ -5679,40 +6243,49 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
     ):
         raise ValueError("The original title queue callback store changed")
     signed_divide_by_three = signed_divide_by_three or {}
-    poll_compare_sources = poll_compare_sources or {}
+    poll_flag_sources = poll_flag_sources or {}
     poll_compare_flags = {}
+    compare_sources = {}
+    register_compares = {}
+    poll_counters = {}
+    mix_poll_start = None
     computed_tails = computed_tails or {}
     indexed_call_targets = indexed_call_targets or {}
     argument_delta_variants = argument_delta_variants or {}
     entries = sorted({*roots, *(target for _, target in polls), *exception_entries, *entry_aliases,
-                      *growth_sites,
-                      *(rows[pc][0].end_address for pc in external_calls - terminal_calls),
+                      *growth_sites, *post_service,
                       *({_FRAME_WAIT_PC} if frame_pacing else ()),
                       *((street_native_c.GRID_DRAW,) if grid_middle else ())})
     all_tails = tails | {pc: pc for pc in adjacent_tails}
-    apu_pair_entries = (set(entries) | set(shared) | set(all_tails.values())
+    all_pair_entries = (set(entries) | set(shared) | set(all_tails.values())
                         | {pc for _, pc in fp_resumes}
                         | {pc for values in returns.values() for pc in values}
                         | {pc for table in (computed, computed_tails, indirect, indexed_call_targets)
                            for targets in table.values() for pc in targets})
-    apu_fp_pair = _apu_pair_available(rows, apu_operations, apu_pair_entries)
-    if apu_fp_pair:
-        first_submit, last_submit = _APU_PAIR_WRITES
+    apu_pair = _apu_pair_available(rows, apu_operations, all_pair_entries)
+    apu_loop = apu_pair and _apu_loop_available(rows, apu_operations, all_pair_entries)
+    apu_edges = {(_APU_PAIR_BACKEDGE, _APU_PAIR_ENTRY)} if apu_pair else set()
+    if apu_loop:
+        apu_edges.add((_APU_LOOP_BACKEDGE, _APU_LOOP_ENTRY))
+    if apu_edges:
         poll_sources = {pc for pc, _ in polls}
         other_handoffs = (set(runtime_calls) | set(patched_calls) | set(debug_calls)
                           | set(trace_points[0]) | set(trace_points[1]) | set(trace_points[2]))
-        if any(first_submit <= pc <= last_submit for pc in poll_sources | other_handoffs):
-            raise ValueError("A host handoff interrupts the original APU pair")
-    apu_fp_loop = apu_fp_pair and _apu_loop_available(rows, apu_operations, apu_pair_entries)
-    if apu_fp_loop and ((_APU_LOOP_BACKEDGE, _APU_LOOP_ENTRY) not in polls
-                        or _APU_LOOP_BACKEDGE in (set(poll_masks) | set(branch_fallthroughs) | set(tails))
-                        or any(_APU_LOOP_ENTRY <= pc <= _APU_LOOP_BACKEDGE
-                               for pc in other_handoffs | (poll_sources - {_APU_LOOP_BACKEDGE}))):
-        raise ValueError("The APU loop's scheduler boundary changed")
-    packed_volume_commits = _APU_PAIR_WRITES if apu_fp_pair else ()
-    if apu_fp_loop:
+        altered_branches = set(poll_masks) | set(branch_fallthroughs) | set(tails)
+        for backedge, head in apu_edges:
+            other_polls = {pc for pc, target in polls if (pc, target) != (backedge, head)}
+            if ((backedge, head) not in polls or backedge in altered_branches
+                    or any(head <= pc <= backedge for pc in other_handoffs | other_polls)):
+                raise ValueError(f"The APU loop's scheduler boundary changed at {backedge:#x}")
+    packed_volume_commits = _APU_PAIR_WRITES if apu_pair else ()
+    if apu_loop:
         packed_volume_commits += (_APU_LOOP_COMMIT,)
-    packed_volume_sites = {pc for commit in packed_volume_commits for pc in apu_volume_regions[commit]}
+    apu_tail_flags = (_apu_tail_flags(rows, packed_volume_commits, all_pair_entries,
+                                     other_handoffs | poll_sources | set(all_tails) | set(post_instruction_branches))
+                      if apu_pair else {})
+    packed_volume_slots = {commit: _apu_volume_argument_slots(commit) for commit in packed_volume_commits}
+    packed_volume_sites = {pc: slots for commit, slots in packed_volume_slots.items()
+                           for pc in apu_volume_regions[commit]}
     tail_owners = {pc: frozenset(tail_sources[pc]) for pc in tails}
     tail_owners.update((pc, frozenset((fn,))) for pc, fn in adjacent_tails.items())
     rebound_tails = {pc for pc, target in all_tails.items()
@@ -5751,15 +6324,19 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
     pose_slot_sources = pose_slot_sources or {}
     reuse_compares = {pc for pc, load in pose_environment_pairs.items() if load in pose_slot_sources}
     remember_compares = {pc for sources in pose_slot_sources.values() for pc in sources}
-    capture_loads = {pose_environment_pairs[pc] for pc in remember_compares & pose_value_compares}
     control_operations = set(control_sites.values())
     if sti_releases:
         control_operations.add("release_sti")
     private_flag_ends = {sites[-1] for sites in private_flag_windows.values()}
     private_flag_resumes = set(entries) & {pc for sites in private_flag_windows.values() for pc in sites[1:]}
     fp_resume_at = _fp_resume_offset(max_depth, trace_events, recursive)
-    resident = _resident_fp_parts(fp_resume_at + 48)
+    parked = f"[r14+{fp_resume_at + 12}]"
+    waiter_clock = fp_resume_at + 16
+    resident = _resident_fp_parts(fp_resume_at + 48, saved_xmm8=bool(poll_masks),
+                                  kernel_returns=bool(kernel_returns))
     fp_resume_pcs = {pc for _, pc in fp_resumes}
+    matrix_resumes = (matrix_body & fp_resume_pcs) - {_ROTATION_INPUT}
+    first_matrix_observer = min(matrix_observers, default=None)
     if not pose_environment_compares <= fp_resume_pcs:
         raise ValueError("Native shared pose environment needs the original FP resume entry")
     word_captures = set(word_reuses.values())
@@ -5809,7 +6386,12 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 if not patched_returns.keys() & destinations:
                     quiet_returns[function] = tuple(sorted(destinations))
     quiet_destinations = {pc for destinations in quiet_returns.values() for pc in destinations}
-    minimum_indexed_returns = 100
+    # The return router uses R10 for the guest return word and R13 for
+    # the journal. Its comparisons do not touch AX, R11 or control flags.
+    # AL holds OF and AH holds SF/ZF/AF/PF/CF until the selected return.
+    save_return_flags = [" mov r11,rax", *_PACK_ARITHMETIC]
+    restore_return_flags = [*_UNPACK_ARITHMETIC, " mov rax,r11"]
+    minimum_indexed_returns = 64
 
     def normal_return_targets(functions):
         return {pc for fn in functions for pc in returns.get(fn, ()) if pc not in patched_returns}
@@ -5852,6 +6434,12 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         nv2a_widths = sorted({op.size * 8 for pc in nv2a for op in rows[pc][1].operands if op.type == X86_OP_MEM})
         result[:0] = [f"EXTERN nv2a_guest_{access}{width}:PROC"
                       for width in nv2a_widths for access in ("read", "write")]
+        if 32 in nv2a_widths:
+            result[:0] = ["EXTERN nv2a_pfb_wbc_read:DWORD", "EXTERN nv2a_user_dma_get:DWORD",
+                          "EXTERN nv2a_user_dma_put:DWORD", "EXTERN nv2a_user_put_worker:PROC",
+                          "EXTERN user_read:PROC", "EXTERN pfb_write:PROC"]
+            if not polls:
+                result.insert(0, "EXTERN g_nv2a:QWORD")
     apu_reads = {data[1] for kind, data in apu_operations.values() if kind == "read"}
     if apu_operations:
         result.insert(0, "EXTERN g_apu_state:QWORD")
@@ -5863,8 +6451,11 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         result[:0] = ["EXTERN g_dbg:BYTE", "EXTERN mcpx_apu_vp_free_bytes:DWORD"]
     if apu_pairs:
         result.insert(0, "EXTERN apu_write_generated_vp_sequence:PROC")
-        if apu_fp_pair or apu_fp_loop:
-            result.insert(0, "EXTERN apu_write_generated_volume_values:PROC")
+        if apu_pair:
+            result[:0] = ["EXTERN apu_write_generated_volume_routing:PROC",
+                          "EXTERN apu_write_generated_volume_format:PROC"]
+        if apu_loop:
+            result.insert(0, "EXTERN apu_write_generated_volume_select:PROC")
     if debug_calls:
         result.insert(0, "EXTERN recomp_debug_service:PROC")
     if legacy_fp:
@@ -5913,31 +6504,28 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         mask = int(re.search(r"(?m)^#define ICALL_TRACE_SIZE (\d+)$", header)[1]) - 1
         if mask < 0 or mask & (mask + 1):
             raise ValueError("Native indirect trace needs a power-of-two ring")
-        result[:0] = ["EXTERN g_icall_trace:DWORD", "EXTERN g_icall_trace_idx:DWORD",
-                      "EXTERN g_icall_count:QWORD"]
+        result[:0] = ["EXTERN g_icall_trace:DWORD", "EXTERN g_icall_count:QWORD"]
     host_saved=("r15","r14","r13","r12","rbx","rsi","rdi","rbp")
     for reg in host_saved:
         result.extend((f" push {reg}",f" .pushreg {reg}"))
     frame_bytes = _HOST_STACK_BYTES + ((8 * apu_pairs + 15) & ~15)
-    apu_image_at = _apu_image_stack_offset(apu_pairs)
-    if apu_fp_pair:
-        # Align the legacy image and XMM slots, then keep the body stack aligned.
-        frame_bytes = apu_image_at + 224 + 8
     dispatch_scratch = frame_bytes
     if linked_sites or wide_returns or argument_delta_variants:
         frame_bytes += 16
-    xmm8_save = xmm8_restore = ()
+    # A resident import calls Windows with the group's working lanes.
+    # Keep the caller's lanes in their original FX slots, visible to unwind.
+    xmm_save = []
+    xmm8_restore = ()
+    for lane in (range(6, _HOST_XMM_FIRST) if kernel_returns else ([8] if poll_masks else [])):
+        at = _fx_xmm_offset(lane)
+        xmm_save += [f" movdqa XMMWORD PTR [rsp+{at}],xmm{lane}", f" .savexmm128 xmm{lane},{at}"]
     if poll_masks:
-        # XMM8 is private to the lowering, and nonvolatile on Win64. The
-        # aligned slot follows the other fixed scratch and argument areas.
-        xmm8_at = (frame_bytes + 15) & ~15
-        frame_bytes += 32
-        xmm8_save = (f" movdqa XMMWORD PTR [rsp+{xmm8_at}],xmm8", f" .savexmm128 xmm8,{xmm8_at}")
-        xmm8_restore = (f" movdqa xmm8,XMMWORD PTR [rsp+{xmm8_at}]",)
+        xmm8_restore = (f" movdqa xmm8,XMMWORD PTR [rsp+{_fx_xmm_offset(8)}]",)
     result += [
-        f" sub rsp,{frame_bytes}", f" .allocstack {frame_bytes}", *xmm8_save, " .endprolog",
+        f" sub rsp,{frame_bytes}", f" .allocstack {frame_bytes}", *xmm_save, " .endprolog",
         " pushfq", " pop r13", " mov [rsp+512],r13",
         " mov r14,rcx", " mov r15,rdx", " mov [r14+56],rsp", " mov DWORD PTR [r14+44],0",
+        *([f" mov DWORD PTR {parked},0"] if kernel_returns else []),
         *(resident[0] if resident_calls else
           [f" test DWORD PTR [r14+{_FEATURES_AT}],{_FEATURE_FP}", " jz lookup_entry", " fxsave [rsp]"]),
         "lookup_entry:",
@@ -5953,21 +6541,68 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
     if fp_resumes or adjacent_returns or 4 in crt_jumps.values():
         result += [f" mov r13,[r14+{fp_resume_at}]", " test r13,r13", " jnz enter_guest"]
     result.append(" mov eax,[r14+40]")
+    # The PC table validates EAX before enter_pc. Other entries,
+    # including explicit exception and trace continuations, use enter_guest.
+    sound_returns = sound_returns or {}
+    sound_branches = {pc + 4 for pc in sound_returns.values()}
+    sound_escapes = set()
+    if sound_returns:
+        result.insert(0, "EXTERN smt9_native_continue_sound:PROC")
+        if polls:
+            result.insert(0, "EXTERN smt9_scan_rebind_thread_window:PROC")
+        starts = set(sound_returns.values())
+        lo, hi = min(starts), max(starts)
+        side_entries = [pc for pc in entries if lo <= pc <= hi and pc not in starts]
+        if not starts <= set(entries):
+            raise ValueError("Missing sound service return in the native entry table")
+    entry_labels = {
+        pc: (f"divide_poll_resume_{pc:08X}" if pc in poll_resumes and pc == _DIVIDE_POLL_EDGE[0] else
+             _fp_resume_label(pc) if pc in pose_environment_compares or (
+                 pc == _WORD_TEST_EDGE[0] and pc in poll_resumes) else
+             f"enter_private_flags_{pc:08X}" if pc in private_flag_resumes else loc(pc))
+        for pc in entries
+    }
+    scan_entries = {}
+    if _TABLE_SCAN_EDGE in scans:
+        # A divide handler can resume anywhere inside the table walk.
+        end, start = _TABLE_SCAN_EDGE
+        scan_entries = {pc: f"scan_entry_{pc:08X}" for pc in entries if start < pc <= end}
+        entry_labels.update(scan_entries)
     entry_lookup, entry_data = _emit_native_pc_lookup(
-        {pc: (_fp_resume_label(pc) if pc in pose_environment_compares else
-              f"enter_private_flags_{pc:08X}" if pc in private_flag_resumes else loc(pc)) for pc in entries},
-        "guest_entry", "eax", "r13", "invalid_entry", ready="enter_guest")
+        entry_labels,
+        "guest_entry", "eax", "r13", "invalid_entry", ready="enter_pc" if sound_returns else "enter_guest",
+        priority_pcs=post_service)
     result.extend(entry_lookup)
+    if sound_returns:
+        result += ["enter_pc:", f" lea edx,[rax-{imm(lo)}]", f" cmp edx,{imm(hi - lo)}", " ja enter_guest"]
+        for pc in side_entries:
+            result += [f" cmp eax,{imm(pc)}", " je enter_guest"]
+        # Each verified return begins with CMP [EAX], imm. Only a fault
+        # can observe the entry flags before CMP replaces all six bits.
+        result += [f" cmp QWORD PTR [rsp+{_HOST_X87_SOURCE_AT}],0", " je enter_saved_fp",
+                   "enter_sound_cmp:", f" mov DWORD PTR [r14+44],{_SOUND_SSE_IN_FRAME}",
+                   *_ENTER_FP_IDENTITY, " jmp enter_gprs"]
     result += ["invalid_entry:", " mov DWORD PTR [r14+44],3", " jmp restore_host"]
     enter_fp = [f" fxrstor [r14+{_FP_IMAGE_AT}]",
                 *(_transfer_native_sse("rsp", "ld", 16, first=_HOST_XMM_FIRST) if resident_calls else ()),
                 f" fldenv [r14+{_FP_ENV_AT}]",
-                f" mov r9,[r14+{_RESULT_FP_ADDRESS_AT}]", " mov r8d,0"]
+                *_ENTER_FP_IDENTITY]
     result += (resident[1] if resident_calls else
                ["enter_guest:", f" test DWORD PTR [r14+{_FEATURES_AT}],{_FEATURE_FP}", " jz enter_registers", *enter_fp])
-    result += ["enter_registers:", " mov eax,[r14+28]", " push rax", " popfq"]
-    result += [" mov r10,[r14]", *(f" mov {reg},[r10+{offset}]" for reg, offset in _GPR_REGISTERS),
-               " mov ebp,[r14+36]", " jmp r13"]
+    # The frame supplies six arithmetic flags. Guest DF lives separately.
+    # The entry, its private reload or the first instruction replaces EAX.
+    def enter_registers(*, import_return=False):
+        return [*_restore_arithmetic_flags("WORD PTR [r14+28]", ax_overwritten=True),
+                *(["enter_gprs:"] if sound_returns and not import_return else []),
+                " mov r10,[r14]",
+                *(f" mov {reg},[r10+{offset}]" for reg, offset in _GPR_REGISTERS
+                  if not import_return or reg != "eax"),
+                " mov ebp,[r14+36]", " jmp r13"]
+
+    result += ["enter_registers:", *enter_registers()]
+    import_landings = {}
+    import_targets = {rows[pc][0].end_address for pc in kernel_returns}
+    import_heads = {}
 
     def publish_identity(pc):
         reached = exit_history[pc]
@@ -5987,9 +6622,9 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 f"trace_skip_{site}:", " mov ecx,r10d", f"trace_resume_{site}:"]
 
     def trace_indirect():
-        return [" mov r13d,DWORD PTR [g_icall_trace_idx]", f" and r13d,{imm(mask)}",
+        return [" mov r13,QWORD PTR [g_icall_count]", f" and r13d,{imm(mask)}",
                 " lea r10,g_icall_trace", " mov DWORD PTR [r10+r13*4],r11d",
-                " inc DWORD PTR [g_icall_trace_idx]", " inc QWORD PTR [g_icall_count]"]
+                " inc QWORD PTR [g_icall_count]"]
 
     domain_counts = Counter(targets for pc, targets in indirect.items() if pc not in linked_sites)
 
@@ -6007,8 +6642,30 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 operands.append(f" mov QWORD PTR [r14+{_POLL_OBSERVED_AT}],r13")
         service_exit = _RESIDENT_SERVICE_EXIT if pc in resident_calls else _SERVICE_EXIT
         publication = "publish_stacked_flags" if flags_on_stack else "publish"
-        return [*operands, f" mov DWORD PTR [r14+40],{imm(pc)}", publish_identity(pc),
-                f" mov DWORD PTR [r14+44],{service_exit}", f" jmp {publication}"]
+        # The service exit reports the first descriptor for this call PC.
+        # Other exits continue to report a guest address in the same field.
+        first_call = service_call_indices[pc]
+        if pc in sound_returns:
+            if service_exit != _RESIDENT_SERVICE_EXIT or flags_on_stack:
+                raise ValueError(f"Unexpected sound service exit at {pc:#x}")
+            # Verified direct CALL. R13 survives the Win64 service and is
+            # otherwise scratch once the guest registers have been published.
+            # Publish the producer before reusing R8D for the Win64 argument.
+            result = [*operands, publish_identity(pc), f" mov r8d,{imm(first_call)}",
+                      f" lea r13,{entry_labels[pc + 5]}", " pushfq",
+                      f" cmp DWORD PTR [r14+44],{_SOUND_SSE_IN_FRAME}", " je publish_integer_sound",
+                      " mov [r14+40],r8d"]
+            publication = "publish_stacked_flags"
+        else:
+            result = [*operands, f" mov DWORD PTR [r14+40],{imm(first_call)}", publish_identity(pc)]
+        if kernel_returns and service_exit == _RESIDENT_SERVICE_EXIT:
+            # R11 no longer holds the guest target. Use the same label as
+            # PC lookup, including any resume-specific instruction prefixes.
+            if pc in kernel_returns:
+                result.append(f" lea r11,{entry_labels[rows[pc][0].end_address]}")
+            else:
+                result.append(" mov r11d,0")
+        return [*result, f" mov DWORD PTR [r14+44],{service_exit}", f" jmp {publication}"]
 
     edge_owners = {fn for choices in frame_publication_variants.values() for fn in choices}
     edge_owners.update(fn for choices in mixed_tails.values() for fn in choices)
@@ -6110,24 +6767,57 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         return [f"{label}:", *instructions]
 
     flag_writes = {"add", "sub", "cmp", "neg"}
-    flag_preserving_ops = {"mov", "movsx", "movzx", "lea", "xchg", "not", "nop", "cdq"}
+    # Register INC/DEC leave CF unchanged. IMUL and logical instructions can
+    # leave flags undefined. Only cross them on the way to a full overwrite.
+    flag_independent_ops = {"mov", "movsx", "movzx", "lea", "xchg", "not", "nop", "cdq",
+                            "inc", "dec", "imul", "and", "or", "xor", "test"}
     dead_arithmetic_flags = set()
     plain_fallthroughs = {}
+    register_divides = {}
+    divide_save = [" pushfq", " pop r11"]
+    divide_restore = _restore_arithmetic_flags("r11d", "r10")
+    scan_starts = {edge[1]: polls[edge] for edge in scans}
+    scan_ends = {edge[0] for edge in scans}
+    bind_window = f" mov r13,[r14+{_POLL_WINDOW_AT}]"
     ordered_rows = sorted(rows.items())
+    local_returns = {}
+    dispatch_sites = {}
+    pending_return = None
     for a, (i, row) in ordered_rows:
+        if pending_return is not None:
+            # The previous direct CALL ended in a jump. Only its validated
+            # return may enter here. FP retries and ordinary entries keep
+            # their own labels on the far side of the return instructions.
+            if pending_return == (a, len(result)):
+                local_returns[a] = len(result)
+                result.append("")
+            pending_return = None
         plain_fallthrough = False
         hardware_divide = None
         after=a+i.size
         if record_shortcut and a == _RECORD_SHORTCUT_SCAN:
             result.extend(_record_shortcut_lines())
         if (a in fp_resume_pcs and a not in increment_reuses and a not in pose_environment_compares
-                and a not in pose_status_reads):
+                and a not in pose_status_reads and a not in matrix_resumes and a not in poll_resumes):
             label = _fp_resume_label(a)
             result += [f"PUBLIC {label}", f"{label} LABEL BYTE"]
+        if a in import_targets and entry_labels[a] == loc(a):
+            import_heads[a] = len(result) + 1
         result.append(f"{loc(a)}: ; {row.mnemonic} {row.op_str}")
-        if apu_fp_loop and a == _APU_LOOP_ENTRY:
-            result += [f" mov BYTE PTR [rsp+{apu_image_at + _APU_LOOP_FP_PARKED}],0",
-                       "native_apu_loop_body:"]
+        if a in import_sse_stops:
+            # Preserve guest flags, including entry CF, without a POPFQ.
+            result += [" push rcx", f" mov ecx,DWORD PTR {parked}", f" jrcxz sse_live_{a:08X}",
+                       " push rax", " call load_import_sse", " pop rax", f"sse_live_{a:08X}:", " pop rcx"]
+        if a == 0xE8E63 and _TABLE_SCAN_EDGE in scans:
+            result.append(bind_window)
+        if a == _SOUND_SCAN_EDGE[1] and _SOUND_SCAN_EDGE in scans:
+            # A serviced or restored TEST owns the incoming AF, just as
+            # an uninterrupted iteration owns the saved CMP result.
+            result += [" pushfq", " pop r11"]
+        if a in scan_starts:
+            # All external entries and serviced iterations bind the real window.
+            result += [bind_window, f"repeat_{scan_starts[a]}:"]
+            resource_body = len(result)
         if grid_middle and a == street_native_c.GRID_MIDDLE:
             result += [f" mov DWORD PTR [r14+40],{imm(a)}", publish_identity(a),
                        f" mov DWORD PTR [r14+44],{_GRID_MIDDLE_EXIT}", " jmp publish"]
@@ -6135,13 +6825,16 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         first_guest_instruction = len(result)
         if a in sti_releases:
             result.extend(_cpu_control_lines("release_sti"))
+        call_guard_skip = None
         if a in growth_sites:
-            # Compare the full cursor and limit without touching guest flags.
+            guard_start = len(result)
+            # A full cursor plus the stored bias is zero. LEA preserves guest flags.
             # JRCXZ can only reach the local branch to the existing growth exit.
             full, ready = f"log_full_{a:08X}", f"log_ready_{a:08X}"
-            result += [" mov r10,rcx", f" mov r13,{cursor}", f" mov rcx,[r14+{_LOG_LIMIT_AT}]",
-                       " not rcx", " lea rcx,[rcx+r13+1]", f" jrcxz {full}", " mov rcx,r10",
+            result += [" mov r10,rcx", f" mov r13,{cursor}", f" mov rcx,[r14+{_LOG_LIMIT_BIAS_AT}]",
+                       " lea rcx,[rcx+r13]", f" jrcxz {full}", " mov rcx,r10",
                        f" jmp {ready}", f"{full}:", f" jmp grow_log_{a:08X}", f"{ready}:"]
+            call_guard_skip = len(result) - 4
         if font_upload and a == _FONT_UPLOAD_CAPTURE:
             # Claim the next call's existing data slot before the capture.
             # Direct calls leave this word intact until their caller returns.
@@ -6169,10 +6862,30 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
             result += [" pushfq", " pop r13"]
         if i.is_stack_jump:
             result += [*mark(a), " mov r10d,[r15+r12]", " lea r12d,[r12+4]"]
-        if a in pose_integer:
+        if _SOUND_SCAN_EDGE in scans and a == 0x1BE207:
+            # The first argument load has no preceding ADD to publish.
+            result += [bind_window, " lea r10d,[r12+4]", "PUBLIC native_sound_initial_argument",
+                       "native_sound_initial_argument LABEL BYTE", " mov r11d,[r15+r10]",
+                       " jmp sound_compare"]
+        elif _SOUND_SCAN_EDGE in scans and a == 0x1BE20B:
+            # The edited TEST preserves CMP's AF on the negative exit.
+            result += [f" jns {loc(after)}", "sound_negative:", " pushfq", " pop r10",
+                       " and r11d,010h", " and r10d,NOT 010h", " or r10d,r11d",
+                       " push r10", " popfq", f" jmp {loc(i.jump_target)}", " ALIGN 16"]
+        elif _SOUND_SCAN_EDGE in scans and a == 0x1BE212:
+            result += [" lea r10d,[r12+4]", *mark(a), " mov r11d,[r15+r10]",
+                       "sound_compare:", " cmp ecx,r11d"]
+        elif _SOUND_SCAN_EDGE in scans and a == _SOUND_SCAN_EDGE[0]:
+            result.extend(_sound_scan_branch(polls[_SOUND_SCAN_EDGE], loc(after)))
+        elif a in pose_integer:
             if pose_integer[a]:
                 result.append(pose_integer[a])
         elif i.is_call:
+            call_body = len(result)
+            plain_direct_guard = (i.call_target is not None and call_guard_skip is not None
+                                  and call_body == call_guard_skip + 4
+                                  and a not in frame_publication_variants
+                                  and a not in argument_delta_variants and a not in crt_jumps)
             if a in frame_publication_variants:
                 result.extend(shared_publication(a, frame_publication_variants[a]))
             elif a in frame_calls:
@@ -6192,7 +6905,7 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 resume = f"native_setjmp_call_{a:08X}"
                 result += [f"PUBLIC {resume}", f"{resume} LABEL BYTE"]
             if i.call_target is None:
-                setup, operand, reads = _lower_operands(row)
+                setup, operand, reads = _lower_operands(row, identity_ram=identity_ram, fold_displacement=True)
                 if setup:
                     result.append(" " + setup)
                 if reads:
@@ -6214,10 +6927,18 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 traced = a not in direct_services
                 if traced:
                     result += [" pushfq", *trace_indirect()]
-                result.extend(publish_service(a, flags_on_stack=traced))
+                service = publish_service(a, flags_on_stack=traced)
+                if a in kernel_returns:
+                    # Reserve a private reload just after the unconditional
+                    # exit. Guest entries and fault retries skip this prefix.
+                    address = service.index(f" lea r11,{entry_labels[after]}")
+                    import_landings[after] = len(result) + address, len(result) + len(service)
+                    service += ["", "", ""]
+                result.extend(service)
                 continue
             if a in argument_delta_variants:
                 result.extend(select_argument_address(a, "r10d"))
+            cursor_reload = len(result)
             result += [f" mov {cursor_reg},{cursor}", f" mov DWORD PTR {return_slot},{imm(after)}"]
             if a in call_frame_bases or any(fn in frame_bases for fn in shared.get(a, (owner[a],))):
                 result.append(f" mov {base_slot},ebp")
@@ -6238,6 +6959,30 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                         result.append(f" mov ebp,[r14+{published_at}]")
                 # This is the same return address the guest stack now contains.
                 result.append(f" jmp {call_entry(i.call_target, stack_return)}")
+                if plain_direct_guard:
+                    # The guard holds the cursor in R13. The plain call body
+                    # leaves R13 intact until it starts writing the record.
+                    # Its MOV/LEA/JMP encodings are at most 11 bytes each. Up
+                    # to 11, plus MOV RCX,R10, fit the 127-byte JRCXZ range.
+                    instructions = [line for line in result[call_body:] if line.startswith(" ")]
+                    if len(instructions) <= 11 and all(
+                            line.startswith((" mov ", " lea ", " jmp ")) for line in instructions):
+                        del result[cursor_reload]
+                        if a in local_returns and not any(
+                                line.startswith(" ") for line in result[local_returns[a]:guard_start]):
+                            # This return just popped one record into R13. Land after
+                            # the capacity check and before the original guest push.
+                            # Independent entries still take the guard and jump over
+                            # the restore to log_ready, including after log growth.
+                            local_returns[a] = call_body - 1
+                            result.insert(call_body - 1, "")
+                        else:
+                            del result[call_guard_skip:call_body]
+                            result += [f"log_full_{a:08X}:", f" jmp grow_log_{a:08X}"]
+                if (recursive and a not in patched_calls and after in returns.get(i.call_target, ())
+                        and after not in quiet_destinations and after not in adjacent_returns
+                        and after not in after_trace and not (record_shortcut and after == _RECORD_SHORTCUT_SCAN)):
+                    pending_return = after, len(result)
             else:
                 # The guest target and return write are complete. Only the
                 # native selection needs comparisons, so preserve guest flags.
@@ -6279,25 +7024,39 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
             targets = computed[a]
             native_tails = computed_tails.get(a, ())
             if targets or native_tails:
-                result += [" pushfq", " pop r10"]
+                # R11D holds the guest target. Only comparisons follow until
+                # the chosen edge restores AX and the six arithmetic flags.
+                result += [" mov r10,rax", *_PACK_ARITHMETIC]
+                restore_computed = [*_UNPACK_ARITHMETIC, " mov rax,r10"]
                 miss = f"computed_tail_{a:08X}"
                 hit = lambda pc: f"computed_{a:08X}_{pc:08X}"
                 result.extend(_emit_address_lookup(sorted((*targets, *native_tails)), "r11d",
                                                    f"computed_ge_{a:08X}", hit, miss))
                 for pc in targets:
                     poll = polls.get((a, pc))
-                    result += [f"{hit(pc)}:", " push r10", " popfq",
+                    result += [f"{hit(pc)}:", *restore_computed,
                                f" jmp {f'poll_{poll}' if poll else loc(pc)}"]
                 for pc in native_tails:
                     result += [f"{hit(pc)}:", f" cmp DWORD PTR [r14+{runtime_link_at}],0",
-                               f" je {miss}", " push r10", " popfq", *tail_transfer(a, pc)]
-                result += [f"{miss}:", " push r10", " popfq"]
+                               f" je {miss}", *restore_computed, *tail_transfer(a, pc)]
+                result += [f"{miss}:", *restore_computed]
             result += [" mov [r14+48],r11d", f" mov DWORD PTR [r14+40],{imm(a)}",
                        publish_identity(a), f" mov DWORD PTR [r14+44],{_INDIRECT_TAIL_EXIT}", " jmp publish"]
         elif i.is_branch:
             poll = polls.get((a, i.jump_target))
             target = f"poll_{poll}" if poll else loc(i.jump_target)
-            if windows_cache and a == _WINDOWS_CACHE_BRANCH:
+            if a in sound_branches:
+                # Each unmatched row continues to the next call. Rejoin
+                # ordinary execution with all guest lanes on any other edge.
+                if poll or row.mnemonic not in ("je", "jne"):
+                    raise ValueError(f"Unexpected sound comparison at {a:#x}")
+                if row.mnemonic == "je":
+                    sound_escapes.add(i.jump_target)
+                    result.append(f" je sound_escape_{i.jump_target:08X}")
+                else:
+                    sound_escapes.add(after)
+                    result += [f" jne {target}", f" jmp sound_escape_{after:08X}"]
+            elif windows_cache and a == _WINDOWS_CACHE_BRANCH:
                 # The Windows C condition selects a path without publishing
                 # new guest flags. Restore them before either original edge.
                 result += [" js cache_mount_failed", " push r11", " popfq",
@@ -6331,7 +7090,7 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 result += [" mov r10d,0"]
                 if function in return_handlers or a in overlapping_rets:
                     scan, done = f"implicit_return_{a:08X}", f"implicit_return_ready_{a:08X}"
-                    result += [" pushfq", " pop r11", f" mov {cursor_reg},{cursor}",
+                    result += [*save_return_flags, f" mov {cursor_reg},{cursor}",
                                f"{scan}:", empty, f" jz {done}", retreat,
                                f" test DWORD PTR {return_slot},{imm(_TAIL_RETURN)}", f" jnz {scan}",
                                f" mov r10d,{return_slot}", f"{done}:"]
@@ -6341,18 +7100,30 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 result.append(publish_identity(a))
             if a in overlapping_rets:
                 if i.is_ret:
-                    result += [" pushfq", " pop r11"]
+                    result.extend(save_return_flags)
                 result.append(f" jmp return_from_shared_{a:08X}")
             elif function in return_handlers:
                 handler = "return_from_runtime_root" if function in shared_only else f"return_from_{function:08X}"
-                if i.is_ret and function not in quiet_returns:
-                    result += [" pushfq", " pop r11"]
+                if i.is_ret:
+                    if function not in quiet_returns:
+                        result.extend(save_return_flags)
+                    if recursive and function not in shared_targets and function not in alternate_returns:
+                        dispatch_sites[function] = len(result)
                 result.append(f" jmp {handler}")
             else:
                 assert function in roots
                 result.append(" jmp return_to_host")
         elif a in repeats:
+            # A byte tail after AND ECX,3 is empty when ZF is set. Only
+            # branch from the AND. Independent entries have their own flags.
+            byte_tail = (row.mnemonic == "rep movsb" and a - 3 in rows
+                         and rows[a - 3][0].bytes_hex == "83e103"
+                         and result[-2] == " and ecx, 3" and result[-1].startswith(f"{loc(a)}: ;"))
+            if byte_tail:
+                result.insert(-1, f" jz repeat_done_{a:08X}")
             result.extend(_repeat_lines(a, row.mnemonic, direction_at, mmio_base))
+            if byte_tail:
+                result.append(f"repeat_done_{a:08X}:")
         elif row.mnemonic in _REPEAT_COMPARE:
             result.extend(_repeat_compare_lines(a, row.mnemonic, direction_at))
         elif a in single_strings:
@@ -6375,8 +7146,8 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                        " pushfq", " pop r11", " mov r10d,eax",
                        " call native_queue_callback_complete", " push r11", " popfq"]
         elif a in apu_operations:
-            result.extend(_apu_lines(row, mark, apu_operations[a], apu_fp_pair, apu_fp_loop,
-                                     packed=a in packed_volume_sites))
+            result.extend(_apu_lines(row, mark, apu_operations[a], apu_pair, apu_loop,
+                                     packed=packed_volume_sites.get(a), defer_flags=a in apu_tail_flags))
         elif a in ports:
             result.extend(_port_lines(row, *ports[a]))
         elif a in control_sites:
@@ -6458,8 +7229,7 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 result.append(" " + setup)
             # DIV leaves arithmetic flags undefined. Preserve the project's
             # existing flags, including at the fault before any result write.
-            hardware_divide = [" pushfq", " pop r11", *mark(a), f" {row.mnemonic} {operand}",
-                               " push r11", " popfq"]
+            hardware_divide = [*divide_save, *mark(a), f" {row.mnemonic} {operand}", *divide_restore]
             result.extend(hardware_divide)
         elif high_byte := _high_byte_memory_operand(row):
             high, parent, position = high_byte
@@ -6491,7 +7261,7 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         elif row.mnemonic == "push":
             assert after in rows
             arg,=row.operands
-            setup, op, reads = _lower_operands(row)
+            setup, op, reads = _lower_operands(row, identity_ram=identity_ram, fold_displacement=True)
             assert arg.size == 4
             if reads:
                 assert arg.type == X86_OP_MEM
@@ -6547,6 +7317,12 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
             setup, op, reads = _lower_operands(
                 row, identity_ram=identity_ram, fold_displacement=fold_displacement)
             form = _x87_form(row)
+            if a in matrix_body:
+                if setup:
+                    raise ValueError(f"Rotation matrix address setup changed at {a:#x}")
+                if a == _ROTATION_INPUT:
+                    result.append(" lea r10,[r15+rbp]")
+                op = op.replace("[r15 + rbp", "[r10").replace("[r15 + rax", "[r11")
             if frame_pacing and a == _FRAME_INTERVAL_PC:
                 # The helper returns a float in XMM0. Keep the original guest
                 # metadata and use x87 for the stack write and its exceptions.
@@ -6576,9 +7352,10 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                     raise ValueError(f"Native pose needs an original stack address at {a:#x}")
                 result.extend(_pose_fp_lines(a, pose_fp[a], op, a in pose_environment_sites,
                                              ax_overwritten=pose_fp[a] == 2 and after in pose_status_reads,
+                                             status_test=a in pose_status_tests,
                                              hardware_pair=a in pose_hardware_sites,
                                              slot_sources=tuple(producers[pc] for pc in pose_slot_sources.get(a, ())),
-                                             capture_slot=a in capture_loads, reuse_slot=a in reuse_compares,
+                                             reuse_slot=a in reuse_compares,
                                              remember_slot=producers[a] if a in remember_compares else None))
             elif a in frame_motion:
                 result.extend(_frame_motion_lines(a, frame_motion[a], op))
@@ -6633,16 +7410,20 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 if len(result) == first_guest_instruction and not reads:
                     if row.mnemonic in flag_writes:
                         dead_arithmetic_flags.add(a)
-                    plain_fallthrough = row.mnemonic in flag_preserving_ops
+                    plain_fallthrough = row.mnemonic in flag_independent_ops
                 simple_lea = _simple_lea(row) if row.mnemonic == "lea" else None
                 result.append(f" {row.mnemonic} {op}".rstrip() if simple_lea is None else simple_lea)
+            if a in matrix_body and a in (_ROTATION_INPUT, _ROTATION_OUTPUT):
+                result.append(" lea r11,[r15+rax]")
             if a in word_captures:
                 # The only way to the candidate word is through this read.
                 # A scheduler back edge reenters at the read itself.
                 result.append(" mov r13d,eax")
             if a in leaf_restore_af:
-                result += [" pushfq", " pop r11", " and r11d,0FFFFFFEFh", " and r13d,010h", " or r11d,r13d",
-                           " push r11", " popfq"]
+                # The faultable operation has committed. Preserve its entire
+                # result even when it wrote only AL or a memory operand.
+                result += [" mov r11,rax", " lahf", " mov al,r13b", " and al,010h",
+                           *_MERGE_LOGICAL_AF, " mov rax,r11"]
             if a in frame_setups:
                 result.extend(publish_base)
             if a in mmx_tags:
@@ -6651,6 +7432,9 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
             # operand still observes the producer from the preceding prefix.
             if a in fp_identity and a not in remember_compares:
                 result.append(f" mov r8d,{imm(producers[a])}")
+            elif a in matrix_body and i.end_address == first_matrix_observer:
+                # The first deferred producer discards the caller's identity.
+                result.append(" mov r8d,0")
             if a in fp_addresses and a not in pose_fp:
                 argument = next(o for o in row.operands if o.type == X86_OP_MEM)
                 if setup:
@@ -6668,25 +7452,47 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                         address = ("r12d" if register == "esp" else register) if register else imm(displacement & 0xffffffff)
                         result.append(" mov r9d," + address)
         if a in private_flag_ends:
-            result += [" push r11", " popfq"]
+            # The pack changes only arithmetic flags. R11 still holds the
+            # full entry flags through the last faultable guest store.
+            result += _restore_arithmetic_flags("r11d", "r10")
         if a in tails and not i.is_branch:
             result.extend(transfer_lines(a))
         if a in post_instruction_branches:
             result.append(f" jmp {loc(post_instruction_branches[a])}")
-        emitted = result[first_guest_instruction:] if a in poll_compare_sources else []
-        if len(emitted) == 1 and emitted[0].startswith(" cmp "):
-            poll_compare_flags[poll_compare_sources[a]] = emitted[0]
-        if a in poll_compare_flags:
+        emitted = result[first_guest_instruction:] if a in poll_flag_sources else []
+        if len(emitted) == 1:
+            branch = poll_flag_sources[a]
+            if emitted[0].startswith(" cmp ") or emitted[0] in (" test dl, dl", " test ax, ax"):
+                poll_compare_flags[branch] = emitted[0]
+                if row.mnemonic == "cmp" and emitted[0] == " cmp " + _lower_operands(row)[1]:
+                    compare_sources[branch] = row
+                if branch == _MIX_POLL_BRANCH:
+                    mix_poll_start = first_guest_instruction
+            elif row.mnemonic == "dec" and emitted[0] == f" dec {row.op_str}":
+                poll_counters[branch] = "r" + row.op_str[1:]
+        if a in scan_ends and a != _SOUND_SCAN_EDGE[0]:
+            if any("r13" in line or line.startswith(" call ") for line in result[resource_body:]):
+                raise ValueError("Resource scan no longer preserves its window")
+        if a in poll_compare_flags or a in poll_counters:
             # An altered branch may add other flag producers before polling.
             label = polls.get((a, i.jump_target))
             if result[first_guest_instruction:] != [f" {row.mnemonic} poll_{label}"]:
-                del poll_compare_flags[a]
-        # This restore runs only on the loop exit after the original conditional
-        # jump, so the taken edge can still recompute its original CMP.
-        if apu_fp_loop and a == _APU_LOOP_BACKEDGE:
-            result += [" pushfq", " pop r11", " call native_restore_apu_loop_fp", " push r11", " popfq"]
+                poll_compare_flags.pop(a, None)
+                poll_counters.pop(a, None)
         if plain_fallthrough and len(result) == first_guest_instruction + 1:
             plain_fallthroughs[a] = after
+        if a == 0x2FCBE9 and 0x2FCBE2 not in all_pair_entries:
+            # The graphics table address uses only ESI and leaves flags intact.
+            # Keep the load before both operations and TEST next to JE. An
+            # independent entry at LEA must still use the incoming flags.
+            table_test = " test eax, eax"
+            table_address = [f"{loc(0x2FCBE2)}: ; lea esi, [esi*4 + 0x30c2d8]", " lea esi, [rsi*4 + 030c2d8h]"]
+            table_branch = [f"{loc(a)}: ; je 0x2fcbfc", f" je {loc(0x2FCBFC)}"]
+            if (result[-6:] == [f"{loc(0x2FCBE0)}: ; test eax, eax", table_test, *table_address, *table_branch]
+                    and 0x2FCBE2 not in post_instruction_branches.values()
+                    and not any(ins.jump_target == 0x2FCBE2 or ins.call_target == 0x2FCBE2
+                                for ins, _ in rows.values())):
+                result[-5:-2] = [*table_address, table_test]
         if hardware_divide and a in signed_divide_by_three:
             sign, load = signed_divide_by_three[a]
             _, move = rows[load]
@@ -6704,6 +7510,13 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                     move_line, *_signed_divide_by_three_lines(), f" jmp {join}"]
                 result.append(f"{join}:")
 
+        if (hardware_divide and row.operands[0].type == X86_OP_REG
+                and result[first_guest_instruction:] == hardware_divide
+                and not any(a in sites for sites in private_flag_windows.values())):
+            register_divides[a] = first_guest_instruction, len(result)
+
+    mix_target_overwrites = _MIX_POLL_TARGET in dead_arithmetic_flags
+    divides_with_live_context_flags = set()
     # A plain register-only prefix cannot observe the incoming arithmetic flags.
     # Follow actual assembly fallthrough, stopping before any extra emitted code.
     next_pc = None
@@ -6713,6 +7526,220 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
             dead_arithmetic_flags.add(pc)
         next_pc = pc
 
+    def return_target(pc):
+        return f"native_after_call_{pc:08X}" if pc in adjacent_returns else loc(pc)
+
+    def return_base(pc):
+        return [f" mov ebp,{base_slot}"] if pc in restore_bp_at else []
+
+    def return_lines(pc):
+        lines = [f"return_{pc:08X}:", f" mov {cursor},{cursor_reg}"]
+        if pc not in dead_arithmetic_flags or pc in after_trace or pc in adjacent_returns:
+            lines.extend(restore_return_flags)
+        else:
+            lines.append(" mov rax,r11")
+        if pc in quiet_destinations and pc in after_trace:
+            lines.append(f"return_flags_ready_{pc:08X}:")
+        lines.extend(return_base(pc))
+        if pc in after_trace:
+            lines.extend(trace_event(after_trace[pc]))
+        return lines
+
+    # The liveness pass decides which continuations need flags. Keep one
+    # slot per local return so the pending divide and poll edits stay valid.
+    for pc, offset in local_returns.items():
+        result[offset] = "\n".join(return_lines(pc))
+
+    # Only the general routers consume saved-flag return blocks. A shared
+    # destination can be reached from both kinds of return.
+    routed_returns = set(shared_returns)
+    direct_return_data = []
+
+    def return_dispatch(label, functions):
+        slot = f"DWORD PTR {return_slot}"
+        done = "return_to_host_with_flags" if roots & functions else "invalid_group_return"
+        dispatch = [f"{label}:", f" mov {cursor_reg},{cursor}", empty, f" jz {done}", retreat]
+        incoming = {pc for fn in functions for pc in incoming_tails[fn]}
+        for pc in sorted(incoming):
+            dispatch += [f" cmp {slot},{imm(pc | _TAIL_RETURN)}", f" je unwind_tail_{pc:08X}"]
+        continuations = {pc for fn in functions for pc in returns.get(fn, ())}
+        routed_returns.update(continuations)
+        patched = continuations & patched_returns.keys()
+        shared_runtime = bool(functions & shared_targets)
+        target = "dispatch_runtime_return" if shared_runtime else "invalid_group_return"
+        if continuations or shared_runtime:
+            mismatch = f"{label}_patched" if patched else "invalid_group_return"
+            dispatch += [f" cmp r10d,{slot}", f" jne {mismatch}"]
+        ordered = sorted(normal_return_targets(functions))
+        hot = _FREQUENT_RETURNS.get(next(iter(functions)), ()) if len(functions) == 1 else ()
+        if hot:
+            ordered[1:] = sorted(ordered[1:], key=lambda pc: pc not in hot)
+        if len(ordered) >= minimum_indexed_returns:
+            # Keep the first and profiled direct edges ahead of the exact index.
+            direct = 1 + sum(pc in hot for pc in ordered[1:])
+            for pc in ordered[:direct]:
+                dispatch += [f" cmp r10d,{imm(pc)}", f" je return_{pc:08X}"]
+            indexed = ordered[direct:]
+            lookup, data = _emit_native_pc_lookup({pc: f"return_{pc:08X}" for pc in indexed},
+                                                 f"{label}_index", "r10d", "r10", target,
+                                                 saved_at=dispatch_scratch, profiled=direct > 1)
+            dispatch.extend(lookup)
+            direct_return_data.extend(data)
+        else:
+            for pc in ordered:
+                dispatch += [f" cmp r10d,{imm(pc)}", f" je return_{pc:08X}"]
+            dispatch.append(f" jmp {target}")
+        if patched:
+            dispatch.append(f"{label}_patched:")
+            for pc in sorted(patched):
+                next_check = f"{label}_next_{pc:08X}"
+                dispatch += [f" cmp {slot},{imm(pc)}", f" jne {next_check}",
+                             f" cmp r10d,{imm(patched_returns[pc])}", f" je return_{pc:08X}",
+                             f"{next_check}:"]
+            dispatch.append(" jmp invalid_group_return")
+        return dispatch
+
+    def fixed_return_dispatch(function):
+        label = f"return_from_{function:08X}"
+        if function not in quiet_returns:
+            return return_dispatch(label, {function})
+        slot = f"DWORD PTR {return_slot}"
+        lines = []
+        destinations = quiet_returns[function]
+        invalid = f"{label}_invalid"
+        host = f"{label}_host" if function in roots else invalid
+        suffixes = [f"_{pc:08X}" for pc in destinations] if len(destinations) == 2 else [""]
+        # The record immediately before the first live slot has a zero
+        # PC. It cannot select a continuation, even for an empty journal.
+        if 0 in destinations:
+            raise ValueError("A direct return cannot target the empty call record")
+        lines += [f"{label}:", " mov r11,rcx", f" mov r13,{cursor}", retreat, f" mov ecx,{slot}"]
+        previous = 0
+        for destination, suffix in zip(destinations, suffixes):
+            # ECX contains the journal address less the preceding candidate.
+            # The count branches and LEA leave the guest's arithmetic flags intact.
+            lines += [f" lea ecx,[rcx-{imm(destination - previous)}]", f" jecxz {label}_journal{suffix}"]
+            previous = destination
+        if function in roots:
+            # A mismatching nonempty record must still fault. Only a root
+            # returning with the cursor at the beginning can leave the group.
+            lines += [f" mov rcx,[r14+{_LOG_BEGIN_AT}]", " not rcx",
+                      f" lea rcx,[r13+rcx+{_LOG_RECORD_BYTES + 1}]", f" jrcxz {host}"]
+        lines.append(f" jmp {invalid}")
+        for destination, suffix in zip(destinations, suffixes):
+            journal_match, guest_match = f"{label}_journal{suffix}", f"{label}_guest{suffix}"
+            lines += [f"{journal_match}:", f" lea ecx,[r10-{imm(destination)}]",
+                       f" jecxz {guest_match}", f" jmp {invalid}", f"{guest_match}:", " mov rcx,r11",
+                       f" mov {cursor},r13"]
+            # Trace sites have a single shared entry. Plain returns can link
+            # straight to the continuation with the arithmetic flags still live.
+            if destination in after_trace:
+                lines.append(f" jmp return_flags_ready_{destination:08X}")
+            else:
+                lines.extend(return_base(destination))
+                lines.append(f" jmp {return_target(destination)}")
+        lines += [f"{invalid}:", " mov rcx,r11", *save_return_flags, " jmp invalid_group_return"]
+        if function in roots:
+            lines += [f"{host}:", " mov rcx,r11", " jmp return_to_host"]
+        return lines
+
+    # The last ordinary RET falls through to the shared checks. Earlier RETs
+    # keep their jumps to the same label. Replace only the jump slot so
+    # divide and poll edits retain their original indices.
+    local_dispatches = set()
+    for fn, index in dispatch_sites.items():
+        sites = returns.get(fn, ())
+        if (sites and len(sites) < minimum_indexed_returns
+                and not incoming_tails[fn] and not patched_returns.keys() & sites):
+            label = f"return_from_{fn:08X}"
+            assert result[index] == f" jmp {label}"
+            result[index] = "\n".join(fixed_return_dispatch(fn))
+            local_dispatches.add(fn)
+
+    # Register DIV/IDIV can fault only before writing their results.
+    # If the next straight-line code replaces every arithmetic flag, the
+    # Windows trap context is the only observer of the pre-divide flags.
+    for pc, (start, end) in register_divides.items():
+        after = rows[pc][0].end_address
+        if (after not in dead_arithmetic_flags or end >= len(result)
+                or not result[end].startswith(f"{loc(after)}: ;")):
+            continue
+        # Keep indices stable for the poll-store rewrite below.
+        result[start:start + len(divide_save)] = [""] * len(divide_save)
+        result[end - len(divide_restore):end] = [""] * len(divide_restore)
+        divides_with_live_context_flags.add(pc)
+
+    # Resolve the recorded line indices before the mix poll inserts lines.
+    # Only the ordinary Win64 import return can leave EAX unrestored.
+    # Check the first actual instruction at the selected label. A memory
+    # access, poll or hook may expose even an immediately overwritten EAX.
+    dead_import_eax = set()
+    for pc, start in import_heads.items():
+        if pc not in plain_fallthroughs:
+            continue
+        row = rows[pc][1]
+        if result[start] == " xor eax, eax":
+            dead_import_eax.add(pc)
+        elif (row.mnemonic == "mov" and result[start].startswith(" mov eax,")
+              and (row.operands[1].type == X86_OP_IMM
+                   or row.operands[1].type == X86_OP_REG and row.operands[1].reg != row.operands[0].reg)):
+            dead_import_eax.add(pc)
+    if dead_import_eax:
+        if import_targets != import_landings.keys() or len(import_landings) != len(kernel_returns):
+            raise ValueError("Missing resident import return")
+        for pc, (offset, landing) in import_landings.items():
+            if pc in dead_import_eax:
+                continue
+            entry = entry_labels[pc]
+            if result[offset] != f" lea r11,{entry}":
+                raise ValueError(f"Unexpected import target at {pc:#x}")
+            # All other entries use the original label and full register loads.
+            name = f"import_eax_{pc:08X}"
+            result[offset] = f" lea r11,{name}"
+            result[landing:landing+3] = [f"{name}:", " mov eax,[r10]", f" jmp {entry}"]
+
+    mix_poll_store = False
+    mix_poll_edge = (_MIX_POLL_BRANCH, _MIX_POLL_TARGET)
+    if (mix_poll_start is not None and _MIX_POLL_BRANCH in poll_compare_flags
+            and _MIX_POLL_BRANCH not in poll_masks and not mix_target_overwrites):
+        store, branch = (rows[pc][1] for pc in (_MIX_POLL_STORE, _MIX_POLL_BRANCH))
+        entry = "native_mix_poll_branch"
+        original = [
+            " cmp esi, 8", f"{loc(_MIX_POLL_STORE)}: ; {store.mnemonic} {store.op_str}",
+            *mark(_MIX_POLL_STORE), " mov dword ptr [r15 + rbp - 4], esi",
+            f"{loc(_MIX_POLL_BRANCH)}: ; {branch.mnemonic} {branch.op_str}",
+            f" jb poll_{polls[mix_poll_edge]}",
+        ]
+        if result[mix_poll_start:mix_poll_start + len(original)] == original:
+            result[mix_poll_start:mix_poll_start + len(original)] = [
+                " xor r11d,r11d", *original[:-1], f"PUBLIC {entry}", f"{entry} LABEL BYTE", original[-1],
+            ]
+            # MOV and JB preserve flags. Record them on these independent
+            # entries before either instruction runs, including each retry.
+            for pc in (_MIX_POLL_STORE, _MIX_POLL_BRANCH):
+                cold = f"mix_poll_entry_{pc:08X}"
+                if pc in entries:
+                    key = f" DD {imm(pc)},"
+                    slot = entry_data.index(f"{key}{loc(pc)}-guest_entry_table")
+                    entry_data[slot] = f"{key}{cold}-guest_entry_table"
+                result += [f"PUBLIC {cold}", f"{cold} LABEL BYTE", " pushfq",
+                           " mov BYTE PTR [rsp+7],80h", " pop r11", f" jmp {loc(pc)}"]
+            mix_poll_store = True
+    if not mix_poll_store:
+        poll_compare_flags.pop(_MIX_POLL_BRANCH, None)
+
+    for pc, label in scan_entries.items():
+        result += [f"{label}:", bind_window, f" jmp {loc(pc)}"]
+
+    # A direct x87 continuation bypasses both pointer loads. Build the
+    # host addresses only on that cold entry, then use the same guest PC.
+    for pc in sorted(matrix_resumes):
+        label = _fp_resume_label(pc)
+        result += [f"PUBLIC {label}", f"{label} LABEL BYTE", " lea r10,[r15+rbp]",
+                   " lea r11,[r15+rax]"]
+        if pc in matrix_observers:
+            result.append(f" mov r8d,{imm(pc)}")
+        result.append(f" jmp {loc(pc)}")
     for pc in sorted(fp_resume_pcs & increment_reuses.keys()):
         # An x87 handler can resume directly at the MOV. That entry reads
         # the guest frame because it has not executed the adjacent INC.
@@ -6837,13 +7864,18 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
     stage, scan_offsets = _scan_abi()
     for (origin, target), label in sorted(polls.items()):
         result.extend(_poll_lines(origin, target, label, publish_identity, stage, scan_offsets,
-                                  poll_masks.get(origin), flags_dead=target in dead_arithmetic_flags,
-                                  flags_compare=poll_compare_flags.get(origin),
-                                  apu_loop=apu_fp_loop and origin == _APU_LOOP_BACKEDGE))
+                                  poll_masks.get(origin), resource_scan=(origin, target) in scans,
+                                  waiter_clock=waiter_clock, flags_dead=target in dead_arithmetic_flags,
+                                  register_compares=register_compares, compare_source=compare_sources.get(origin),
+                                  flags_compare=poll_compare_flags.get(origin), counter_reg=poll_counters.get(origin),
+                                  resume_after=rows[origin][0].end_address if origin in poll_resumes else None,
+                                  mix_poll_store=mix_poll_store and (origin, target) == mix_poll_edge))
     for pc in sorted(divides):
         label = f"native_divide_exit_{pc:08X}"
-        result += [f"PUBLIC {label}", f"{label} LABEL BYTE", " push r11", " popfq",
-                   f" mov DWORD PTR [r14+40],{imm(pc)}", publish_identity(pc),
+        result += [f"PUBLIC {label}", f"{label} LABEL BYTE"]
+        if pc not in divides_with_live_context_flags:
+            result += [" push r11", " popfq"]
+        result += [f" mov DWORD PTR [r14+40],{imm(pc)}", publish_identity(pc),
                    f" mov DWORD PTR [r14+44],{_DIVIDE_EXIT}", " jmp publish"]
     for a, name in retry_labels.items():
         result += [f"PUBLIC {name}", f"{name} LABEL BYTE",
@@ -6859,9 +7891,6 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         f" mov r13w,[rsp+{_RETRY_PATCH_AT + 4}]", f" mov [rsp+{_RETRY_ENV_AT + 18}],r13w",
         f" mov r13d,[rsp+{_RETRY_PATCH_AT + 8}]", f" mov [rsp+{_RETRY_ENV_AT + 20}],r13d",
         f" fldenv [rsp+{_RETRY_ENV_AT}]",
-        *([" pushfq", " bt r8,63", " jnc native_retry_apu_ready", " mov r8d,r8d",
-           f" lea r13,[rsp+{apu_image_at + 8}]", *_save_apu_pair_fp("r13"), " frstor [r13]",
-           "native_retry_apu_ready:", " popfq"] if apu_fp_pair else ()),
         f" mov r13,[rsp+{_RETRY_SCRATCH_AT}]",
         f" jmp QWORD PTR [rsp+{_RETRY_PATCH_AT + 16}]",
     ]
@@ -6869,79 +7898,10 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
     # match both the live journal and a continuation owned by its callee.
     result += ["return_to_host:", " mov [r14+40],r10d", " jmp publish"]
     if roots & return_handlers or any(roots & group for group in overlapping_rets.values()):
-        result += ["return_to_host_with_flags:", " push r11", " popfq", " jmp return_to_host"]
+        result += ["return_to_host_with_flags:", *restore_return_flags, " jmp return_to_host"]
     slot = f"DWORD PTR {return_slot}"
-    direct_return_data = []
-
-    def return_dispatch(label, functions):
-        done = "return_to_host_with_flags" if roots & functions else "invalid_group_return"
-        dispatch = [f"{label}:", f" mov {cursor_reg},{cursor}", empty, f" jz {done}", retreat]
-        incoming = {pc for fn in functions for pc in incoming_tails[fn]}
-        for pc in sorted(incoming):
-            dispatch += [f" cmp {slot},{imm(pc | _TAIL_RETURN)}", f" je unwind_tail_{pc:08X}"]
-        continuations = {pc for fn in functions for pc in returns.get(fn, ())}
-        patched = continuations & patched_returns.keys()
-        shared_runtime = bool(functions & shared_targets)
-        target = "dispatch_runtime_return" if shared_runtime else "invalid_group_return"
-        if continuations or shared_runtime:
-            mismatch = f"{label}_patched" if patched else "invalid_group_return"
-            dispatch += [f" cmp r10d,{slot}", f" jne {mismatch}"]
-        ordered = sorted(normal_return_targets(functions))
-        if functions == {0x239CF5}:
-            # The material parser returns here from two hot call sites in the
-            # street replay. Keep the first comparison and the existing checks.
-            hot = (0x1A7165, 0x1A71C1)
-            ordered[1:] = sorted(ordered[1:], key=lambda pc: pc not in hot)
-        if len(ordered) >= minimum_indexed_returns:
-            # Keep the shortest existing path and index the rest with this
-            # callee's own keys after checking the original guest stack word.
-            first, *indexed = ordered
-            dispatch += [f" cmp r10d,{imm(first)}", f" je return_{first:08X}"]
-            lookup, data = _emit_native_pc_lookup({pc: f"return_{pc:08X}" for pc in indexed},
-                                                 f"{label}_index", "r10d", "r10", target,
-                                                 saved_at=dispatch_scratch)
-            dispatch.extend(lookup)
-            direct_return_data.extend(data)
-        else:
-            for pc in ordered:
-                dispatch += [f" cmp r10d,{imm(pc)}", f" je return_{pc:08X}"]
-            dispatch.append(f" jmp {target}")
-        if patched:
-            dispatch.append(f"{label}_patched:")
-            for pc in sorted(patched):
-                next_check = f"{label}_next_{pc:08X}"
-                dispatch += [f" cmp {slot},{imm(pc)}", f" jne {next_check}",
-                             f" cmp r10d,{imm(patched_returns[pc])}", f" je return_{pc:08X}",
-                             f"{next_check}:"]
-            dispatch.append(" jmp invalid_group_return")
-        return dispatch
-
-    for function in sorted(fixed_handlers):
-        label = f"return_from_{function:08X}"
-        if function not in quiet_returns:
-            result.extend(return_dispatch(label, {function}))
-            continue
-        destinations = quiet_returns[function]
-        invalid = f"{label}_invalid"
-        host = f"{label}_host" if function in roots else invalid
-        suffixes = [f"_{pc:08X}" for pc in destinations] if len(destinations) == 2 else [""]
-        result += [f"{label}:", " mov r11,rcx", f" mov r13,{cursor}", f" mov rcx,[r14+{_LOG_BEGIN_AT}]",
-                   " not rcx", " lea rcx,[r13+rcx+1]", f" jrcxz {host}", retreat, f" mov ecx,{slot}"]
-        previous = 0
-        for destination, suffix in zip(destinations, suffixes):
-            # ECX contains the journal address less the preceding candidate.
-            # The count branches and LEA leave the guest's arithmetic flags intact.
-            result += [f" lea ecx,[rcx-{imm(destination - previous)}]", f" jecxz {label}_journal{suffix}"]
-            previous = destination
-        result.append(f" jmp {invalid}")
-        for destination, suffix in zip(destinations, suffixes):
-            journal_match, guest_match = f"{label}_journal{suffix}", f"{label}_guest{suffix}"
-            result += [f"{journal_match}:", f" lea ecx,[r10-{imm(destination)}]",
-                       f" jecxz {guest_match}", f" jmp {invalid}", f"{guest_match}:", " mov rcx,r11",
-                       f" mov {cursor},r13", f" jmp return_flags_ready_{destination:08X}"]
-        result += [f"{invalid}:", " mov rcx,r11", " pushfq", " pop r11", " jmp invalid_group_return"]
-        if function in roots:
-            result += [f"{host}:", " mov rcx,r11", " jmp return_to_host"]
+    for function in sorted(fixed_handlers - local_dispatches):
+        result.extend(fixed_return_dispatch(function))
     for pc, functions in sorted(overlapping_rets.items()):
         result.extend(return_dispatch(f"return_from_shared_{pc:08X}", functions))
     if shared_only:
@@ -6956,7 +7916,7 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         result += ["dispatch_runtime_return:", *return_lookup]
     if return_handlers or overlapping_rets:
         result += ["invalid_group_return:", " mov [r14+40],r10d", " mov DWORD PTR [r14+44],2",
-                   " push r11", " popfq", " jmp publish"]
+                   *restore_return_flags, " jmp publish"]
     for pc, callers in sorted(tail_owners.items()):
         result += [f"unwind_tail_{pc:08X}:", f" mov {cursor},{cursor_reg}"]
         rebinds = computed_rebinds.get(pc, ())
@@ -6972,18 +7932,11 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
             result.append(f" jmp return_from_{next(iter(callers)):08X}")
         else:
             result.extend(return_dispatch(f"return_from_tail_{pc:08X}", callers))
-    for pc in sorted(shared_returns | {pc for continuations in returns.values() for pc in continuations}):
-        result += [f"return_{pc:08X}:", f" mov {cursor},{cursor_reg}"]
-        if pc not in dead_arithmetic_flags or pc in after_trace or pc in adjacent_returns:
-            result.extend(_restore_arithmetic_flags("r11d"))
-        if pc in quiet_destinations:
-            result.append(f"return_flags_ready_{pc:08X}:")
-        if pc in restore_bp_at:
-            result.append(f" mov ebp,{base_slot}")
-        if pc in after_trace:
-            result.extend(trace_event(after_trace[pc]))
-        target = f"native_after_call_{pc:08X}" if pc in adjacent_returns else loc(pc)
-        result.append(f" jmp {target}")
+    for pc in sorted(routed_returns | (quiet_destinations & after_trace.keys())):
+        if pc in local_returns:
+            continue
+        result.extend(return_lines(pc))
+        result.append(f" jmp {return_target(pc)}")
     for pc in sorted(adjacent_returns):
         label = f"native_after_call_{pc:08X}"
         # RET just freed a journal slot. The adjacent tail reuses it without
@@ -7002,34 +7955,121 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                    " db " + ",".join(imm(byte) for byte in rows[_SCALED_STORE_PC][1].bytes)]
     _elide_jumps_to_next_label(result)
     if polls:
-        # Keep the original flag restore and fall into the normal publication path.
+        # Only the low 32 bits are published, discarding the poll marker in bit 63.
         result += ["publish_poll_exit:", " mov DWORD PTR [r14+44],1",
-                   f" btr r11,{_POLL_FULL_FLAGS_BIT}", " push r11", " popfq"]
+                   " push r11", " jmp publish_stacked_flags"]
+    def publish_registers(*, integer_sound=False):
+        # On the fingerprinted CMP/POP/Jcc/PUSH/CALL path only POP ECX and
+        # the stack operations change GPRs. A fault clears the parked state
+        # before retry, so handler edits go through full publication.
+        stores = [" mov r10,[r14]"]
+        for reg, offset in _GPR_REGISTERS:
+            if not integer_sound or reg in ("ecx", "r12d"):
+                stores.append(f" mov [r10+{offset}],{reg}")
+        if integer_sound:
+            # RDX carries the arithmetic flags directly to the existing service.
+            return [*stores, " pop rdx"]
+        if kernel_returns:
+            return [*stores, " mov [r14+36],ebp", " pop r10", " mov [r14+28],r10d"]
+        return [*stores, " mov [r14+36],ebp", " pop rax", " mov [r14+28],eax"]
+
+    if sound_returns:
+        # Only the uncommon branch out of the integer region needs the
+        # saved guest lanes. Preserve the guest comparison across the test.
+        for escape in sorted(sound_escapes):
+            result += [f"sound_escape_{escape:08X}:", f" lea r13,{loc(escape)}", " jmp sound_load_sse"]
+        result += ["sound_load_sse:", " pushfq", f" cmp DWORD PTR [r14+44],{_SOUND_SSE_IN_FRAME}",
+                   " jne sound_live_sse",
+                   # Restore the two words overlaid by Win64 home space only
+                   # as we leave the integer chain. PUSHFQ is still on the stack.
+                   f" mov r10,[rsp+{_HOST_X87_SOURCE_AT + 8}]",
+                   *_resident_control_words("r10", "r10w", 8),
+                   # The host SSE environment is still live here. R11 saves
+                   # the comparison across the call with RSP aligned.
+                   *([" pop r11", " call native_sound_rebind", f" mov [r14+{_POLL_WINDOW_AT}],r10",
+                      " push r11"] if polls else []),
+                   " mov DWORD PTR [r14+44],0",
+                   *_transfer_native_sse(f"r14+{_FP_IMAGE_AT}", "ld"),
+                   "sound_live_sse:", " popfq", " jmp r13"]
+        # Only the last continuation or an observed service needs a new
+        # window here. Rebind before touching the Win64 home space again.
+        final_return = rows[max(sound_returns)][0].end_address
+        # The resident x87 and the parked guest SSE image are both unchanged.
+        result += ["publish_integer_sound:", f" mov DWORD PTR [r14+44],{_SERVICE_EXIT}",
+                   *publish_registers(integer_sound=True), f" cmp DWORD PTR [r14+{fp_resume_at + 56}],0",
+                   " je sound_service_exit",
+                   " mov QWORD PTR [r14+56],0", " mov rcx,r14", " call smt9_native_continue_sound",
+                   " mov r15,rax", " mov [r14+56],rsp", " mov DWORD PTR [r14+44],0",
+                   # The integer path left nonvolatile host lanes in place.
+                   # A parked continuation uses neither control word. The
+                   # side exit or fault handler captures them before installing
+                   # guest SSE. An observer flush still needs a fresh image.
+                   f" cmp DWORD PTR [r14+40],{imm(final_return)}", " je sound_bind",
+                   f" mov r10,[rsp+{_HOST_X87_SOURCE_AT}]", *resident[4]("r10", "sound_bind", parked=True),
+                   " jmp enter_sound_cmp",
+                   "sound_bind:",
+                   *([" call smt9_scan_rebind_thread_window", f" mov [r14+{_POLL_WINDOW_AT}],rax"]
+                     if polls else []),
+                   f" mov r10,[rsp+{_HOST_X87_SOURCE_AT}]", *resident[4]("r10"), " jmp enter_guest",
+                   # Only a full dispatcher exit needs the saved service descriptor and flags.
+                   "sound_service_exit:", " mov [r14+40],r8d", " mov [r14+28],edx", " jmp leave_host"]
+    if kernel_returns:
+        result.insert(0, "EXTERN smt9_native_continue_import:PROC")
+        # This path is reached only after the resident exit accepted the
+        # masked x87 state. R13 keeps the static return across Win64. The
+        # original stack remains in place, with no active guest during C.
+        # Windows preserves XMM6 and above. Restore them on group exit.
+        result += ["continue_import:", " mov QWORD PTR [r14+56],0",
+                   *_restore_group_host_flags("import_host_ready", "r10", published=True),
+                   " mov r13,r11", " mov rcx,r14", " call smt9_native_continue_import",
+                   " mov r15,rax", " mov [r14+56],rsp", " mov DWORD PTR [r14+44],0",
+                   f" mov r10,[r14+{fp_resume_at + 48}]",
+                   # The integer run retains Windows MXCSR. Rebuild the two
+                   # words overlaid by Win64 home space at the next SSE load.
+                   *resident[4]("r10", "import_reset_host", parked=True), f" mov [rsp+{_HOST_X87_SOURCE_AT}],r10",
+                   # The Win64 call preserves XMM6 and XMM7. Keep the volatile
+                   # lanes and MXCSR in the frame across native integer runs.
+                   f" mov DWORD PTR {parked},1",
+                   *([*_ENTER_FP_IDENTITY, *enter_registers(import_return=True)] if dead_import_eax
+                     else [" jmp enter_fp_identity"]),
+                   # Use the group stack even when a poll helper calls us.
+                   # RAX and RCX have already been saved by the caller.
+                   "load_import_sse::", " mov rax,[r14+56]",
+                   f" mov rcx,[rax+{_HOST_X87_SOURCE_AT}]",
+                   *_resident_control_words("rcx", "cx", base="rax"),
+                   f" mov DWORD PTR {parked},0",
+                   *_transfer_native_sse(f"r14+{_FP_IMAGE_AT}", "ld", 6), " ret",
+                   # A full save after observation must capture the original
+                   # nonvolatile host lanes, not the import's working values.
+                   "import_reset_host:", f" mov DWORD PTR {parked},0", *_transfer_native_sse("rsp", "ld", _HOST_XMM_FIRST, first=6),
+                   " jmp save_host_fp"]
     result += ["PUBLIC native_x87_exception_exit", "native_x87_exception_exit LABEL BYTE",
-               # Register publication uses no stack operands. Service
-               # exits can carry their saved flags directly to the same pop.
+               # Register publication uses no stack operands. Exits that
+               # already saved the flags can carry them directly to the pop.
                "publish:", " pushfq",
-               "publish_stacked_flags:", " mov r10,[r14]", *(f" mov [r10+{offset}],{reg}" for reg, offset in _GPR_REGISTERS),
-               " mov [r14+36],ebp",
-               " pop rax", " mov [r14+28],eax",
+               "publish_stacked_flags:", *publish_registers(),
                *(resident[2] if resident_calls else [
                    f" test DWORD PTR [r14+{_FEATURES_AT}],{_FEATURE_FP}", " jz leave_host",
                    f" mov [r14+{_RESULT_FP_ADDRESS_AT}],r9", " fxsave [r14+64]",
                    "restore_host:", f" test DWORD PTR [r14+{_FEATURES_AT}],{_FEATURE_FP}", " jz leave_host",
                    " fxrstor [rsp]"]),
                "leave_host:", " mov QWORD PTR [r14+56],0",
-               " mov r13,[rsp+512]", " push r13", " popfq",
+               *_restore_group_host_flags("restore_host_stack"),
                *xmm8_restore, f" add rsp,{frame_bytes}", *(f" pop {r}" for r in reversed(host_saved)),
                " ret", "native_group_code_end LABEL BYTE", *entry_data, *runtime_data,
                *runtime_service_data, *runtime_return_data, *direct_return_data, "native_run_group ENDP"]
     if resident_calls:
         result.extend(resident[3])
-    device_thunk = partial(_device_thunk, deferred_host_fp=bool(resident_calls))
+    device_thunk = partial(_device_thunk, deferred_host_fp=bool(resident_calls),
+                           parked_import=parked if kernel_returns else None)
     if callback_notification:
         result.extend(device_thunk("native_queue_callback_complete", "smt9_queue_callback_complete",
                                     [" mov ecx,r10d"], integer_fp_call=True))
     if polls:
-        result.extend(_waiter_thunk(fp_resume_at + 16, mark_host_calls=apu_fp_loop))
+        if sound_returns:
+            result.extend(device_thunk("native_sound_rebind", "smt9_scan_rebind_thread_window", [],
+                                        return_register="rax", switch_fp=False))
+        result.extend(_waiter_thunk(waiter_clock, device_thunk))
         result.extend(device_thunk("native_scan_apc_eligible", "smt9_scan_apc_eligible",
                                     [" mov ecx,r13d"], return_register="eax",
                                     guest_sse_only=True, fp_optional=True))
@@ -7042,31 +8082,29 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                                         [" mov ecx,r10d"], return_register="eax"))
             result.extend(device_thunk(f"native_nv2a_write{width}", f"nv2a_guest_write{width}",
                                         [" mov ecx,r10d", " mov edx,r13d"]))
-    if _APU_VP_FIFO_FREE in apu_reads:
-        # The device's PIO_FREE value is constant. Only validation or the
-        # existing trace observer needs to enter C and switch FP environments.
-        result += ["native_apu_read_fifo_free PROC", " cmp QWORD PTR [g_apu_state],0",
-                   " je native_apu_read", " cmp BYTE PTR [g_dbg],0", " jne native_apu_read",
-                   " mov r10d,DWORD PTR [mcpx_apu_vp_free_bytes]", " ret",
-                   "native_apu_read_fifo_free ENDP"]
+        if 32 in nv2a_widths:
+            # The original PFB store is integer-only and does not alter x87.
+            result.extend(device_thunk("native_nv2a_pfb_wbc_write", "pfb_write",
+                                        [" mov rcx,[g_nv2a]", " mov edx,DWORD PTR [nv2a_pfb_wbc_read+8]",
+                                         " mov r8d,r13d", " mov r9d,4"],
+                                        guest_sse_only=True, fp_optional=True))
+            result.extend(device_thunk("native_nv2a_user_put", "nv2a_user_put_worker",
+                                        [" mov ecx,r13d"], return_register="eax",
+                                        guest_sse_only=True, fp_optional=True))
+            result.extend(device_thunk("native_nv2a_user_get", "user_read",
+                                        [" mov rcx,[g_nv2a]", " mov edx,DWORD PTR [nv2a_user_dma_get+4]",
+                                         " mov r8d,4"], return_register="eax",
+                                        guest_sse_only=True, fp_optional=True))
     if apu_reads:
         result.extend(device_thunk("native_apu_read", "apu_read_adapter",
                                     [" mov rcx,[g_apu_state]", " mov edx,r10d", " mov r8d,4"],
                                     return_register="eax", preserve_x87_env=True))
     if apu_pairs:
-        apu_arguments = [" mov rcx,[g_apu_state]", " mov rdx,r10", " mov r8d,r13d"]
+        apu_arguments = [" mov rcx,[g_apu_state]", " mov rdx,r10"]
         result.extend(device_thunk("native_apu_write_batch", "apu_write_generated_vp_sequence",
-                                    apu_arguments, integer_fp_call=True))
-        if apu_fp_pair:
-            for name, use_image in (("native_apu_record_batch", False), ("native_apu_reuse_batch", True)):
-                result.extend(device_thunk(name, "apu_write_generated_volume_values", apu_arguments,
-                                            integer_fp_call=True, apu_image_delta=apu_image_at - _HOST_STACK_BYTES,
-                                            reuse_apu_image=use_image, defer_apu_restore=not use_image))
-        if apu_fp_loop:
-            result.extend(device_thunk("native_apu_loop_batch", "apu_write_generated_volume_values", apu_arguments,
-                                        integer_fp_call=True, apu_image_delta=apu_image_at - _HOST_STACK_BYTES,
-                                        select_apu_loop_image=True, defer_apu_restore=True))
-            result.extend(_apu_loop_restore_thunk(apu_image_at))
+                                    [*apu_arguments, " mov r8d,r13d"], integer_fp_call=True))
+        if apu_pair:
+            result.extend(_apu_volume_thunks(device_thunk, apu_arguments, apu_loop))
     if movie_close:
         result.extend(device_thunk("native_movie_close", "smt9_movie_close", [" mov ecx,r10d"]))
     if window_transition:
@@ -7110,7 +8148,7 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
                 [" mov rcx,r10", *argument_registers], stack_argument_bytes=16,
                 integer_selector=("smt9_select_original_ui_quad", [" mov ecx,r12d"])))
     if pose_fp:
-        result.extend(_pose_load_thunks())
+        result.extend(_pose_load_thunks(device_thunk))
         result.extend(device_thunk("native_guest_pose_fp", "smt9_native_pose_compare",
                                     [" mov edx,r13d"], return_register="eax",
                                     guest_sse_only=True, capture_x87_top=True))
@@ -7130,12 +8168,14 @@ def emit_lines(roots, rows, owner, polls, returns, retry_labels, fp_identity, fp
         result.extend(device_thunk("native_stage_runtime_fp", "smt9_native_stage_group_fp",
                                     [" mov rcx,r14"], switch_fp=False))
     result += ["END", ""]
-    return result
+    return result, divides_with_live_context_flags, mix_poll_store, set(apu_tail_flags.values()), register_compares
 
 def _fault_table(accesses, past, fp_sites, producers, max_depth, divides, repeats,
                  fp_deliveries, fp_resumes, trace, recursive=False, private_flags=(), patched_instructions=None,
                  deferred_environments=(), compare_flags=(), host_sse=None, hardware_pose=(),
-                 apu_pair=(), apu_image_at=0):
+                 divides_with_live_context_flags=(), *, mix_poll_store=False,
+                 apu_tail_flags=(), resource_reads=(), deferred_mmx=(), address_identities=frozenset(),
+                 matrix_body=(), matrix_observers=(), matrix_operands=None, register_compares=()):
     host_sse = host_sse or {}
     # Index zero means the frame's FP state at entry or after rescheduling.
     rows, histories, owners = [], [], []
@@ -7146,16 +8186,13 @@ def _fault_table(accesses, past, fp_sites, producers, max_depth, divides, repeat
             history_offsets[history] = len(histories)
             histories.extend(sorted(producers[previous] for previous in history))
         divide_exit = f"native_divide_exit_{pc:08X}" if pc in divides else "0"
-        state_flags = _FAULT_SAVED_FLAGS if (pc in divides or pc in repeats or pc in private_flags
+        saved_flags = pc in divides and pc not in divides_with_live_context_flags
+        state_flags = _FAULT_SAVED_FLAGS if (saved_flags or pc in repeats or pc in private_flags
                                             or label.startswith("native_record_shortcut_")) else 0
+        if pc in resource_reads and label == f"native_access_{pc:08X}":
+            state_flags |= _FAULT_RESOURCE_SCAN
         if label.startswith("native_sched_"):
             state_flags |= _FAULT_SAVED_FLAGS | _FAULT_POLL_FLAGS
-        if pc in apu_pair and label == f"native_access_{pc:08X}":
-            state_flags |= _FAULT_APU_PAIR
-            state_flags |= _FAULT_APU_DEFERRED_FP
-        if (pc == _APU_LOOP_BACKEDGE and _APU_LOOP_ENTRY in apu_pair
-                and label.startswith("native_sched_")):
-            state_flags |= _FAULT_APU_PAIR | _FAULT_APU_DEFERRED_FP
         compares = pc in compare_flags and label in (f"native_access_{pc:08X}", f"native_compare_right_{pc:08X}")
         if compares:
             state_flags = _FAULT_COMPARE_FLAGS
@@ -7176,6 +8213,17 @@ def _fault_table(accesses, past, fp_sites, producers, max_depth, divides, repeat
         elif label.startswith(("native_string_store_", "native_frame_increment_write_",
                                "native_lzs_control_write_", "native_pop_store_")):
             retry = f"native_access_{pc:08X}"
+        if pc in apu_tail_flags and label == f"native_access_{pc:08X}":
+            state_flags |= _FAULT_SAVED_FLAGS | _FAULT_APU_TAIL_FLAGS
+        if mix_poll_store and label == f"native_access_{_MIX_POLL_STORE:08X}":
+            state_flags |= _FAULT_MIX_POLL_STORE
+            retry = f"mix_poll_entry_{pc:08X}"
+        if pc in matrix_body and label.startswith("native_access_"):
+            state_flags |= _FAULT_MATRIX_BASES
+        if pc in matrix_observers:
+            state_flags |= _FAULT_MATRIX_RESUME
+        if len(history) == 2 and 0 in history and not history.isdisjoint(address_identities):
+            state_flags |= _FAULT_FP_FROM_ADDRESS
         delivery = tuple(sorted(fp_deliveries.get(label, ())))
         first_owner = 0
         if delivery:
@@ -7194,32 +8242,60 @@ def _fault_table(accesses, past, fp_sites, producers, max_depth, divides, repeat
     resume_rows = "".join(f"  {{0x{fn:x}u, 0x{pc:x}u, {_fp_resume_label(pc)}}},\n" for fn, pc in fp_resumes)
     direction_at = _LOG_DIRECTION_AT if recursive else _CALL_RETURNS_AT + 12 * max_depth
     bp_at = direction_at + 4 if recursive else _CALL_RETURNS_AT + 16 * max_depth + 4
+    poll_compares = dict(_DEFERRED_POLL_COMPARES)
+    poll_compares.update(register_compares)
+    if mix_poll_store:
+        poll_compares[_MIX_POLL_BRANCH, _MIX_POLL_TARGET] = ("si", 8)
+        declarations += "extern unsigned char native_mix_poll_branch[];\n"
+        for pc in (_MIX_POLL_STORE, _MIX_POLL_BRANCH):
+            declarations += f"extern unsigned char mix_poll_entry_{pc:08X}[];\n"
     poll_compare_cases = "".join(
         f" \\\n  entry(0x{origin:x}u, {left}, "
         f"{'regs.' + right if isinstance(right, str) else f'0x{right:x}u'})"
-        for (origin, _), (left, right) in _DEFERRED_POLL_COMPARES.items()
+        for (origin, _), (left, right) in poll_compares.items()
     )
+    poll_decrement_cases = "".join(
+        f" \\\n  entry(0x{origin:x}u, {reg[1:]})"
+        for (origin, _), reg in _POLL_DECREMENTS.items()
+    )
+    operand_table = ""
+    if matrix_operands:
+        first = min(matrix_observers)
+        operand_table = (
+            f"#define NATIVE_GROUP_MATRIX_FIRST_OBSERVER 0x{first:x}u\n"
+            "static const struct { uint8_t distance; int8_t displacement; uint8_t use_bp; } "
+            f"native_matrix_operands[{max(matrix_observers) - first + 1}] = {{\n" +
+            "".join(f"  [{pc - first}] = {{{distance}, {disp}, {bp}}},\n"
+                    for pc, (distance, disp, bp) in matrix_operands.items()) +
+            "};\n"
+        )
     return (
-        declarations +
+        operand_table + declarations +
         "".join(f"extern unsigned char {label}[];\n" for label in resume_labels) +
         f"#define NATIVE_GROUP_DEFERRED_POLL_COMPARE_CASES(entry){poll_compare_cases}\n"
+        f"#define NATIVE_GROUP_DEFERRED_POLL_DECREMENT_CASES(entry){poll_decrement_cases}\n"
+        f"#define NATIVE_GROUP_MIX_POLL_STORE_NEXT {'native_mix_poll_branch' if mix_poll_store else '0'}\n"
+        f"#define NATIVE_GROUP_MIX_POLL_BRANCH_ENTRY {f'mix_poll_entry_{_MIX_POLL_BRANCH:08X}' if mix_poll_store else '0'}\n"
         f"enum {{ NATIVE_GROUP_FAULT_PATCH_AT = {_RETRY_PATCH_AT},\n"
         f"       NATIVE_GROUP_FAULT_ENV_AT = {_RETRY_ENV_AT},\n"
         f"       NATIVE_GROUP_POSE_STAGE_AT = {_CONTROL_SCRATCH_AT},\n"
-        f"       NATIVE_GROUP_POSE_STATUS_AT = {_POSE_STATUS_AT},\n"
+        f"       NATIVE_GROUP_POSE_SLOT_AT = {_POSE_SLOT_AT},\n"
         f"       NATIVE_GROUP_POSE_HARDWARE_STAGE = {_POSE_HARDWARE_STAGE},\n"
         f"       NATIVE_GROUP_POSE_REUSED_STAGE = {_POSE_REUSED_STAGE},\n"
         f"       NATIVE_GROUP_FAULT_HARDWARE_POSE = {_FAULT_HARDWARE_POSE},\n"
-        f"       NATIVE_GROUP_FAULT_APU_PAIR = {_FAULT_APU_PAIR},\n"
-        f"       NATIVE_GROUP_FAULT_APU_DEFERRED_FP = {_FAULT_APU_DEFERRED_FP},\n"
-        f"       NATIVE_GROUP_APU_IMAGE_AT = {apu_image_at},\n"
-        f"       NATIVE_GROUP_APU_LOOP_ENTRY = {_APU_LOOP_ENTRY},\n"
-        f"       NATIVE_GROUP_APU_LOOP_FP_PARKED = {_APU_LOOP_FP_PARKED},\n"
+        f"       NATIVE_GROUP_FAULT_MATRIX_BASES = {_FAULT_MATRIX_BASES},\n"
+        f"       NATIVE_GROUP_FAULT_MATRIX_RESUME = {_FAULT_MATRIX_RESUME},\n"
+        f"       NATIVE_GROUP_FAULT_FP_FROM_ADDRESS = {_FAULT_FP_FROM_ADDRESS},\n"
         f"       NATIVE_GROUP_FAULT_SAVED_FLAGS = {_FAULT_SAVED_FLAGS},\n"
         f"       NATIVE_GROUP_FAULT_DEFERRED_X87 = {_FAULT_DEFERRED_X87},\n"
         f"       NATIVE_GROUP_FAULT_HOST_SSE = {_FAULT_HOST_SSE},\n"
+        f"       NATIVE_GROUP_FAULT_RESOURCE_SCAN = {_FAULT_RESOURCE_SCAN},\n"
         f"       NATIVE_GROUP_FAULT_POLL_FLAGS = {_FAULT_POLL_FLAGS},\n"
+        f"       NATIVE_GROUP_FAULT_MIX_POLL_STORE = {_FAULT_MIX_POLL_STORE},\n"
+        f"       NATIVE_GROUP_FAULT_APU_TAIL_FLAGS = {_FAULT_APU_TAIL_FLAGS},\n"
         f"       NATIVE_GROUP_POLL_FULL_FLAGS_BIT = {_POLL_FULL_FLAGS_BIT},\n"
+        f"       NATIVE_GROUP_BYTE_TEST_PC = 0x{_STRING_SCAN_EDGE[0]:x}u,\n"
+        f"       NATIVE_GROUP_WORD_TEST_PC = 0x{_WORD_TEST_EDGE[0]:x}u,\n"
         f"       NATIVE_GROUP_FAULT_COMPARE_FLAGS = {_FAULT_COMPARE_FLAGS},\n"
         f"       NATIVE_GROUP_FS_BASE_AT = {_FS_BASE_AT},\n"
         f"       NATIVE_GROUP_FEATURES_AT = {_FEATURES_AT},\n"
@@ -7235,7 +8311,7 @@ def _fault_table(accesses, past, fp_sites, producers, max_depth, divides, repeat
         f"       NATIVE_GROUP_CALL_ARGUMENTS_AT = {_CALL_RETURNS_AT + 8 * max_depth},\n"
         f"       NATIVE_GROUP_LOG_BEGIN_AT = {_LOG_BEGIN_AT},\n"
         f"       NATIVE_GROUP_LOG_CURSOR_AT = {_LOG_CURSOR_AT},\n"
-        f"       NATIVE_GROUP_LOG_LIMIT_AT = {_LOG_LIMIT_AT},\n"
+        f"       NATIVE_GROUP_LOG_LIMIT_BIAS_AT = {_LOG_LIMIT_BIAS_AT},\n"
         f"       NATIVE_GROUP_DIRECTION_AT = {direction_at},\n"
         f"       NATIVE_GROUP_CALL_BASES_AT = {_CALL_RETURNS_AT + 12 * max_depth + 4},\n"
         f"       NATIVE_GROUP_PUBLISHED_BP_AT = {bp_at},\n"
@@ -7251,7 +8327,7 @@ def _fault_table(accesses, past, fp_sites, producers, max_depth, divides, repeat
         "static const NativeGroupFpProducer native_group_fp_producers[] = {\n"
         "  {0, 0, 0},\n" +
         "".join(
-            f"  {{{fp_sites[pc][0]}, 0x{pc:x}u, 0x{fp_sites[pc][1]:x}u}},\n"
+            f"  {{{fp_sites[pc][0]}, 0x{pc:x}u, 0x{fp_sites[pc][1]:x}u, {int(pc in deferred_mmx)}}},\n"
             for pc in producers if pc) +
         "};\nstatic const uint32_t native_group_fault_history[] = {\n  " +
         ", ".join(str(index) for index in histories) +
@@ -7264,8 +8340,8 @@ def _fault_table(accesses, past, fp_sites, producers, max_depth, divides, repeat
 
 def _argument_sp_delta(body, rows, scope, pc, return_pc):
     suffix = f"{pc:08X}"
-    # Count the original generated pushes between the stored pre-argument
-    # stack pointer and CALL. Check the same straight-line x86 prefix.
+    # Match the pushes and aligned reservations between the saved argument
+    # boundary and CALL against the original straight-line x86 prefix.
     arg_run = re.search(
         rf"(?ms)^    \{{ _cont_esp_{suffix} = g_esp;\n"
         rf"(.*?)^    \{{ _cont_target_{suffix} = [^;\n]+; PUSH32\(esp, 0x{return_pc:08X}u\);",
@@ -8186,7 +9262,7 @@ def _frame_sites(batch, rows, owner, bodies, indirect, scopes, shared, saved_cal
 
 
 def _resume_table(roots, bodies, rows, owner, scopes, shared, saved_calls, polls, indirect, domains,
-                  kernel, runtime_calls, terminal_calls, tails, divide_slots, divide_returns,
+                  kernel, kernel_returns, runtime_calls, terminal_calls, tails, divide_slots, divide_returns,
                   external_functions, frame_bases, trace_points, computed, call_frame_bases, frameless_leaves,
                   font_upload, fp_leaves, adjacent_tails, adjacent_returns, direct_services, legacy_locals,
                   tail_sources, crt_jumps, detached_indirect, patched_calls, archived_argument_owners,
@@ -8252,10 +9328,8 @@ def _resume_table(roots, bodies, rows, owner, scopes, shared, saved_calls, polls
                 features[fn] |= _FEATURE_DIRECTION
             if pc in poll_origins:
                 features[fn] |= _FEATURE_POLL
-            if not (ins.is_call or ins.is_branch or ins.is_ret or string or ins.mnemonic in ("push", "pop")):
-                if ins.mnemonic not in _INTEGER or any(row.reg_name(arg.reg).startswith("xmm")
-                                                       for arg in row.operands if arg.type == X86_OP_REG):
-                    features[fn] |= _FEATURE_FP
+            if _needs_native_fp(ins, row, string):
+                features[fn] |= _FEATURE_FP
     if grid_middle:
         features[street_native_c.GRID_OWNER] |= _FEATURE_FP
     # One shared dispatcher node keeps the graph linear in the number of
@@ -8482,7 +9556,15 @@ def _resume_table(roots, bodies, rows, owner, scopes, shared, saved_calls, polls
               f"#define NATIVE_GROUP_INLINE_LOCAL_WORDS {inline_local_words}\n"
               f"#define NATIVE_GROUP_EBP_FROM_SEH {_FRAME_FROM_SEH}\n",
               "typedef struct NativeGroupActivation {\n"
-              f"  RecompContFrame cont;\n  uint32_t locals[{local_words}];\n  int tracks_ebp;\n  uint32_t active_target;\n  const NativeGroupCall *active_call;\n  uint64_t active_site;\n"
+              "  RecompContFrame cont;\n  int tracks_ebp;\n  uint32_t active_target;\n"
+              "  union {\n"
+              "    uint64_t active_binding;\n"
+              "    struct {\n"
+              "      uint32_t active_return;\n"
+              "      uint16_t active_target_slot, active_argument_slot;\n"
+              "    };\n"
+              "  };\n"
+              f"  uint64_t active_site;\n  uint32_t locals[{local_words}];\n"
               "} NativeGroupActivation;\n",
               "static const RecompContLocalOffset native_group_locals[] = {\n"]
     if recursive:
@@ -8511,12 +9593,13 @@ def _resume_table(roots, bodies, rows, owner, scopes, shared, saved_calls, polls
         result.append("  " + ", ".join(map(str, boundaries[start:start + 16])) + ",\n")
     result.append("};\nstatic const uint32_t native_group_fault_returns[] = {\n  ")
     result.append(", ".join(f"0x{target:x}u" for target in fault_targets or (0,)) + "\n};\n")
-    result.append("static const NativeGroupCall native_group_calls[] = {\n")
     argument_by_owner = defaultdict(dict)
     argument_issues = []
-    call_rows = []
+    service_rows, call_rows = [], []
     for fn, callee, pc, address in calls:
         tail = bool(address & _TAIL_RETURN)
+        # The fixed flag locals precede all variable fields. Slot zero
+        # denotes a direct target or an absent argument on the live stack.
         target_index, target_count, target_slot, argument_slot = 0, 0, 0, 0
         if callee is None:
             selected = indirect.get(pc, ())
@@ -8549,9 +9632,10 @@ def _resume_table(roots, bodies, rows, owner, scopes, shared, saved_calls, polls
             target_index = function_indices[callee] + 1
         identity = rows[pc][0].end_address if tail and pc in tails and not rows[pc][0].is_branch else pc
         import_cell = 0 if tail else kernel.get(pc, 0)
-        call_rows.append((fn, identity, f"  {{0x{fn:x}u, 0x{(callee or 0):x}u, 0x{identity:x}u, 0x{continuation:x}u, "
-                                  f"{target_index}, {target_count}, {target_slot}, {argument_slot}, "
-                                  f"0x{import_cell:x}u, 0{attributes}}},\n"))
+        table = service_rows if import_cell or runtime != "0" else call_rows
+        table.append((fn, identity, f"  {{0x{fn:x}u, 0x{(callee or 0):x}u, 0x{identity:x}u, 0x{continuation:x}u, "
+                                    f"{target_index}, {target_count}, {target_slot}, {argument_slot}, "
+                                    f"0x{import_cell:x}u, 0{attributes}}},\n"))
     if argument_issues:
         raise ValueError("\n".join(argument_issues))
     for function, faults in sorted(divide_slots.items()):
@@ -8568,6 +9652,23 @@ def _resume_table(roots, bodies, rows, owner, scopes, shared, saved_calls, polls
             call_rows.append((function, pc, f"  {{0x{function:x}u, 0, 0x{pc:x}u, 0x{pc | _TAIL_RETURN:x}u, "
                                              f"{domains.get(targets, 0)}, {len(targets)}, {target_slot}, 0, 0, 0, "
                                              f"{runtime}, 1}},\n"))
+    # Live services with the same call PC occupy one consecutive range.
+    # The archive indices continue to use the original function and PC.
+    service_rows.sort(key=lambda row: (row[1], row[0]))
+    service_call_indices = {}
+    shared_imports = []
+    for index, (_, pc, _) in enumerate(service_rows):
+        first = service_call_indices.setdefault(pc, index)
+        if index == first + 1 and pc in kernel_returns:
+            shared_imports.append(f"(index) == {first}u")
+    if kernel_returns:
+        # The resident exit stores the first row for its PC. Only a second
+        # owner of that PC requires synchronizing the guest's caller chain.
+        predicate = " || ".join(shared_imports) or "0"
+        result.append(f"#define NATIVE_GROUP_SHARED_IMPORT(index) ({predicate})\n")
+    result.append(f"#define NATIVE_GROUP_SERVICE_CALL_COUNT {len(service_rows)}u\n"
+                  "static const NativeGroupCall native_group_calls[] = {\n")
+    result.extend(text for _, _, text in service_rows)
     result.extend(text for _, _, text in sorted(call_rows))
     result.append("  {0},\n};\n")
     if patched_calls:
@@ -8629,7 +9730,8 @@ def _resume_table(roots, bodies, rows, owner, scopes, shared, saved_calls, polls
     variants = {pc: by_owner for pc, by_owner in argument_by_owner.items() if len(set(by_owner.values())) > 1}
     argument_deltas = {pc: next(iter(by_owner.values())) for pc, by_owner in argument_by_owner.items()
                        if pc not in variants}
-    return "".join(result), argument_deltas, variants, max_depth, features, recursive, entry_indices
+    return ("".join(result), argument_deltas, variants, max_depth, features,
+            recursive, entry_indices, service_call_indices)
 
 
 def continuation_site_spelling(source):
@@ -8687,6 +9789,8 @@ def generate(batch, destination, roots, bodies, *, decoded=None, indirect=None, 
     roots = frozenset((roots,) if isinstance(roots, int) else roots)
     if not roots or not roots <= bodies.keys():
         raise ValueError("Native region needs an entry for each requested root")
+    if sound_lookup.ADDRESS in bodies:
+        sound_lookup.check_archive(bodies[sound_lookup.ADDRESS])
     grid_middle = street_native_c.GRID_OWNER in bodies
     if grid_middle:
         bodies = dict(bodies)
@@ -8963,13 +10067,25 @@ def generate(batch, destination, roots, bodies, *, decoded=None, indirect=None, 
             if prior and prior.mnemonic == "test" and all(arg.type != "mem" for arg in prior.operands):
                 leaf_save_af.add(prior.address)
                 leaf_restore_af.add(prior.address)
-    resume_table, argument_deltas, argument_delta_variants, max_depth, features, recursive, entry_indices = _resume_table(
-        roots, bodies, rows, owner, scopes, shared, saved_calls, polls, indirect, domains, kernel, runtime_calls, terminal_calls,
+    kernel_returns = _resident_import_calls(kernel, kernel_imports, terminal_calls)
+    (resume_table, argument_deltas, argument_delta_variants, max_depth,
+     features, recursive, entry_indices, service_call_indices) = _resume_table(
+        roots, bodies, rows, owner, scopes, shared, saved_calls, polls, indirect, domains, kernel, kernel_returns, runtime_calls, terminal_calls,
         tails, divide_slots, divide_returns, external_functions, frame_bases, trace_points, computed, call_frame_bases,
         integer_leaves | sse_leaves, font_upload, fp_leaves, adjacent_tails, adjacent_returns,
         direct_calls, legacy_locals,
         tail_sources, crt_jumps, detached_indirect, patched_calls, archived_argument_owners, computed_tails,
         indexed_call_targets, archived_polls, legacy_archived_polls, grid_middle=grid_middle)
+    origins = _direct_service_origins(
+        rows, owner, direct_calls, successors,
+        shared.keys() | implicit_returns | tails.keys() | adjacent_tails.keys() | computed.keys()
+        | branch_fallthroughs.keys() | terminal_calls)
+    if origins:
+        resume_table += ("#define NATIVE_GROUP_SERVICE_ORIGINS 1\n"
+                         "static const uint32_t native_group_service_origins[NATIVE_GROUP_SERVICE_CALL_COUNT] = {\n")
+        for pc, origin in sorted(origins.items()):
+            resume_table += f"  [{service_call_indices[pc]}] = 0x{origin:x}u,\n"
+        resume_table += "};\n"
     if frame_publication_variants or mixed_tails or argument_delta_variants:
         logical_root_at = _fp_resume_offset(max_depth, trace_points[3], recursive) + 8
         resume_table += f"#define NATIVE_GROUP_LOGICAL_ROOT_AT {logical_root_at}u\n"
@@ -9158,12 +10274,16 @@ def generate(batch, destination, roots, bodies, *, decoded=None, indirect=None, 
     fp_resumes = [(fn, pc) for fn in sorted(fault_owners) for pc in sorted(scopes[fn])]
     for pc in sorted({pc for _, pc in fp_resumes} & increment_reuses.keys()):
         accesses[f"native_access_{pc:08X}"] = pc
-    entries = {*roots, *alias_inputs, *(target for _, target in polls), *post_service, *exception_entries, *trace_pcs,
+    entries = {*roots, *alias_inputs, *(target for _, target in polls), *post_service, *trace_pcs,
                *wait_entries, *growth_sites}
     if grid_middle:
         entries.add(street_native_c.GRID_DRAW)
     fp_resume_entries = {pc for _, pc in fp_resumes}
+    word_resume = _WORD_TEST_EDGE[0] in fp_resume_entries and _WORD_TEST_EDGE[0] not in entries
+    cold_only = exception_entries - (entries | fp_resume_entries)
+    entries.update(exception_entries)
     pose_status_reads = set()
+    pose_status_tests = set()
     if pose_environment_pairs:
         # The load checks pending x87 exceptions before staging the environment.
         # The compare that reuses the last result changes TOP, the tag and C1
@@ -9174,19 +10294,72 @@ def generate(batch, destination, roots, bodies, *, decoded=None, indirect=None, 
                              | {pc for sites in private_flag_windows.values() for pc in sites})
         status_producers = {
             target: compare for compare in pose_environment_pairs
-            if pose_fp[compare] == 2 and (target := rows[compare][0].end_address) in fp_resume_entries
+            if (target := rows[compare][0].end_address) in fp_resume_entries
             and rows[target][0].bytes_hex == "dfe0"
             and owner[compare] == owner[target]
             and not {compare, target} & (trace_or_transfer | shared.keys())
             and target not in entries
         }
         if status_producers:
-            pose_status_reads = status_producers.keys() - {
+            adjacent = status_producers.keys() - {
                 target for source, targets in successors.items() for target in targets
                 if target in status_producers and source != status_producers[target]
             }
+            pose_status_reads = {pc for pc in adjacent if pose_fp[status_producers[pc]] == 2}
+            # FNSTSW replaces AX, then TEST AH,imm8 clears OF. TEST leaves
+            # AF undefined, so the low flags still need the original SAHF.
+            for pc in adjacent:
+                test = rows[pc][0].end_address
+                if (test in rows and rows[test][0].bytes_hex.startswith("f6c4")
+                        and owner[test] == owner[pc] and test not in trace_or_transfer
+                        and test not in shared):
+                    pose_status_tests.add(status_producers[pc])
+    matrix_body = (_rotation_matrix_body(decoded, entries, shared, successors) if identity_ram else set())
+    # The two animation scans compare the live cursor and count. Only
+    # separate x87 entries may bypass that comparison at the branch.
+    poll_resumes = {
+        branch for branch, target in _POSE_POLL_EDGES.intersection(polls)
+        if branch in fp_resume_entries and branch not in entries and branch not in shared
+        and branch not in poll_masks and rows[branch][1].mnemonic == "jb"
+        and rows[branch][0].end_address in rows
+    }
+    # Only split the x87 entry at JNE when the adjacent DEC can supply
+    # the ordinary edge. The predecessor check below still applies.
+    for (branch, target), reg in _FP_POLL_DECREMENTS.items():
+        if ((branch, target) in polls and branch in fp_resume_entries
+                and branch not in entries and branch not in shared and branch not in poll_masks
+                and rows[branch][1].mnemonic == "jne" and rows[branch][0].end_address in rows
+                and branch - 1 in rows and rows[branch - 1][1].mnemonic == "dec"
+                and rows[branch - 1][1].op_str == reg):
+            poll_resumes.add(branch)
+    # The two IDIV instructions make a direct recovery at JG possible.
+    # Give only that recovery its own entry. Ordinary control flow must
+    # still have a single adjacent producer for the flags.
+    branch, _ = _DIVIDE_POLL_EDGE
+    if (_DIVIDE_POLL_EDGE in polls and branch in cold_only and branch not in shared
+            and branch not in poll_masks and rows[branch][0].bytes_hex == "7fb7"
+            and rows[branch][0].end_address in rows and branch - 2 in rows
+            and rows[branch - 2][0].bytes_hex == "3be9"):
+        poll_resumes.add(branch)
+    # The word search permits both integer and x87 exception resumes at
+    # JGE. Both enter the same check of the supplied flags, never TEST AX.
+    branch, _ = _WORD_TEST_EDGE
+    if (_WORD_TEST_EDGE in polls and word_resume
+            and branch not in shared and branch not in poll_masks
+            and rows[branch][0].bytes_hex == "7dd1" and rows[branch][0].end_address in rows):
+        poll_resumes.add(branch)
     entries.update(fp_resume_entries)
-    poll_compare_sources = _poll_compare_sources(rows, polls, entries, successors)
+    poll_flag_sources = _poll_flag_sources(
+        rows, polls, entries - poll_resumes, successors, cold_entries=cold_only)
+    poll_resumes.intersection_update(poll_flag_sources.values())
+    scans = _resource_scan_reads(rows, polls, entries, successors,
+                                 cold_entries=cold_only.difference(shared))
+    if sound_lookup.ADDRESS in bodies:
+        code = "".join(i.bytes_hex for i in decoded[sound_lookup.ADDRESS])
+        if (code != sound_lookup.INSTRUCTIONS or _SOUND_SCAN_EDGE not in scans
+                or set(decoded_pc for decoded_pc in shared if 0x1BE1FC <= decoded_pc <= 0x1BE218)):
+            raise ValueError("Native sound scan body or entry points changed")
+        accesses["native_sound_initial_argument"] = 0x1BE212
     fp_boundaries = fp_resets | ({street_native_c.GRID_MIDDLE} if grid_middle else set())
     past = _reaching_fp_state(entries, successors,
                               {pc: pc for pc in fp_sites} | dict.fromkeys(legacy_fp.keys() | fp_boundaries, 0),
@@ -9237,14 +10410,69 @@ def generate(batch, destination, roots, bodies, *, decoded=None, indirect=None, 
     if pose_fp:
         resume_table += "#define NATIVE_GROUP_POSE_FP 1\n"
     exit_history = {pc: past[pc] for pc in exits | legacy_fp.keys()}
+    # A successful x87 operation clears the legacy MMX tag override. If its
+    # producer can only be observed on a fault before the next tag write,
+    # the existing producer lookup can apply that clear on the fault path.
+    # Keep the store when another instruction could replace just the
+    # producer, or MMX could change the tags while retaining the producer.
+    deferred_mmx = fp_identity & mmx_tags.keys() & fp_sites.keys()
+    if deferred_mmx:
+        for history in exit_history.values():
+            deferred_mmx.difference_update(history)
+        # Pose helpers can publish an exception directly from assembly.
+        barriers = mmx_instructions.keys() | (fp_sites.keys() - mmx_tags.keys()) | pose_fp.keys()
+        for pc in barriers:
+            deferred_mmx.difference_update(past[pc])
+        for pc in deferred_mmx:
+            del mmx_tags[pc]
+    # A memory x87 instruction commits its address in R9D. At a fault
+    # with exactly that producer and the entry image as alternatives, the
+    # existing entry marker in R9 already tells us which one completed.
+    # Keep R8D if any other decision needs the explicit identity.
+    address_identities = (fp_identity & fp_memory) - pose_fp.keys()
+    for history in histories:
+        if len(history) > 1 and (len(history) != 2 or 0 not in history):
+            address_identities.difference_update(history)
+    for history in exit_history.values():
+        address_identities.difference_update(history)
+    for pc in pose_fp:
+        address_identities.difference_update(past[pc])
+    fp_identity.difference_update(address_identities)
+    # A direct continuation can skip the immediately preceding producer.
+    # For every other entry the verified matrix executes in order.
+    matrix_observers, matrix_operands = set(), {}
+    if matrix_body:
+        registers = (matrix_body & fp_sites.keys()) - fp_memory
+        deferred, matrix_operands = _matrix_operand_history(matrix_body, rows, fp_memory)
+        skipped = registers | deferred
+        matrix_observers = {rows[pc][0].end_address for pc in skipped}
+        if (not registers <= fp_identity or not deferred <= address_identities or
+                not matrix_operands.keys() <= matrix_observers or
+                not matrix_observers.isdisjoint(patched_instructions) or
+                not matrix_observers <= (matrix_body & fp_resume_entries) or
+                any(past[rows[pc][0].end_address] != {0, pc} for pc in skipped) or
+                any(not skipped.isdisjoint(hist) for hist in exit_history.values()) or
+                any(not skipped.isdisjoint(past[pc]) for pc in set(accesses.values()) - matrix_observers)):
+            raise ValueError("Rotation matrix floating-point observers changed")
+        fp_identity.difference_update(registers)
+        address_identities.difference_update(deferred)
+        fp_addresses = fp_memory - deferred
     assembly = destination/"group.asm"
-    resident_calls = _resident_import_calls(kernel, kernel_imports, terminal_calls)
-    resident_calls.update(pc for pc, (_, symbol) in direct_calls.items()
-                          if pc not in terminal_calls and _resident_direct_service(symbol))
+    resident_calls = kernel_returns.union(pc for pc, (_, symbol) in direct_calls.items()
+                                          if pc not in terminal_calls and _resident_direct_service(symbol))
     runtime_fp_targets = (set(runtime_targets) | {target for targets in indexed_call_targets.values() for target in targets})
-    lines = emit_lines(roots, rows, owner, polls, returns, retry, fp_identity, fp_addresses,
+    sound_returns = _sound_integer_returns(rows, origins, resident_calls, trace_points[3])
+    # APU operands and FIFO polling are integer-only. Any call requiring
+    # live guest state reloads it in the device thunk, including traced reads.
+    import_sse_stops = _import_sse_boundaries(
+        rows, successors, kernel_returns,
+        (set(external_calls) - kernel_returns) | set(runtime_calls)
+        | set(nv2a) | set(ports) | set(debug_calls) | set(patched_calls) | set(legacy_fp)
+        | set(frame_motion) | set(battle_camera) | set(matrix_body) | set(poll_masks))
+    lines, divides_with_live_context_flags, mix_poll_store, apu_tail_flags, register_compares = emit_lines(
+                       roots, rows, owner, polls, returns, retry, fp_identity, fp_addresses,
                        producers, exit_history, indirect, domains, external_calls, argument_deltas, max_depth, tails,
-                       divides, repeats, single_strings, terminal_calls, exception_entries, frame_bases,
+                       divides, repeats, single_strings, post_service, exception_entries, frame_bases,
                        frame_setups, frame_calls, call_frame_bases, seh_returns, runtime_calls,
                        {target for target in runtime_fp_targets if features[target] & _FEATURE_FP}, shared_returns,
                        trace_points, fp_resumes, computed, nv2a, ports, windows_cache, debug_calls, debug_slides,
@@ -9257,18 +10485,35 @@ def generate(batch, destination, roots, bodies, *, decoded=None, indirect=None, 
                        frame_publication_variants, cpu_control, legacy_fp, crt_jumps, record_shortcut, poll_masks,
                        post_instruction_branches, battle_camera, patched_calls, movie_decode,
                        retry_exits, window_transition, disc_anchor, pose_environment_pairs, scaled_store, computed_tails,
-                        indexed_call_targets, resident_calls=resident_calls, pose_status_reads=pose_status_reads,
+                        indexed_call_targets, resident_calls=resident_calls, kernel_returns=kernel_returns,
+                        pose_status_reads=pose_status_reads,
+                        pose_status_tests=pose_status_tests,
                         argument_delta_variants=argument_delta_variants, grid_middle=grid_middle,
                         pose_slot_sources=pose_slot_sources,
                         argument_return_sites=argument_hooks if isinstance(argument_hooks, dict) else None,
-                        poll_compare_sources=poll_compare_sources,
+                        poll_flag_sources=poll_flag_sources, poll_resumes=poll_resumes,
                         identity_ram=_native_identity_range() if identity_ram else None,
-                        signed_divide_by_three=_signed_divide_by_three_sites(rows, owner, successors, divides))
+                        signed_divide_by_three=_signed_divide_by_three_sites(rows, owner, successors, divides),
+                        service_call_indices=service_call_indices, scans=scans,
+                        sound_returns=sound_returns, matrix_body=matrix_body, matrix_observers=matrix_observers,
+                        import_sse_stops=import_sse_stops)
     write_if_changed(assembly, "\n".join(lines))
     resident_abi = (
         f"#define NATIVE_GROUP_FEATURE_RESIDENT_FP {_FEATURE_RESIDENT_FP}u\n"
         f"#define NATIVE_GROUP_RESIDENT_FP_AT {_fp_resume_offset(max_depth, trace_points[3], recursive) + 48}\n"
         if resident_calls else "")
+    if kernel_returns:
+        resident_abi += "#define NATIVE_GROUP_RESIDENT_IMPORTS 1\n"
+        resident_abi += "#define NATIVE_GROUP_IMPORT_SSE_AT (NATIVE_GROUP_FP_RESUME_AT + 12)\n"
+    if _SOUND_SCAN_EDGE in scans:
+        if not (kernel_returns and recursive):
+            raise ValueError("Native sound scans require the resident import journal")
+        resident_abi += f"#define NATIVE_GROUP_SCAN_ARGUMENT_AT {_SOUND_ARGUMENT_AT}u\n"
+    if sound_returns:
+        # All five integer continuations call the same verified resident service.
+        target, = {direct_calls[pc][0] for pc in sound_returns}
+        resident_abi += f"#define NATIVE_GROUP_SOUND_TARGET 0x{target:x}u\n"
+        resident_abi += f"#define NATIVE_GROUP_SOUND_SSE_IN_FRAME {_SOUND_SSE_IN_FRAME}u\n"
     write_if_changed(destination/"resume_sites.inc", resident_abi + resume_table)
     write_if_changed(destination/"fault_sites.inc",
         _fault_table(accesses, past, fp_sites, producers, max_depth, divides, repeats,
@@ -9277,9 +10522,13 @@ def generate(batch, destination, roots, bodies, *, decoded=None, indirect=None, 
                      pose_environment_pairs, compare_flags, host_sse,
                      {pc for pc, load in pose_environment_pairs.items() if pose_fp[pc] == 1
                       or load in pose_slot_sources},
-                     (_APU_PAIR_REPAIR + (_APU_LOOP_REPAIR if _APU_LOOP_COMMIT in apu_operations else ())
-                      if _APU_PAIR_WRITES[0] in apu_operations else ()),
-                     _apu_image_stack_offset(apu_pairs)))
+                     divides_with_live_context_flags,
+                     mix_poll_store=mix_poll_store, apu_tail_flags=apu_tail_flags,
+                     register_compares=register_compares,
+                     resource_reads={pc for reads in scans.values() for pc in reads},
+                     deferred_mmx=deferred_mmx, address_identities=address_identities,
+                     matrix_body=matrix_body, matrix_observers=matrix_observers,
+                     matrix_operands=matrix_operands))
     write_if_changed(destination/"fp_sites.inc",
         "".join(f"extern unsigned char {label}[];\n" for label, _ in fp_sites.values()) +
         "static const NativeFpSite observed_fp_sites[]={\n" +

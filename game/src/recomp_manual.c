@@ -551,9 +551,10 @@ static void fail_call(const char *reason, uint32_t va)
         fprintf(stderr, "  original stack: return=0x%08X arg0=0x%08X arg1=0x%08X\n",
                 sp[0], sp[1], sp[2]);
     }
+    const uint64_t trace_end = g_icall_count;
     for (unsigned i = 0; i < ICALL_TRACE_SIZE; ++i)
         fprintf(stderr, "  recent[%u] 0x%08X\n", i,
-                g_icall_trace[(g_icall_trace_idx + i) & (ICALL_TRACE_SIZE - 1)]);
+                g_icall_trace[(trace_end + i) & (ICALL_TRACE_SIZE - 1)]);
     fflush(stderr);
     exit(2);
 }

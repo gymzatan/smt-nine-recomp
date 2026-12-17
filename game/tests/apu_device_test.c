@@ -120,6 +120,13 @@ static int decline_irq(uint32_t vector)
     ++declined_isr_calls;
     return 0;
 }
+static uint32_t expected_idle_voice;
+static void check_idle_trap(MCPXAPUState *d)
+{
+    assert(mcpx_apu_mmio_read(d, NV_PAPU_FECTL, 4) == 0x1FEF);
+    assert(mcpx_apu_mmio_read(d, NV_PAPU_FEDECMETH, 4) == SE2FE_IDLE_VOICE);
+    assert(mcpx_apu_mmio_read(d, NV_PAPU_FEDECPARAM, 4) == expected_idle_voice);
+}
 static int consume_trap_irq(uint32_t vector)
 {
     assert(vector == 5);
@@ -127,30 +134,34 @@ static int consume_trap_irq(uint32_t vector)
     /* The real NINE ISR handles the method on every FE interrupt.
      * A second delivery without a new idle event reuses a retired voice. */
     assert(trap_isr_calls == 1);
-    assert(mcpx_apu_mmio_read(g_state, NV_PAPU_FECTL, 4) == 0x1FEF);
+    check_idle_trap(g_state);
     mcpx_apu_mmio_write(g_state, NV_PAPU_ISTS, 0x11, 4);
     mcpx_apu_mmio_write(g_state, NV_PAPU_TVL3D, 0xffff, 4);
     mcpx_apu_mmio_write(g_state, NV_PAPU_FECTL, 0x1F8F, 4);
+    /* Halted shares a mode bit with trapped but no longer owns the pair. */
+    mcpx_apu_mmio_write(g_state, 0x20000u + NV1BA0_PIO_SET_CURRENT_VOICE, 5, 4);
+    assert(mcpx_apu_mmio_read(g_state, NV_PAPU_FEDECMETH, 4) == NV1BA0_PIO_SET_CURRENT_VOICE);
+    assert(mcpx_apu_mmio_read(g_state, NV_PAPU_FEDECPARAM, 4) == 5);
     mcpx_apu_mmio_write(g_state, NV_PAPU_FECTL, 0x1F0F, 4);
     return 1;
 }
-static void publish_idle_event(MCPXAPUState *d,uint8_t *ram)
+static void publish_idle_event(MCPXAPUState *d,uint8_t *ram,uint32_t handle)
 {
+    expected_idle_voice=handle;
     mcpx_apu_mmio_write(d,NV_PAPU_FECTL,0x1F0F,4);
     mcpx_apu_mmio_write(d,NV_PAPU_VPVADDR,0x6000,4);
     mcpx_apu_mmio_write(d,NV_PAPU_FETFORCE1,NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE,4);
     mcpx_apu_mmio_write(d,NV_PAPU_TVL2D,0xffff,4);
-    mcpx_apu_mmio_write(d,NV_PAPU_TVL3D,0,4);
+    mcpx_apu_mmio_write(d,NV_PAPU_TVL3D,handle,4);
     mcpx_apu_mmio_write(d,NV_PAPU_TVLMP,0xffff,4);
-    uint32_t *voice=(uint32_t *)(ram+0x6000);
-    memset(voice,0,0x80);
+    uint32_t *voice=(uint32_t *)(ram+0x6000+handle*NV_PAVS_SIZE);
+    memset(voice,0,NV_PAVS_SIZE);
     voice[NV_PAVS_VOICE_TAR_PITCH_LINK/4]=0xffff;
     float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]={0};
     qemu_mutex_lock(&d->lock);
     mcpx_apu_vp_frame(d,mixbins);
     qemu_mutex_unlock(&d->lock);
-    assert(mcpx_apu_mmio_read(d,NV_PAPU_FEDECMETH,4)==SE2FE_IDLE_VOICE);
-    assert(mcpx_apu_mmio_read(d,NV_PAPU_FEDECPARAM,4)==0);
+    check_idle_trap(d);
     /* A zero status acknowledgement applies the original IRQ calculator. */
     mcpx_apu_mmio_write(d,NV_PAPU_ISTS,0,4);
 }
@@ -406,21 +417,45 @@ int main(int argc, char **argv)
     assert(((uint32_t *)(ram+0x4100))[1]==0x654321);
     assert(d->gp.dsp->dma.eol);
     mcpx_apu_mmio_write(d,NV_PAPU_IEN,0x11,4);
-    publish_idle_event(d,ram);
+    publish_idle_event(d,ram,0);
     assert(mcpx_apu_irqs_pending());
+    /* Guest writes can arrive after the VP finishes and before IRQ delivery. */
+    mcpx_apu_mmio_write(d,0x20000u+NV1BA0_PIO_SET_CURRENT_VOICE,1,4);
+    assert(mcpx_apu_mmio_read(d,NV_PAPU_FECV,4)==1);
+    check_idle_trap(d);
+    const uint32_t sequence[][2]={{0x20000u+NV1BA0_PIO_SET_CURRENT_VOICE,2}};
+    mcpx_apu_submit_vp_sequence(d,sequence,1);
+    assert(mcpx_apu_mmio_read(d,NV_PAPU_FECV,4)==2);
     mcpx_apu_service_irqs(consume_trap_irq);
     assert(trap_isr_calls==1); /* One service per actual idle event. */
     assert(!mcpx_apu_irqs_pending());
     mcpx_apu_service_irqs(consume_trap_irq);
     assert(trap_isr_calls==1); /* Cleared levels produce no extra interrupt. */
-    publish_idle_event(d,ram);
+    publish_idle_event(d,ram,7);
     mcpx_apu_service_irqs(decline_irq);
     assert(declined_isr_calls==1);
     assert(mcpx_apu_irqs_pending());
     assert(mcpx_apu_mmio_read(d,NV_PAPU_ISTS,4)&0x11); /* Deferred level is retained. */
+    /* The native battle packets must still commit the other voice. */
+    const uint32_t routing[]={3,0x1234}, format[]={0,1,2,3}, select_volume[]={3,4,5,6};
+    uint32_t *other=(uint32_t *)(ram+0x6000+3*NV_PAVS_SIZE);
+    mcpx_apu_submit_generated_volume_routing(d,routing);
+    assert(other[NV_PAVS_VOICE_CFG_VBIN/4]==routing[1]);
+    assert(d->vp.voice_locked[0] & (1u<<3));
+    check_idle_trap(d);
+    mcpx_apu_submit_generated_volume_format(d,format);
+    assert(other[NV_PAVS_VOICE_TAR_VOLC/4]==format[3]);
+    assert(!(d->vp.voice_locked[0] & (1u<<3)));
+    check_idle_trap(d);
+    mcpx_apu_submit_generated_volume_select(d,select_volume);
+    assert(other[NV_PAVS_VOICE_TAR_VOLC/4]==select_volume[3]);
+    assert(!(d->vp.voice_locked[0] & (1u<<3)));
     trap_isr_calls=0;
     mcpx_apu_service_irqs(consume_trap_irq);
     assert(trap_isr_calls==1);
+    mcpx_apu_mmio_write(d,0x20000u+NV1BA0_PIO_SET_CURRENT_VOICE,4,4);
+    assert(mcpx_apu_mmio_read(d,NV_PAPU_FEDECMETH,4)==NV1BA0_PIO_SET_CURRENT_VOICE);
+    assert(mcpx_apu_mmio_read(d,NV_PAPU_FEDECPARAM,4)==4);
     g_state=NULL;
     check_fe_transaction(d);
     check_voice_lock(d,ram);

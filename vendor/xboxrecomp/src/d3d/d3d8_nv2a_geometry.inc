@@ -7,12 +7,12 @@
 "}\n"
 
 /* Native screen-coordinate setup consumes the original translated VS outputs. */
-#define NV2A_GEOMETRY_INPUTS \
-"cbuffer VSC:register(b1) { float4 C[192]; };\n" \
+#define NV2A_GEOMETRY_INPUTS(COUNT, SCALE, OFFSET) \
+"cbuffer VSC:register(b1) { float4 C[" COUNT "]; };\n" \
 "cbuffer Geometry:register(b2) { float4 screen,bounds,ts[4],fog; uint4 flags; float4 pointParams[2],pointSize; uint4 pointFlags,polygon; float4 raster; };\n" \
 "struct V { float4 p:SV_POSITION; float4 d0:COLOR0,d1:COLOR1,t0:TEXCOORD0,t1:TEXCOORD1,t2:TEXCOORD2,t3:TEXCOORD3; float f:FOG,sz:PSIZE; float4 b0:TEXCOORD4,b1:TEXCOORD5; };\n" \
 "struct O { float4 p:SV_POSITION; noperspective float4 d0:COLOR0,d1:COLOR1; float4 t0:TEXCOORD0,t1:TEXCOORD1,t2:TEXCOORD2,t3:TEXCOORD3; noperspective float f:TEXCOORD4; noperspective float2 z:TEXCOORD5; };\n" \
-"V toclip(V a) { [unroll] for(int j=0;j<3;j++) a.p[j]=C[58][j]!=0 ? (a.p[j]-C[59][j])/C[58][j]*a.p.w : 0; return a; }\n" \
+"V toclip(V a) { [unroll] for(int j=0;j<3;j++) a.p[j]=C[" SCALE "][j]!=0 ? (a.p[j]-C[" OFFSET "][j])/C[" SCALE "][j]*a.p.w : 0; return a; }\n" \
 "V mixv(V a,V b,float t) { V o; o.p=a.p+(b.p-a.p)*t; o.d0=a.d0+(b.d0-a.d0)*t; o.d1=a.d1+(b.d1-a.d1)*t; o.t0=a.t0+(b.t0-a.t0)*t; o.t1=a.t1+(b.t1-a.t1)*t; o.t2=a.t2+(b.t2-a.t2)*t; o.t3=a.t3+(b.t3-a.t3)*t; o.f=a.f+(b.f-a.f)*t; o.sz=a.sz+(b.sz-a.sz)*t;o.b0=a.b0+(b.b0-a.b0)*t;o.b1=a.b1+(b.b1-a.b1)*t;return o; }\n" \
 "float ff(float d) { if(fog.w==0) return 1; float f; uint mode=(uint)fog.z; if(mode==0x800 || mode==0x802) f=fog.x+exp2(d*fog.y*16)-1.5; else if(mode==0x801 || mode==0x803) f=fog.x+exp2(-d*d*fog.y*fog.y*32)-1.5; else f=fog.x+d*fog.y-1; if(mode==0x802 || mode==0x803 || mode==0x804) f=abs(f); if(isnan(f)) f=1; return saturate(f); }\n" \
 "O convert(V v) { O o=(O)0; o.p=float4((v.p.x/screen.x*2-1)*v.p.w,(1-v.p.y/screen.y*2)*v.p.w,0,v.p.w); o.d0=v.d0;o.d1=v.d1;o.f=ff(v.f);o.z=float2(v.p.z,0);o.t0=v.t0*ts[0];o.t1=v.t1*ts[1];o.t2=v.t2*ts[2];o.t3=v.t3*ts[3];return o; }\n" \
@@ -35,7 +35,7 @@
 "    [unroll] for(uint j=0;j<9;j++){p[j]=output[j];edges[j]=oe[j];points[j]=op[j];}return count;\n" \
 "}\n"
 
-#define NV2A_GEOMETRY_POLYGON(COUNT, FLAT_TINT, EARLY_ACCEPT, CLIP_XY) \
+#define NV2A_GEOMETRY_POLYGON(COUNT, FLAT_TINT, EARLY_ACCEPT, CLIP_XY, SCALE, OFFSET) \
 "uint prepare_polygon(V input[6],inout V poly[9],inout uint edges[9],inout uint points[9]) {\n" \
 "    V a[4]={(V)0,(V)0,(V)0,(V)0};a[0]=input[0];a[1]=input[2];a[2]=input[4];a[3]=input[3];\n" \
 COUNT \
@@ -47,7 +47,7 @@ EARLY_ACCEPT \
 "        if(pin){poly[n]=p;if(clipped)poly[n]=toclip(p);edges[n]=edge;points[n]=(pointMask>>i)&1;n++;}\n" \
 "        if(pin!=qin){precise float t=(0.001-p.p.w)/(q.p.w-p.p.w);poly[n]=mixv(toclip(p),toclip(q),t);edges[n]=pin?1:edge;points[n]=edge;n++;}\n" \
 "    }\n" \
-"    if(clipped) [loop] for(uint i=0;i<n;i++)poly[i].p.xyz=poly[i].p.xyz/poly[i].p.w*C[58].xyz+C[59].xyz;\n" \
+"    if(clipped) [loop] for(uint i=0;i<n;i++)poly[i].p.xyz=poly[i].p.xyz/poly[i].p.w*C[" SCALE "].xyz+C[" OFFSET "].xyz;\n" \
 CLIP_XY \
 "    return n;\n" \
 "}\n"
@@ -79,71 +79,90 @@ BACK_TINT \
 "}\n" \
 NV2A_EMIT_FILL("emit_polygon_fill", "append_fill_triangle")
 
-static const char nv2a_geometry_source[] =
-NV2A_GEOMETRY_INPUTS
-NV2A_GEOMETRY_POLYGON(
-    "    uint count=(polygon.w&255)==4?4:3,edgeMask=(polygon.w>>8)&15,pointMask=(polygon.w>>16)&15;\n",
-    "    if(flags.x!=0) [unroll] for(uint k=0;k<4;k++){a[k].d0=input[1].d0;a[k].d1=input[1].d1;a[k].b0=input[1].b0;a[k].b1=input[1].b1;}\n",
-    "    if(inside && polygon.x==0 && polygon.y==0){poly[0]=a[0];poly[1]=a[1];poly[2]=a[2];poly[3]=a[3];return count;}\n",
-    "    if(polygon.x!=0 || polygon.y!=0){n=clip_polygon_xy(poly,edges,points,n,0,0,true);n=clip_polygon_xy(poly,edges,points,n,0,screen.x,false);n=clip_polygon_xy(poly,edges,points,n,1,0,true);n=clip_polygon_xy(poly,edges,points,n,1,screen.y,false);}\n")
-NV2A_GEOMETRY_VISIBILITY(
-    "    if((front?polygon.x:polygon.y)!=mode)return false;\n",
-    "    if(flags.y!=0 && (flags.w==3 || (front && flags.w==1) || (!front && flags.w==2)))return false;\n",
-    "    if(pointFlags.z!=0 && !front) { [loop] for(uint i=0;i<n;i++){p[i].d0=p[i].b0;p[i].d1=p[i].b1;} }\n")
-NV2A_GEOMETRY_FILL
-"[maxvertexcount(21)] void main(triangleadj V input[6],inout TriangleStream<O> stream){emit_polygon_fill(input,stream);}\n"
-"[maxvertexcount(21)] void main_output(triangleadj O input[6],inout TriangleStream<O> stream){V v[6]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};output_vertices(input,v);emit_polygon_fill(v,stream);}\n"
-"void emitpoint(O a,float size,inout TriangleStream<O> stream) { if(a.p.w<=0 || any(isnan(a.p)) || any(isinf(a.p)) || !isfinite(size) || any(abs(a.p.xy)>a.p.w)) return; size=max(1,floor(size+0.5)); float2 center=float2((a.p.x/a.p.w+1)*0.5*screen.x,(1-a.p.y/a.p.w)*0.5*screen.y); center=((uint)size&1)!=0 ? floor(center)+0.5 : floor(center+0.5); [unroll] for(int k=0;k<4;k++) { float2 uv=float2(k&1,k>>1); float2 pos=center+(uv-0.5)*size; O o=a; o.p.xy=float2(pos.x/screen.x*2-1,1-pos.y/screen.y*2)*a.p.w; if(pointFlags.y!=0) o.t3=float4(uv,1,1); stream.Append(o); } stream.RestartStrip(); }\n"
-"void emit_polygon_points(V input[6],inout TriangleStream<O> stream) {\n"
-"    V p[9]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};uint e[9]={0,0,0,0,0,0,0,0,0},v[9]={0,0,0,0,0,0,0,0,0};uint n=prepare_polygon(input,p,e,v);if(!visible_polygon(p,n,1))return;\n"
-"    float slope=(polygon.z&1)!=0?polygon_depth_slope(p,n):0;\n"
-"    [loop] for(uint i=0;i<n;i++)if(v[i]!=0 && (raster.y<0 || i==(uint)raster.y)){O a=convert(p[i]);a.z.y=slope;emitpoint(a,pointFlags.x!=0?p[i].sz:pointSize.x,stream);}\n"
-"}\n"
-"[maxvertexcount(4)] void main_polygon_point(triangleadj V input[6],inout TriangleStream<O> stream){emit_polygon_points(input,stream);}\n"
-"[maxvertexcount(4)] void main_output_polygon_point(triangleadj O input[6],inout TriangleStream<O> stream){V v[6]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};output_vertices(input,v);emit_polygon_points(v,stream);}\n"
-"uint line_width() {return (uint)max(1,floor(raster.x+0.5))*(uint)raster.w;}\n"
-"void emit_wide_line(O a,O b,uint instance,uint width,inout LineStream<O> stream) {\n"
-"    float2 delta=(b.p.xy/b.p.w-a.p.xy/a.p.w)*screen.xy;\n"
-"    uint copy=(uint)raster.z+instance;float offset=(float(copy)-float(width-1)*0.5)/raster.w;float2 shift=abs(delta.x)>=abs(delta.y)?float2(0,-2*offset/screen.y):float2(2*offset/screen.x,0);O x=a,y=b;x.p.xy+=shift*x.p.w;y.p.xy+=shift*y.p.w;stream.Append(x);stream.Append(y);stream.RestartStrip();\n"
-"}\n"
-"void emit_polygon_lines(V input[6],uint instance,inout LineStream<O> stream) {\n"
-"    uint width=line_width();bool edge_instance=raster.y<0 && raster.z==0 && width>=2 && width<=16;if(edge_instance ? instance>=9 : (uint)raster.z+instance>=width)return;\n"
-"    V p[9]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};uint e[9]={0,0,0,0,0,0,0,0,0},v[9]={0,0,0,0,0,0,0,0,0};uint n=prepare_polygon(input,p,e,v);if(!visible_polygon(p,n,2))return;\n"
-"    float slope=(polygon.z&2)!=0?polygon_depth_slope(p,n):0;\n"
-"    [loop] for(uint i=0;i<n;i++)if(e[i]!=0 && (edge_instance ? i==instance : (raster.y<0 || i==(uint)raster.y))){O a=convert(p[i]),b=convert(p[next_polygon_vertex(i,n)]);a.z.y=b.z.y=slope;if(edge_instance){[loop]for(uint copy=0;copy<width;copy++)emit_wide_line(a,b,copy,width,stream);}else emit_wide_line(a,b,instance,width,stream);}\n"
-"}\n"
-"[instance(32)][maxvertexcount(32)] void main_polygon_line(triangleadj V input[6],uint id:SV_GSInstanceID,inout LineStream<O> stream){emit_polygon_lines(input,id,stream);}\n"
-"[instance(32)][maxvertexcount(32)] void main_output_polygon_line(triangleadj O input[6],uint id:SV_GSInstanceID,inout LineStream<O> stream){V v[6]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};output_vertices(input,v);emit_polygon_lines(v,id,stream);}\n"
-"void emit_line_input(V input[4],uint instance,inout LineStream<O> stream) {\n"
-"    uint width=line_width();if((uint)raster.z+instance>=width)return;\n"
-"    V a=input[1],b=input[2];if(flags.x!=0){a.d0=input[0].d0;b.d0=input[0].d0;a.d1=input[0].d1;b.d1=input[0].d1;}\n"
-"    if(a.p.w<=0.001 && b.p.w<=0.001)return;\n"
-"    if(a.p.w<=0.001 || b.p.w<=0.001){precise float t=(0.001-a.p.w)/(b.p.w-a.p.w);V clipped=mixv(toclip(a),toclip(b),t);clipped.p.xyz=clipped.p.xyz/clipped.p.w*C[58].xyz+C[59].xyz;if(a.p.w<=0.001)a=clipped;else b=clipped;}\n"
-"    a.p.xy=trunc(a.p.xy*16)/16;b.p.xy=trunc(b.p.xy*16)/16;\n"
-"    if(a.p.w<=0 || b.p.w<=0 || any(isnan(a.p)) || any(isnan(b.p)))return;\n"
-"    emit_wide_line(convert(a),convert(b),instance,width,stream);\n"
-"}\n"
-"[instance(32)][maxvertexcount(2)] void main_line(lineadj V input[4],uint id:SV_GSInstanceID,inout LineStream<O> stream){emit_line_input(input,id,stream);}\n"
-"[instance(32)][maxvertexcount(2)] void main_output_line(lineadj O input[4],uint id:SV_GSInstanceID,inout LineStream<O> stream){V v[4];[unroll]for(uint i=0;i<4;i++)v[i]=from_output(input[i]);emit_line_input(v,id,stream);}\n"
+#define NV2A_FULL_GEOMETRY_SOURCE(COUNT, SCALE, OFFSET) \
+NV2A_GEOMETRY_INPUTS(COUNT, SCALE, OFFSET) \
+NV2A_GEOMETRY_POLYGON( \
+    "    uint count=(polygon.w&255)==4?4:3,edgeMask=(polygon.w>>8)&15,pointMask=(polygon.w>>16)&15;\n", \
+    "    if(flags.x!=0) [unroll] for(uint k=0;k<4;k++){a[k].d0=input[1].d0;a[k].d1=input[1].d1;a[k].b0=input[1].b0;a[k].b1=input[1].b1;}\n", \
+    "    if(inside && polygon.x==0 && polygon.y==0){poly[0]=a[0];poly[1]=a[1];poly[2]=a[2];poly[3]=a[3];return count;}\n", \
+    "    if(polygon.x!=0 || polygon.y!=0){n=clip_polygon_xy(poly,edges,points,n,0,0,true);n=clip_polygon_xy(poly,edges,points,n,0,screen.x,false);n=clip_polygon_xy(poly,edges,points,n,1,0,true);n=clip_polygon_xy(poly,edges,points,n,1,screen.y,false);}\n", SCALE, OFFSET) \
+NV2A_GEOMETRY_VISIBILITY( \
+    "    if((front?polygon.x:polygon.y)!=mode)return false;\n", \
+    "    if(flags.y!=0 && (flags.w==3 || (front && flags.w==1) || (!front && flags.w==2)))return false;\n", \
+    "    if(pointFlags.z!=0 && !front) { [loop] for(uint i=0;i<n;i++){p[i].d0=p[i].b0;p[i].d1=p[i].b1;} }\n") \
+NV2A_GEOMETRY_FILL \
+"[maxvertexcount(21)] void main(triangleadj V input[6],inout TriangleStream<O> stream){emit_polygon_fill(input,stream);}\n" \
+"[maxvertexcount(21)] void main_output(triangleadj O input[6],inout TriangleStream<O> stream){V v[6]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};output_vertices(input,v);emit_polygon_fill(v,stream);}\n" \
+"void emitpoint(O a,float size,inout TriangleStream<O> stream) { if(a.p.w<=0 || any(isnan(a.p)) || any(isinf(a.p)) || !isfinite(size) || any(abs(a.p.xy)>a.p.w)) return; size=max(1,floor(size+0.5)); float2 center=float2((a.p.x/a.p.w+1)*0.5*screen.x,(1-a.p.y/a.p.w)*0.5*screen.y); center=((uint)size&1)!=0 ? floor(center)+0.5 : floor(center+0.5); [unroll] for(int k=0;k<4;k++) { float2 uv=float2(k&1,k>>1); float2 pos=center+(uv-0.5)*size; O o=a; o.p.xy=float2(pos.x/screen.x*2-1,1-pos.y/screen.y*2)*a.p.w; if(pointFlags.y!=0) o.t3=float4(uv,1,1); stream.Append(o); } stream.RestartStrip(); }\n" \
+"void emit_polygon_points(V input[6],inout TriangleStream<O> stream) {\n" \
+"    V p[9]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};uint e[9]={0,0,0,0,0,0,0,0,0},v[9]={0,0,0,0,0,0,0,0,0};uint n=prepare_polygon(input,p,e,v);if(!visible_polygon(p,n,1))return;\n" \
+"    float slope=(polygon.z&1)!=0?polygon_depth_slope(p,n):0;\n" \
+"    [loop] for(uint i=0;i<n;i++)if(v[i]!=0 && (raster.y<0 || i==(uint)raster.y)){O a=convert(p[i]);a.z.y=slope;emitpoint(a,pointFlags.x!=0?p[i].sz:pointSize.x,stream);}\n" \
+"}\n" \
+"[maxvertexcount(4)] void main_polygon_point(triangleadj V input[6],inout TriangleStream<O> stream){emit_polygon_points(input,stream);}\n" \
+"[maxvertexcount(4)] void main_output_polygon_point(triangleadj O input[6],inout TriangleStream<O> stream){V v[6]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};output_vertices(input,v);emit_polygon_points(v,stream);}\n" \
+"uint line_width() {return (uint)max(1,floor(raster.x+0.5))*(uint)raster.w;}\n" \
+"void emit_wide_line(O a,O b,uint instance,uint width,inout LineStream<O> stream) {\n" \
+"    float2 delta=(b.p.xy/b.p.w-a.p.xy/a.p.w)*screen.xy;\n" \
+"    uint copy=(uint)raster.z+instance;float offset=(float(copy)-float(width-1)*0.5)/raster.w;float2 shift=abs(delta.x)>=abs(delta.y)?float2(0,-2*offset/screen.y):float2(2*offset/screen.x,0);O x=a,y=b;x.p.xy+=shift*x.p.w;y.p.xy+=shift*y.p.w;stream.Append(x);stream.Append(y);stream.RestartStrip();\n" \
+"}\n" \
+"void emit_polygon_lines(V input[6],uint instance,inout LineStream<O> stream) {\n" \
+"    uint width=line_width();bool edge_instance=raster.y<0 && raster.z==0 && width>=2 && width<=16;if(edge_instance ? instance>=9 : (uint)raster.z+instance>=width)return;\n" \
+"    V p[9]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};uint e[9]={0,0,0,0,0,0,0,0,0},v[9]={0,0,0,0,0,0,0,0,0};uint n=prepare_polygon(input,p,e,v);if(!visible_polygon(p,n,2))return;\n" \
+"    float slope=(polygon.z&2)!=0?polygon_depth_slope(p,n):0;\n" \
+"    [loop] for(uint i=0;i<n;i++)if(e[i]!=0 && (edge_instance ? i==instance : (raster.y<0 || i==(uint)raster.y))){O a=convert(p[i]),b=convert(p[next_polygon_vertex(i,n)]);a.z.y=b.z.y=slope;if(edge_instance){[loop]for(uint copy=0;copy<width;copy++)emit_wide_line(a,b,copy,width,stream);}else emit_wide_line(a,b,instance,width,stream);}\n" \
+"}\n" \
+"[instance(32)][maxvertexcount(32)] void main_polygon_line(triangleadj V input[6],uint id:SV_GSInstanceID,inout LineStream<O> stream){emit_polygon_lines(input,id,stream);}\n" \
+"[instance(32)][maxvertexcount(32)] void main_output_polygon_line(triangleadj O input[6],uint id:SV_GSInstanceID,inout LineStream<O> stream){V v[6]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};output_vertices(input,v);emit_polygon_lines(v,id,stream);}\n" \
+"void emit_line_input(V input[4],uint instance,inout LineStream<O> stream) {\n" \
+"    uint width=line_width();if((uint)raster.z+instance>=width)return;\n" \
+"    V a=input[1],b=input[2];if(flags.x!=0){a.d0=input[0].d0;b.d0=input[0].d0;a.d1=input[0].d1;b.d1=input[0].d1;}\n" \
+"    if(a.p.w<=0.001 && b.p.w<=0.001)return;\n" \
+"    if(a.p.w<=0.001 || b.p.w<=0.001){precise float t=(0.001-a.p.w)/(b.p.w-a.p.w);V clipped=mixv(toclip(a),toclip(b),t);clipped.p.xyz=clipped.p.xyz/clipped.p.w*C[" SCALE "].xyz+C[" OFFSET "].xyz;if(a.p.w<=0.001)a=clipped;else b=clipped;}\n" \
+"    a.p.xy=trunc(a.p.xy*16)/16;b.p.xy=trunc(b.p.xy*16)/16;\n" \
+"    if(a.p.w<=0 || b.p.w<=0 || any(isnan(a.p)) || any(isnan(b.p)))return;\n" \
+"    emit_wide_line(convert(a),convert(b),instance,width,stream);\n" \
+"}\n" \
+"[instance(32)][maxvertexcount(2)] void main_line(lineadj V input[4],uint id:SV_GSInstanceID,inout LineStream<O> stream){emit_line_input(input,id,stream);}\n" \
+"[instance(32)][maxvertexcount(2)] void main_output_line(lineadj O input[4],uint id:SV_GSInstanceID,inout LineStream<O> stream){V v[4];[unroll]for(uint i=0;i<4;i++)v[i]=from_output(input[i]);emit_line_input(v,id,stream);}\n" \
 "[maxvertexcount(4)] void main_point(point V input[1],inout TriangleStream<O> stream){V a=input[0];a.p.xy=trunc(a.p.xy*16)/16;emitpoint(convert(a),pointFlags.x!=0?a.sz:pointSize.x,stream);}\n"
-;
 
 /* A triangle clipped against the W plane produces at most four vertices. */
-static const char nv2a_smooth_triangle_source[] =
-NV2A_GEOMETRY_INPUTS
-NV2A_GEOMETRY_POLYGON(
-    "    uint count=3,edgeMask=(polygon.w>>8)&15,pointMask=(polygon.w>>16)&15;\n",
-    "    \n",
-    "    if(inside){poly[0]=a[0];poly[1]=a[1];poly[2]=a[2];poly[3]=a[3];return count;}\n",
-    "    \n")
-NV2A_GEOMETRY_VISIBILITY(
-    "    if(mode!=0)return false;\n",
-    "    \n",
-    "    \n")
-NV2A_GEOMETRY_FILL
-"[maxvertexcount(6)] void main(triangleadj V input[6],inout TriangleStream<O> stream){if(any(isnan(float3(input[0].p.w,input[2].p.w,input[4].p.w))))return;emit_polygon_fill(input,stream);}\n"
-;
+#define NV2A_SMOOTH_GEOMETRY_SOURCE(COUNT, SCALE, OFFSET) \
+NV2A_GEOMETRY_INPUTS(COUNT, SCALE, OFFSET) \
+NV2A_GEOMETRY_POLYGON( \
+    "    uint count=3,edgeMask=(polygon.w>>8)&15,pointMask=(polygon.w>>16)&15;\n", \
+    "    \n", \
+    "    if(inside){poly[0]=a[0];poly[1]=a[1];poly[2]=a[2];poly[3]=a[3];return count;}\n", \
+    "    \n", SCALE, OFFSET) \
+NV2A_GEOMETRY_VISIBILITY( \
+    "    if(mode!=0)return false;\n", \
+    "    \n", \
+    "    \n") \
+NV2A_GEOMETRY_FILL \
+"[maxvertexcount(6)] void main(triangleadj V input[6],inout TriangleStream<O> stream){if(any(isnan(float3(input[0].p.w,input[2].p.w,input[4].p.w))))return;emit_polygon_fill(input,stream);}\n" \
+/* Odd Vulkan strip triangles arrive in cyclic order. Rotate them before \
+ * clipping to keep the original polygon start and area calculation. */ \
+"\n" \
+"[maxvertexcount(6)] void main_strip(triangle V input[3],uint primitive:SV_PrimitiveID,inout TriangleStream<O> stream) {\n" \
+"    V expanded[6]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};\n" \
+"    if(primitive&1) { expanded[0]=input[2];expanded[2]=input[0];expanded[4]=input[1]; }\n" \
+"    else { expanded[0]=input[0];expanded[2]=input[1];expanded[4]=input[2]; }\n" \
+"    if(any(isnan(float3(input[0].p.w,input[1].p.w,input[2].p.w))))return;\n" \
+"    if(all(float3(input[0].p.w,input[1].p.w,input[2].p.w)>0.001)) {\n" \
+"        V p[9]={(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0,(V)0};\n" \
+"        p[0]=expanded[0];p[1]=expanded[2];p[2]=expanded[4];\n" \
+"        if(visible_polygon(p,3,0))append_fill_triangle(convert(p[0]),convert(p[1]),convert(p[2]),stream);\n" \
+"    } else emit_polygon_fill(expanded,stream);\n" \
+"}\n"
 
+static const char nv2a_geometry_source[] = NV2A_FULL_GEOMETRY_SOURCE("192", "58", "59");
+static const char nv2a_packed_geometry_source[] = NV2A_FULL_GEOMETRY_SOURCE("2", "0", "1");
+static const char nv2a_smooth_triangle_source[] = NV2A_SMOOTH_GEOMETRY_SOURCE("192", "58", "59");
+static const char nv2a_packed_smooth_triangle_source[] = NV2A_SMOOTH_GEOMETRY_SOURCE("2", "0", "1");
+
+#undef NV2A_SMOOTH_GEOMETRY_SOURCE
+#undef NV2A_FULL_GEOMETRY_SOURCE
 #undef NV2A_GEOMETRY_FILL
 #undef NV2A_GEOMETRY_VISIBILITY
 #undef NV2A_GEOMETRY_POLYGON
@@ -266,35 +285,14 @@ HRESULT d3d8_vsh_bind_geometry(const float *constants,const NV2ANativeGeometry *
     return bind_native_geometry(constants,geometry,kind);
 }
 
-static VshCacheEntry *native_program(const DWORD *microcode,int length,uint64_t revision)
+static VshCacheEntry *native_program(const DWORD *microcode,int length,uint32_t hash)
 {
-    /* Titles often alternate vertex programs in the same transform slots. */
-    static struct {
-        DWORD words[NV2A_VS_MAX_INSTRUCTIONS * 4];
-        int length;
-        uint32_t hash;
-    } recent[2];
-    static unsigned active;
-    static uint64_t previous_revision;
-    if(previous_revision!=revision) {
-        size_t program_bytes=(size_t)length*16;
-        if(recent[active].length!=length || memcmp(recent[active].words,microcode,program_bytes)) {
-            active^=1;
-            if(recent[active].length!=length || memcmp(recent[active].words,microcode,program_bytes)) {
-                recent[active].hash=fnv1a_hash(microcode,program_bytes);
-                memcpy(recent[active].words,microcode,program_bytes);
-                recent[active].length=length;
-            }
-        }
-        previous_revision=revision;
-    }
-    uint32_t hash=recent[active].hash;
     VshCacheEntry *entry=cache_lookup(hash);
     if(!entry) entry=compile_shader(microcode,length,hash);
     return entry;
 }
 
-HRESULT d3d8_vsh_bind_native(const DWORD *microcode, int length, uint64_t revision, const float *constants, const NV2ANativeGeometry *geometry, D3D11_PRIMITIVE_TOPOLOGY topology, uint32_t *inputs_read)
+HRESULT d3d8_vsh_bind_native(const DWORD *microcode, int length, uint32_t hash, const float *constants, const NV2ANativeGeometry *geometry, D3D11_PRIMITIVE_TOPOLOGY topology, uint32_t *inputs_read)
 {
     if(!inputs_read) return E_INVALIDARG;
     unsigned kind;
@@ -304,7 +302,7 @@ HRESULT d3d8_vsh_bind_native(const DWORD *microcode, int length, uint64_t revisi
     else return E_INVALIDARG;
     ID3D11Device *device=d3d8_GetD3D11Device();
     ID3D11DeviceContext *ctx=d3d8_GetD3D11Context();
-    VshCacheEntry *entry=native_program(microcode,length,revision);
+    VshCacheEntry *entry=native_program(microcode,length,hash);
     if(!entry) return E_FAIL;
     HRESULT hr;
     if(!entry->native_layout) {

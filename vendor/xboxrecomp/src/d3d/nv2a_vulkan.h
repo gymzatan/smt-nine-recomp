@@ -39,6 +39,9 @@ int nvk_image_upload(NvkImage *image,const void *pixels,size_t pitch);
 /* Fill packed rows immediately. The writer must not call into this device. */
 typedef void (*NvkTextureWriter)(void *destination,size_t pitch,const void *source);
 int nvk_image_upload_written(NvkImage *image,NvkTextureWriter write,const void *source);
+/* The base-level blocks are decoded to the original BGRA bytes. */
+typedef enum NvkDxtFormat { NVK_DXT1, NVK_DXT5 } NvkDxtFormat;
+int nvk_image_upload_dxt(NvkImage *image,const void *blocks,size_t bytes,NvkDxtFormat format);
 int nvk_image_read(NvkImage *image,void *pixels,size_t pitch);
 /* Read the same [left, top, right, bottom) rectangle of every layer or slice. */
 int nvk_image_read_rect(NvkImage *image,void *pixels,size_t pitch,const int32_t bounds[4]);
@@ -84,8 +87,13 @@ int nvk_image_copy_rect(NvkImage *source,NvkImage *destination,
 NvkShader *nvk_shader_create(const char *source,const char *entry,
                              VkShaderStageFlagBits stage);
 void nvk_shader_destroy(NvkShader *shader);
-/* Packed NV2A vertex rows follow the decoded input mask in ascending order. */
+typedef struct NvkVertexStreams {
+    uint32_t current_slots,stride,offsets[16];
+} NvkVertexStreams;
+/* Current slots index the packed row in ascending mask order. Their mask
+ * and the validated packed28 format determine the FIFO's byte offsets. */
 unsigned nvk_shader_vertex_attributes(NvkShader *shader,uint32_t input_mask,
+                                      const NvkVertexStreams *split,
                                       VkVertexInputAttributeDescription attributes[16]);
 /* Same device's support for float4 position, BGRA UNORM and float2 UV. */
 int nvk_packed28_vertex_input_supported(void);
@@ -152,9 +160,13 @@ int nvk_read_upload(uint64_t generation,uint32_t offset,void *output,size_t byte
 NvkQuery *nvk_query_create(void);
 int nvk_query_result(NvkQuery *query,uint64_t *samples,int wait);
 void nvk_query_destroy(NvkQuery *query);
-/* 0 fails, 1 presents, 2 retains the request for the existing retry. */
+/* One window thread owns presentation and close. Enter with the recording
+ * lock held once; the driver present releases and then reacquires it.
+ * 0 fails, 1 presents, 2 retains the request for the existing retry. */
+struct _RTL_CRITICAL_SECTION;
 int nvk_window_present(void *window,NvkImage *image,unsigned width,
-                        unsigned height,const int32_t bounds[4],int vsync);
+                        unsigned height,const int32_t bounds[4],int vsync,
+                        struct _RTL_CRITICAL_SECTION *recording_lock);
 void nvk_window_close(void);
 
 #ifdef __cplusplus

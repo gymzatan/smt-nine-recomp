@@ -370,6 +370,15 @@ void ptimer_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
  * PFB - framebuffer / memory control (from xemu pfb.c)
  * ============================================================ */
 
+#define NV2A_PFB_MMIO_OFFSET 0x100000u
+/* The write-combine buffer never reports a pending flush. The native group
+ * can read the same response without entering the general MMIO dispatcher. */
+const struct {
+    uint32_t offset;
+    uint32_t value;
+    uint32_t register_offset;
+} nv2a_pfb_wbc_read = { NV2A_PFB_MMIO_OFFSET + NV_PFB_WBC, 0, NV_PFB_WBC };
+
 uint64_t pfb_read(void *opaque, hwaddr addr, unsigned int size)
 {
     NV2AState *d = (NV2AState *)opaque;
@@ -380,7 +389,7 @@ uint64_t pfb_read(void *opaque, hwaddr addr, unsigned int size)
         r = memory_region_size(d->vram);
         break;
     case NV_PFB_WBC:
-        r = 0; /* Flush not pending */
+        r = nv2a_pfb_wbc_read.value;
         break;
     default:
         r = d->pfb.regs[addr];
@@ -889,18 +898,6 @@ static void pgraph_class_method(NV2AState *d, uint32_t subchannel,
 static void pgraph_kelvin_method(NV2AState *d, uint32_t subchannel,
                                  uint32_t method, uint32_t param);
 
-static uint32_t pgraph_publish_context(NV2AState *d, uint32_t subchannel)
-{
-    struct PGRAPHState *pg = &d->pgraph;
-    const uint32_t *context = &pg->regs[NV_PGRAPH_CTX_CACHE1 + subchannel * 4];
-    pg->regs[NV_PGRAPH_CTX_SWITCH1] = context[0x00];
-    pg->regs[NV_PGRAPH_CTX_SWITCH2] = context[0x20];
-    pg->regs[NV_PGRAPH_CTX_SWITCH3] = context[0x40];
-    pg->regs[NV_PGRAPH_CTX_SWITCH4] = context[0x60];
-    pg->regs[NV_PGRAPH_CTX_SWITCH5] = context[0x80];
-    return pg->regs[NV_PGRAPH_CTX_SWITCH1] & NV_PGRAPH_CTX_SWITCH1_GRCLASS;
-}
-
 static
 #ifdef _MSC_VER
 __forceinline
@@ -925,7 +922,7 @@ void pgraph_dispatch_method(NV2AState *d, uint32_t subchannel, uint32_t method,
     }
     if (native_vertex_load) {
         pgraph_publish_context(d, subchannel);
-        nv2a_pb_exec_vertex_load(method == NV097_SET_TRANSFORM_PROGRAM_LOAD, param);
+        nv2a_pb_exec_vertex_load(subchannel, method == NV097_SET_TRANSFORM_PROGRAM_LOAD, param);
         goto complete_notify;
     }
     uint32_t graphics_class = context_published
@@ -941,6 +938,12 @@ void pgraph_dispatch_method(NV2AState *d, uint32_t subchannel, uint32_t method,
                 pgraph_stop(subchannel, graphics_class, method, param);
             return;
         }
+        if ((method == NV097_SET_TRANSFORM_PROGRAM_LOAD ||
+             method == NV097_SET_TRANSFORM_CONSTANT_LOAD) &&
+            d->pfifo.method_consumer == nv2a_pb_exec_method) {
+            nv2a_pb_exec_vertex_load(subchannel, method == NV097_SET_TRANSFORM_PROGRAM_LOAD, param);
+            goto complete_notify;
+        }
         if (!ordinary_notify) {
             unsigned reg = nv2a_combiner_register(method);
             if (reg) {
@@ -953,7 +956,11 @@ void pgraph_dispatch_method(NV2AState *d, uint32_t subchannel, uint32_t method,
                 return;
             }
         }
-        pgraph_kelvin_method(d, subchannel, method, param);
+        unsigned input = nv2a_vertex_input_slot(method);
+        if (input && d->pfifo.method_consumer == nv2a_pb_exec_method)
+            nv2a_pb_exec_vertex_input(subchannel, method, param, input);
+        else
+            pgraph_kelvin_method(d, subchannel, method, param);
     } else {
         pgraph_class_method(d, subchannel, method, param, graphics_class);
     }
@@ -1107,56 +1114,31 @@ static void pgraph_class_method(NV2AState *d, uint32_t subchannel,
     pgraph_stop(subchannel, graphics_class, method, param);
 }
 
+/* Each 16-byte constant block describes one XYZW row. Direct and
+ * diagnostic method calls use the same mapping as the FIFO. */
+unsigned nv2a_vertex_input_slot(uint32_t method)
+{
+#define TEXGEN_ROWS(base) (base), (base) + 1, (base) + 2, (base) + 3
+    static const uint8_t slot[] = {
+        [NV097_SET_TEXGEN_PLANE_S / 16] =
+            TEXGEN_ROWS(NV_IGRAPH_XF_XFCTX_TG0MAT), TEXGEN_ROWS(NV_IGRAPH_XF_XFCTX_TG1MAT),
+            TEXGEN_ROWS(NV_IGRAPH_XF_XFCTX_TG2MAT), TEXGEN_ROWS(NV_IGRAPH_XF_XFCTX_TG3MAT),
+        [NV097_SET_VIEWPORT_OFFSET / 16] = NV_IGRAPH_XF_XFCTX_VPOFF,
+        [NV097_SET_VIEWPORT_SCALE / 16] = NV_IGRAPH_XF_XFCTX_VPSCL,
+        [NV097_SET_VERTEX_DATA_ARRAY_OFFSET / 16] =
+            NV2A_INPUT_OFFSET, NV2A_INPUT_OFFSET, NV2A_INPUT_OFFSET, NV2A_INPUT_OFFSET,
+        [NV097_SET_VERTEX_DATA_ARRAY_FORMAT / 16] =
+            NV2A_INPUT_FORMAT, NV2A_INPUT_FORMAT, NV2A_INPUT_FORMAT, NV2A_INPUT_FORMAT,
+    };
+#undef TEXGEN_ROWS
+    return method / 16 < sizeof slot ? slot[method / 16] : 0;
+}
+
 static void pgraph_kelvin_method(NV2AState *d, uint32_t subchannel,
                                  uint32_t method, uint32_t param)
 {
     const uint32_t graphics_class = NV_KELVIN_PRIMITIVE;
     struct PGRAPHState *pg = &d->pgraph;
-    /* Original LT context products arrive independently of D3D8 API state. */
-    if(method>=NV097_SET_POLYGON_STIPPLE_PATTERN && method<NV097_SET_POLYGON_STIPPLE_PATTERN+128) {
-        pg->polygon_stipple[(method-NV097_SET_POLYGON_STIPPLE_PATTERN)/4]=param;return;
-    }
-    if (method >= NV097_SET_SCENE_AMBIENT_COLOR && method < NV097_SET_SCENE_AMBIENT_COLOR + 12) {
-        pg->ltctxa[NV_IGRAPH_XF_LTCTXA_FR_AMB][(method-NV097_SET_SCENE_AMBIENT_COLOR)/4]=param; return;
-    }
-    if (method >= NV097_SET_MATERIAL_EMISSION && method < NV097_SET_MATERIAL_EMISSION + 12) {
-        pg->ltctxa[NV_IGRAPH_XF_LTCTXA_CM_COL][(method-NV097_SET_MATERIAL_EMISSION)/4]=param; return;
-    }
-    if (method >= NV097_SET_BACK_SCENE_AMBIENT_COLOR && method < NV097_SET_BACK_SCENE_AMBIENT_COLOR + 12) {
-        pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BR_AMB][(method-NV097_SET_BACK_SCENE_AMBIENT_COLOR)/4]=param; return;
-    }
-    if (method >= NV097_SET_BACK_MATERIAL_EMISSION && method < NV097_SET_BACK_MATERIAL_EMISSION + 12) {
-        pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL][(method-NV097_SET_BACK_MATERIAL_EMISSION)/4]=param; return;
-    }
-    if (method >= NV097_SET_SPECULAR_PARAMS_BACK && method < NV097_SET_SPECULAR_PARAMS_BACK + 24) {
-        memcpy(&pg->back_specular_params[(method-NV097_SET_SPECULAR_PARAMS_BACK)/4],&param,4); return;
-    }
-    if (method >= NV097_SET_BACK_LIGHT_AMBIENT_COLOR && method < NV097_SET_BACK_LIGHT_AMBIENT_COLOR + 8*64) {
-        unsigned light=(method-NV097_SET_BACK_LIGHT_AMBIENT_COLOR)/64;
-        unsigned part=(method-NV097_SET_BACK_LIGHT_AMBIENT_COLOR)%64;
-        if (part >= 36) pgraph_stop(subchannel,graphics_class,method,param);
-        pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_BAMB+light*6+part/12][(part%12)/4]=param; return;
-    }
-    if (method >= NV097_SET_SPECULAR_PARAMS && method < NV097_SET_SPECULAR_PARAMS + 24) {
-        memcpy(&pg->specular_params[(method-NV097_SET_SPECULAR_PARAMS)/4],&param,4); return;
-    }
-    if (method >= NV097_SET_LIGHT_AMBIENT_COLOR && method < NV097_SET_LIGHT_AMBIENT_COLOR + 8*128) {
-        unsigned light=(method-NV097_SET_LIGHT_AMBIENT_COLOR)/128;
-        unsigned part=(method-NV097_SET_LIGHT_AMBIENT_COLOR)%128;
-        if (part < 36) pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_AMB+light*6+part/12][(part%12)/4]=param;
-        else if (part == 36) pg->ltc1[NV_IGRAPH_XF_LTC1_r0+light][0]=param;
-        else if (part < 48) memcpy(&pg->light_infinite_half_vector[light][(part-40)/4],&param,4);
-        else if (part < 64) {
-            if (part < 52) memcpy(&pg->light_infinite_half_vector[light][2],&param,4);
-            else memcpy(&pg->light_infinite_direction[light][(part-52)/4],&param,4);
-        }
-        else if (part < 76) pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_K+light*2][(part-64)/4]=param;
-        else if (part < 92) pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_SPT+light*2][(part-76)/4]=param;
-        else if (part < 104) memcpy(&pg->light_local_position[light][(part-92)/4],&param,4);
-        else if (part < 116) memcpy(&pg->light_local_attenuation[light][(part-104)/4],&param,4);
-        else pgraph_stop(subchannel,graphics_class,method,param);
-        return;
-    }
     /* Consume the existing GPU's DMA identities, before pixels arrive. */
     switch (method) {
     case NV097_SET_CONTEXT_DMA_NOTIFIES: pg->dma_notifies = param; return;
@@ -1507,6 +1489,51 @@ static void pgraph_kelvin_method(NV2AState *d, uint32_t subchannel,
                &param, sizeof(param));
         return;
     }
+    /* Original LT context products arrive independently of D3D8 API state. */
+    if(method>=NV097_SET_POLYGON_STIPPLE_PATTERN && method<NV097_SET_POLYGON_STIPPLE_PATTERN+128) {
+        pg->polygon_stipple[(method-NV097_SET_POLYGON_STIPPLE_PATTERN)/4]=param;return;
+    }
+    if (method >= NV097_SET_SCENE_AMBIENT_COLOR && method < NV097_SET_SCENE_AMBIENT_COLOR + 12) {
+        pg->ltctxa[NV_IGRAPH_XF_LTCTXA_FR_AMB][(method-NV097_SET_SCENE_AMBIENT_COLOR)/4]=param; return;
+    }
+    if (method >= NV097_SET_MATERIAL_EMISSION && method < NV097_SET_MATERIAL_EMISSION + 12) {
+        pg->ltctxa[NV_IGRAPH_XF_LTCTXA_CM_COL][(method-NV097_SET_MATERIAL_EMISSION)/4]=param; return;
+    }
+    if (method >= NV097_SET_BACK_SCENE_AMBIENT_COLOR && method < NV097_SET_BACK_SCENE_AMBIENT_COLOR + 12) {
+        pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BR_AMB][(method-NV097_SET_BACK_SCENE_AMBIENT_COLOR)/4]=param; return;
+    }
+    if (method >= NV097_SET_BACK_MATERIAL_EMISSION && method < NV097_SET_BACK_MATERIAL_EMISSION + 12) {
+        pg->ltctxa[NV_IGRAPH_XF_LTCTXA_BCM_COL][(method-NV097_SET_BACK_MATERIAL_EMISSION)/4]=param; return;
+    }
+    if (method >= NV097_SET_SPECULAR_PARAMS_BACK && method < NV097_SET_SPECULAR_PARAMS_BACK + 24) {
+        memcpy(&pg->back_specular_params[(method-NV097_SET_SPECULAR_PARAMS_BACK)/4],&param,4); return;
+    }
+    if (method >= NV097_SET_BACK_LIGHT_AMBIENT_COLOR && method < NV097_SET_BACK_LIGHT_AMBIENT_COLOR + 8*64) {
+        unsigned light=(method-NV097_SET_BACK_LIGHT_AMBIENT_COLOR)/64;
+        unsigned part=(method-NV097_SET_BACK_LIGHT_AMBIENT_COLOR)%64;
+        if (part >= 36) pgraph_stop(subchannel,graphics_class,method,param);
+        pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_BAMB+light*6+part/12][(part%12)/4]=param; return;
+    }
+    if (method >= NV097_SET_SPECULAR_PARAMS && method < NV097_SET_SPECULAR_PARAMS + 24) {
+        memcpy(&pg->specular_params[(method-NV097_SET_SPECULAR_PARAMS)/4],&param,4); return;
+    }
+    if (method >= NV097_SET_LIGHT_AMBIENT_COLOR && method < NV097_SET_LIGHT_AMBIENT_COLOR + 8*128) {
+        unsigned light=(method-NV097_SET_LIGHT_AMBIENT_COLOR)/128;
+        unsigned part=(method-NV097_SET_LIGHT_AMBIENT_COLOR)%128;
+        if (part < 36) pg->ltctxb[NV_IGRAPH_XF_LTCTXB_L0_AMB+light*6+part/12][(part%12)/4]=param;
+        else if (part == 36) pg->ltc1[NV_IGRAPH_XF_LTC1_r0+light][0]=param;
+        else if (part < 48) memcpy(&pg->light_infinite_half_vector[light][(part-40)/4],&param,4);
+        else if (part < 64) {
+            if (part < 52) memcpy(&pg->light_infinite_half_vector[light][2],&param,4);
+            else memcpy(&pg->light_infinite_direction[light][(part-52)/4],&param,4);
+        }
+        else if (part < 76) pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_K+light*2][(part-64)/4]=param;
+        else if (part < 92) pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_SPT+light*2][(part-76)/4]=param;
+        else if (part < 104) memcpy(&pg->light_local_position[light][(part-92)/4],&param,4);
+        else if (part < 116) memcpy(&pg->light_local_attenuation[light][(part-104)/4],&param,4);
+        else pgraph_stop(subchannel,graphics_class,method,param);
+        return;
+    }
     if (d->pfifo.method_consumer) {
         d->pfifo.method_consumer(subchannel, method, param, NULL);
         return;
@@ -1656,6 +1683,14 @@ void nv2a_stub_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     .ops    = { .read = nv2a_stub_read, .write = nv2a_stub_write }, \
 }
 
+#define NV2A_USER_MMIO_OFFSET 0x800000u
+const uint32_t nv2a_user_dma_put = NV2A_USER_MMIO_OFFSET + NV_USER_DMA_PUT;
+/* The Win64 USER read supplies this same channel-zero register to user_read. */
+const struct {
+    uint32_t offset;
+    uint32_t register_offset;
+} nv2a_user_dma_get = { NV2A_USER_MMIO_OFFSET + NV_USER_DMA_GET, NV_USER_DMA_GET };
+
 const NV2ABlockInfo blocktable[NV_NUM_BLOCKS] = {
     ENTRY(PMC,      pmc,      0x000000, 0x001000),
     ENTRY(PBUS,     pbus,     0x001000, 0x001000),
@@ -1669,7 +1704,7 @@ const NV2ABlockInfo blocktable[NV_NUM_BLOCKS] = {
     STUB_ENTRY(PTV,           0x00d000, 0x001000),
     STUB_ENTRY(PRMFB,         0x0a0000, 0x020000),
     STUB_ENTRY(PRMVIO,        0x0c0000, 0x001000),
-    ENTRY(PFB,      pfb,      0x100000, 0x001000),
+    ENTRY(PFB,      pfb,      NV2A_PFB_MMIO_OFFSET, 0x001000),
     STUB_ENTRY(PSTRAPS,       0x101000, 0x001000),
     ENTRY(PGRAPH,   pgraph,   0x400000, 0x002000),
     ENTRY(PCRTC,    pcrtc,    0x600000, 0x001000),
@@ -1679,7 +1714,7 @@ const NV2ABlockInfo blocktable[NV_NUM_BLOCKS] = {
     /* NV_PRAMIN = 19 */
     { .name = NULL },
     /* NV_USER = 20 */
-    ENTRY(USER,     user,     0x800000, 0x800000),
+    ENTRY(USER,     user,     NV2A_USER_MMIO_OFFSET, 0x800000),
 };
 
 #undef ENTRY
@@ -1725,10 +1760,19 @@ static QemuMutex *nv2a_register_lock(NV2AState *d, int block, hwaddr addr, bool 
     return &d->pfifo.lock;
 }
 
+static inline int nv2a_first_register_block(hwaddr addr)
+{
+    /* Earlier blocks end below these two apertures. Keep table order
+     * within each region so overlapping PFIFO entries retain priority. */
+    if (addr < blocktable[NV_PFB].offset)
+        return 0;
+    return addr < blocktable[NV_USER].offset ? NV_PFB : NV_USER;
+}
+
 uint64_t nv2a_mmio_read(NV2AState *d, hwaddr addr, unsigned int size)
 {
     /* Find which block handles this address */
-    for (int i = 0; i < NV_NUM_BLOCKS; i++) {
+    for (int i = nv2a_first_register_block(addr); i < NV_NUM_BLOCKS; i++) {
         if (!blocktable[i].name) continue;
         if (addr >= blocktable[i].offset &&
             addr < blocktable[i].offset + blocktable[i].size) {
@@ -1752,7 +1796,7 @@ uint64_t nv2a_mmio_read(NV2AState *d, hwaddr addr, unsigned int size)
 
 void nv2a_mmio_write(NV2AState *d, hwaddr addr, uint64_t val, unsigned int size)
 {
-    for (int i = 0; i < NV_NUM_BLOCKS; i++) {
+    for (int i = nv2a_first_register_block(addr); i < NV_NUM_BLOCKS; i++) {
         if (!blocktable[i].name) continue;
         if (addr >= blocktable[i].offset &&
             addr < blocktable[i].offset + blocktable[i].size) {

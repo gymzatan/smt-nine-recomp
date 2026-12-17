@@ -189,6 +189,14 @@ ULONG __stdcall xbox_RtlCompareMemoryUlong(PVOID Source, ULONG Length, ULONG Pat
  */
 #define XBOX_CS_TABLE_SIZE 4096
 
+#if defined(_MSC_VER)
+#define XBOX_CS_NOINLINE __declspec(noinline)
+#define XBOX_CS_INLINE __forceinline
+#else
+#define XBOX_CS_NOINLINE __attribute__((noinline))
+#define XBOX_CS_INLINE inline
+#endif
+
 typedef struct {
     volatile uintptr_t key;      /* published guest critical section; 0 means free */
     CRITICAL_SECTION cs;
@@ -254,39 +262,19 @@ static BOOL CALLBACK xbox_cs_single_init(PINIT_ONCE o, PVOID p, PVOID *c)
     return TRUE;
 }
 
-static XBOX_CS_SLOT* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
+static XBOX_CS_NOINLINE void xbox_cs_initialize_mode(void)
 {
-    if (g_cs_single_mode < 0) {
-        const char* mode = getenv("RECOMP_CS_MODE");
-        g_cs_single_mode = (mode && !strcmp(mode, "single")) ? 1 : 0;
-        if (g_cs_single_mode)
-            fprintf(stderr, "  [CS] RECOMP_CS_MODE=single: every guest lock "
-                            "shares one recursive lock\n");
-    }
-    if (g_cs_single_mode) {
-        if (!guest)
-            return NULL;
-        InitOnceExecuteOnce(&g_cs_single_once, xbox_cs_single_init, NULL, NULL);
-        return &g_cs_single;
-    }
-    uintptr_t key = (uintptr_t)guest;
+    const char* mode = getenv("RECOMP_CS_MODE");
+    g_cs_single_mode = (mode && !strcmp(mode, "single")) ? 1 : 0;
+    if (g_cs_single_mode)
+        fprintf(stderr, "  [CS] RECOMP_CS_MODE=single: every guest lock "
+                        "shares one recursive lock\n");
+}
+
+static XBOX_CS_NOINLINE XBOX_CS_SLOT* xbox_cs_create_shadow(uintptr_t key, size_t home)
+{
     XBOX_CS_SLOT* found = NULL;
-    size_t home, i;
-
-    if (!key)
-        return NULL;
-    home = (size_t)((key >> 4) % XBOX_CS_TABLE_SIZE);
-
-    /* Live entries are published once and survive until checkpoint rewind
-     * has parked all users and released the restored owners. */
-    for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
-        XBOX_CS_SLOT *slot = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
-        uintptr_t published = xbox_cs_read_key(slot);
-        if (published == key)
-            return slot;
-        if (!published)
-            break;
-    }
+    size_t i;
 
     AcquireSRWLockExclusive(&g_cs_table_lock);
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
@@ -308,6 +296,39 @@ static XBOX_CS_SLOT* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
                  "are unprotected", XBOX_CS_TABLE_SIZE);
     }
     return found;
+}
+
+static XBOX_CS_INLINE XBOX_CS_SLOT* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
+{
+    if (g_cs_single_mode) {
+        if (g_cs_single_mode < 0)
+            xbox_cs_initialize_mode();
+        if (g_cs_single_mode) {
+            if (!guest)
+                return NULL;
+            InitOnceExecuteOnce(&g_cs_single_once, xbox_cs_single_init, NULL, NULL);
+            return &g_cs_single;
+        }
+    }
+    uintptr_t key = (uintptr_t)guest;
+    if (!key)
+        return NULL;
+    const size_t home = (key >> 4) % XBOX_CS_TABLE_SIZE;
+    size_t index = home;
+
+    /* Live entries are published once and survive until checkpoint rewind
+     * has parked all users and released the restored owners. */
+    do {
+        XBOX_CS_SLOT *slot = &g_cs_table[index];
+        uintptr_t published = xbox_cs_read_key(slot);
+        if (published == key)
+            return slot;
+        if (!published)
+            break;
+        index = (index + 1) % XBOX_CS_TABLE_SIZE;
+    } while (index != home);
+
+    return xbox_cs_create_shadow(key, home);
 }
 
 /* Contention is worth saying out loud.
@@ -486,18 +507,9 @@ static void xbox_cs_clear_owner(XBOX_CS_SLOT* slot)
 
 extern int guest_cpu_is_held(void);
 extern void guest_cpu_join(void);
-VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+static XBOX_CS_NOINLINE void xbox_cs_enter_contended(XBOX_CS_SLOT* slot, PRTL_CRITICAL_SECTION guest)
 {
-    XBOX_CS_SLOT* slot = xbox_cs_shadow(CriticalSection);
-    if (!slot)
-        return;
     CRITICAL_SECTION* cs = &slot->cs;
-    if (ReadAcquire(&g_crt_lock_trace_mode))
-        crt_lock_trace("take", CriticalSection);
-    if (TryEnterCriticalSection(cs)) {
-        xbox_cs_note_owner(slot);
-        return;
-    }
     int released=guest_cpu_is_held() && xbox_CurrentIrql()<DISPATCH_LEVEL;
     if (released) guest_cpu_part();
     int report_contention = xbox_cs_claim_contention_report();
@@ -505,12 +517,12 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         fprintf(stderr, "  [CS] thread %lu waiting on guest lock 0x%08X"
                         " (held by thread %lu)\n",
                 GetCurrentThreadId(),
-                (uint32_t)((uintptr_t)CriticalSection
+                (uint32_t)((uintptr_t)guest
                            - (uintptr_t)g_xbox_mem_offset),
                 (unsigned long)(uintptr_t)cs->OwningThread);
         {
             int idx = xbox_crt_lock_index(
-                (uint32_t)((uintptr_t)CriticalSection
+                (uint32_t)((uintptr_t)guest
                            - (uintptr_t)g_xbox_mem_offset));
             if (idx >= 0)
                 fprintf(stderr, "  [CS]   that is CRT lock %d\n", idx);
@@ -532,11 +544,26 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     if (report_contention) {
         fprintf(stderr, "  [CS] thread %lu acquired 0x%08X\n",
                 GetCurrentThreadId(),
-                (uint32_t)((uintptr_t)CriticalSection
+                (uint32_t)((uintptr_t)guest
                            - (uintptr_t)g_xbox_mem_offset));
         fflush(stderr);
     }
     if (released) guest_cpu_join();
+}
+
+VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+{
+    XBOX_CS_SLOT* slot = xbox_cs_shadow(CriticalSection);
+    if (!slot)
+        return;
+    CRITICAL_SECTION* cs = &slot->cs;
+    if (ReadAcquire(&g_crt_lock_trace_mode))
+        crt_lock_trace("take", CriticalSection);
+    if (TryEnterCriticalSection(cs)) {
+        xbox_cs_note_owner(slot);
+        return;
+    }
+    xbox_cs_enter_contended(slot, CriticalSection);
 }
 
 VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)

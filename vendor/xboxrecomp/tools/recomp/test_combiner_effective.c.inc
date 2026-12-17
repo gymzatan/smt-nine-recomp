@@ -362,7 +362,7 @@ static void verify_dxt_block_work(void) {
 static HwVertexBatch *lru_append(unsigned identity,unsigned selected,unsigned visits) {
     s_gpu.idx_count=6;s_gpu.inline_active=0;
     for(unsigned i=0;i<6;i++)s_gpu.idx[i]=identity*8+i;
-    int hit=-1;lru_selection_visits=0;HwVertexBatch *entry=hw_vertex_batch_begin(0,0,&hit);
+    int hit=-1;lru_selection_visits=0;HwVertexBatch *entry=hw_vertex_batch_begin(0,&hit);
     HwVertexBatch *expected=&s_hw_vertex_batches[selected/HW_VERTEX_CACHE_WAYS][selected%HW_VERTEX_CACHE_WAYS];
     if(entry!=expected || hit || lru_selection_visits!=visits){fprintf(stderr,"[VERTEX LRU] identity=%u selected=%td expected=%u visits=%u expected=%u hit=%d\n",identity,entry-&s_hw_vertex_batches[0][0],selected,lru_selection_visits,visits,hit);exit(5);}
     memset(entry->data+6*4,0,6*4);entry->valid=1;return entry;
@@ -375,30 +375,37 @@ static void verify_original_vertex_lru_selection(void) {
     for(unsigned i=0;i<6;i++)s_gpu.idx[i]=i;
     memset(&s_gpu.attr[0],0,sizeof s_gpu.attr[0]);
     int matched=0;
-    HwVertexBatch *constant=hw_vertex_batch_begin(1,1,&matched);
+    HwVertexBatch *constant=hw_vertex_batch_begin(1,&matched);
     assert(constant && !matched);constant->valid=1;
     s_gpu.imm_attr[1][0]=19.0f;
-    assert(hw_vertex_batch_begin(1,1,&matched)==constant && matched);
+    assert(hw_vertex_batch_begin(1,&matched)==constant && matched);
     /* Disabled inputs ignore stale array state, keeping current bits exact. */
     s_gpu.attr[0]=(VertexAttr){.offset=0x80030000u,.dma_offset=0x90001234u,.dma_bound=1,.type=2,.stride=16};
-    assert(hw_vertex_batch_begin(1,1,&matched)==constant && matched);
+    assert(hw_vertex_batch_begin(1,&matched)==constant && matched);
+    /* The hash samples indices 0, 3 and 5. An interior change must
+     * still miss, and the original sequence must retain its cached rows. */
+    assert(hw_vertex_key_attributes(constant->key_words)==1);
+    s_gpu.idx[2]^=1;
+    assert(hw_vertex_batch_begin(1,&matched)!=constant && !matched);
+    s_gpu.idx[2]^=1;
+    assert(hw_vertex_batch_begin(1,&matched)==constant && matched);
     /* Preserve the stored hash to exercise the collision comparison itself. */
     constant->key[constant->key_words-1]^=0x80000000u;
-    assert(hw_vertex_batch_begin(1,1,&matched)!=constant && !matched);
+    assert(hw_vertex_batch_begin(1,&matched)!=constant && !matched);
     /* DMA resolution precedes caching. Keep the resolved address and layout
      * in the key while accepting equivalent DMA encodings. */
     s_gpu.attr[0].size=4;
-    HwVertexBatch *array=hw_vertex_batch_begin(1,1,&matched);
+    HwVertexBatch *array=hw_vertex_batch_begin(1,&matched);
     assert(array && !matched);hw_vertex_batch_end(array,1);
     s_gpu.attr[0].dma_offset=0x12345678u;s_gpu.attr[0].dma_bound=0;
-    assert(hw_vertex_batch_begin(1,1,&matched)==array && matched);
+    assert(hw_vertex_batch_begin(1,&matched)==array && matched);
     s_gpu.attr[0].offset+=4096;
-    assert(hw_vertex_batch_begin(1,1,&matched)!=array && !matched);
+    assert(hw_vertex_batch_begin(1,&matched)!=array && !matched);
     s_gpu.attr[0].offset-=4096;
     const uint32_t array_words[]={s_gpu.attr[0].offset,2,4,16};
     memcpy(s_gpu.imm_attr[0],array_words,sizeof array_words);
     s_gpu.attr[0].size=0;
-    assert(hw_vertex_batch_begin(1,1,&matched)!=array && !matched);
+    assert(hw_vertex_batch_begin(1,&matched)!=array && !matched);
     hw_free_vertex_batches();
     lru_append(1,0,1); /* firstzero wins the original unsigned minimum tie. */
     hw_free_vertex_batches();
@@ -414,7 +421,7 @@ static void verify_original_vertex_lru_selection(void) {
     lru_append(601,5,512); /* strictless retains earliest equalminimum. */
     /* Clockwrap can create used0 with live data: preserve original choice. */
     s_hw_vertex_cache_clock=UINT64_MAX;
-    int hit=0;lru_selection_visits=0;HwVertexBatch *entry=hw_vertex_batch_begin(0,0,&hit);
+    int hit=0;lru_selection_visits=0;HwVertexBatch *entry=hw_vertex_batch_begin(0,&hit);
     assert(hit && entry==&s_hw_vertex_batches[1][1] && !entry->used && !lru_selection_visits);
     lru_append(602,5,6);
     hw_free_vertex_batches();assert(!s_hw_vertex_batches[0][0].used);
@@ -479,16 +486,16 @@ static void verify_owner_mark_work(void) {
     HwColor *a=owner_color(0x20000),*b=owner_color(0x20020),*c=owner_color(0xb0000),*marked=owner_color(0x20040);
     a->dirty=b->dirty=c->dirty=marked->dirty=0;
     a->upload_needed=b->upload_needed=c->upload_needed=0;marked->upload_needed=1;
-    owner_mark_checks=0;hw_begin_color_write(a);
+    owner_mark_checks=0;hw_begin_color_write(a,HW_KEEP_COLOR);
     if(owner_mark_checks!=2){fprintf(stderr,"[OWNER MARK] actual rangechecks=%u expected2\n",owner_mark_checks);exit(5);}
     assert(!a->upload_needed && b->upload_needed && !c->upload_needed && marked->upload_needed);
-    owner_mark_checks=0;hw_begin_color_write(a);assert(owner_mark_checks==1); /* only unmarkeddisjoint stilltested */
+    owner_mark_checks=0;hw_begin_color_write(a,HW_KEEP_COLOR);assert(owner_mark_checks==1); /* only unmarkeddisjoint stilltested */
     /* Originalupload clearsaliasflag; next actualwrite invalidatesit again. */
-    hw_upload_color(b,0);assert(!b->upload_needed);owner_mark_checks=0;hw_begin_color_write(a);assert(owner_mark_checks==2 && b->upload_needed);
+    hw_upload_color(b,0);assert(!b->upload_needed);owner_mark_checks=0;hw_begin_color_write(a,HW_KEEP_COLOR);assert(owner_mark_checks==2 && b->upload_needed);
     /* Depthpublication still runsbeforecolor-onlymark optimization. */
     method(NV097_SET_SURFACE_COLOR_OFFSET,0x20000);method(NV097_SET_SURFACE_ZETA_OFFSET,0x20000);
     HwDepth *depth=hw_depth();assert(depth);hw_upload_depth(depth);depth->dirty=1;
-    uint64_t reads=depth_transfer_test_reads;hw_begin_color_write(a);assert(!depth->dirty && depth->upload_needed && depth_transfer_test_reads==reads+1);
+    uint64_t reads=depth_transfer_test_reads;hw_begin_color_write(a,HW_KEEP_COLOR);assert(!depth->dirty && depth->upload_needed && depth_transfer_test_reads==reads+1);
     hw_leave();
     /* Existing real alias/sampler consumer validates pixels and protections afterwrite/rebind. */
     verify_clean_texture_overlap();

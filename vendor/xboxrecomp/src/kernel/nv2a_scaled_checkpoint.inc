@@ -8,7 +8,7 @@ static void hw_free_colors(HwColor *colors)
 {
     while(colors) {
         HwColor *next=colors->next;
-        hw_preserve_vk_front(colors);
+        hw_preserve_vk_front(colors,HW_REPLACE_COLOR);
         if(colors->native_host)nvk_image_destroy(colors->native_host);
         if(colors->native_surface)nvk_image_destroy(colors->native_surface);
         if(colors->host_surface)colors->host_surface->lpVtbl->Release(colors->host_surface);

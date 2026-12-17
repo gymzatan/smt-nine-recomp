@@ -84,9 +84,7 @@ static RecompFpMetadata grid_boundary_metadata(const GridFrame *f)
 static void grid_publish_boundary_locals(GridFrame *f, GridLocals *locals)
 {
     *locals->bp = f->bp;
-    int inner = f->pc == 0xF51C0u || f->pc == 0xF52B0u;
-    *locals->fa = inner ? f->di : (f->pc == 0xF51B0u ? f->ax : f->cx);
-    *locals->fb = inner ? 160u : 60u;
+    grid_boundary_operands(f, locals->fa, locals->fb);
     *locals->fas = (int32_t)*locals->fa;
     *locals->fbs = (int32_t)*locals->fb;
     *locals->cf = *locals->fa < *locals->fb;

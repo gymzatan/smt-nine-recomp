@@ -125,6 +125,18 @@ void guest_cpu_yield(void) {
 }
 '''
     suffix=r'''
+static RecompContFrame deferred;
+static unsigned publications;
+static void publish_caller(void) {
+    ++publications;
+    assert(recomp_cont_enter(&deferred,0x12000,0,0)==0);
+    recomp_cont_site(&deferred,0x200012000ULL);
+}
+static unsigned leaves;
+static void check_leave(RecompContFrame *frame) {
+    assert(!frame->jumps && recomp_cont_current()==frame->parent);
+    ++leaves;
+}
 int main(int argc,char **argv) {
     assert(argc==3);snapshot=argv[2];ram=calloc(1,0x100000);assert(ram);
     g_xbox_mem_offset=(ptrdiff_t)ram;
@@ -134,6 +146,46 @@ int main(int argc,char **argv) {
                             0x7f800000,0x3f800000,0,0x7fc12345,0,0};
     memcpy(ram+0x20020,input,sizeof input);
 #endif
+    int inline_exit = !strncmp(argv[1],"inline_",7);
+    const char *mode = inline_exit ? argv[1] + 7 : argv[1];
+    if (!strcmp(mode,"deferred")) {
+        RecompContFrame parent,inner;
+        assert(!recomp_cont_enter(&parent,0x11000,0,0));
+        recomp_cont_site(&parent,0x100011000ULL);
+        recomp_cont_defer(publish_caller);
+        assert(recomp_cont_active() && !recomp_cont_restore_pending() && publications==0);
+        assert(recomp_cont_snapshot_ready() && publications==1);
+        assert(recomp_cont_current()==&deferred && deferred.parent==&parent);
+        recomp_cont_leave(&deferred);
+        recomp_cont_defer(publish_caller);
+        assert(!recomp_cont_enter(&inner,0x13000,0,0));
+        assert(publications==2 && inner.parent==&deferred && deferred.parent==&parent);
+        recomp_cont_leave(&inner);
+        recomp_cont_leave(&deferred);
+        recomp_cont_defer(publish_caller);
+        recomp_cont_defer(0);
+        assert(recomp_cont_current()==&parent && publications==2);
+        recomp_cont_leave(&parent);
+        assert(!recomp_cont_active());
+        free(ram);return 0;
+    }
+    if (!strcmp(mode,"leave") || !strcmp(mode,"misnested")) {
+        RecompContFrame outer,inner;
+        recomp_cont_enter(&outer,0x11000,0,0);
+        outer.on_leave=check_leave;
+        recomp_cont_enter(&inner,0x12000,0,0);
+        inner.on_leave=check_leave;
+        recomp_cont_jump_bind(&inner,1,0x400012000ULL);
+        recomp_cont_jump_bind(&inner,2,0x400012001ULL);
+        RecompContFrame *target = !strcmp(mode,"misnested") ? &outer : &inner;
+        if (inline_exit) recomp_cont_leave_inline(target);
+        else recomp_cont_leave(target);
+        assert(leaves==1 && recomp_cont_current()==&outer);
+        if (inline_exit) recomp_cont_leave_inline(&outer);
+        else recomp_cont_leave(&outer);
+        assert(leaves==2 && !recomp_cont_active());
+        free(ram);return 0;
+    }
     if (!strcmp(argv[1],"opaque") || !strcmp(argv[1],"unsafe_leaf") || !strcmp(argv[1],"loop_parent")) {
         RecompContFrame outer,opaque,inner;
         recomp_cont_enter(&outer,0x11000,NULL,0);
@@ -248,7 +300,9 @@ def test_existing_emission_stays_unchanged_by_default(monkeypatch):
     assert 'PUSH32(esp, 0x0001101Eu); RECOMP_ABI_CALL' in code
 
 @pytest.mark.parametrize('mode,expected',[('locals',0),('truncated',0),('wrong_function',5),
-                                        ('opaque',0),('unsafe_leaf',0),('loop_parent',0),('bad_chain',0)])
+                                        ('opaque',0),('unsafe_leaf',0),('loop_parent',0),('bad_chain',0),
+                                        ('deferred',0),('leave',0),('misnested',5),
+                                        ('inline_leave',0),('inline_misnested',5)])
 def test_local_fidelity_and_explicit_restore_rejection(binaries,mode,expected):
     result=subprocess.run([str(binaries/'continuation.exe'),mode,str(binaries/'state')],capture_output=True,text=True)
     assert result.returncode==expected,result.stdout+result.stderr

@@ -16,6 +16,7 @@
 #include <cwchar>
 #include <list>
 #include <map>
+#include <unordered_map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -29,12 +30,12 @@
  X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR)
 #define NVK_DEVICE_FUNCTIONS(X) \
  X(DestroyDevice) X(GetDeviceQueue) X(CreateCommandPool) X(DestroyCommandPool) \
- X(AllocateCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) \
+ X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
  X(CreateSemaphore) X(DestroySemaphore) X(GetSemaphoreCounterValue) X(WaitSemaphores) \
  X(QueueSubmit) X(QueueWaitIdle) X(CreateBuffer) X(DestroyBuffer) \
  X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) \
  X(MapMemory) X(UnmapMemory) X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges) \
- X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory) \
+ X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements2) X(BindImageMemory) \
  X(CreateImageView) X(DestroyImageView) X(CmdPipelineBarrier) \
  X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) X(CmdBlitImage) X(CmdCopyImage) \
  X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdBeginRendering) X(CmdEndRendering) \
@@ -43,7 +44,7 @@
  X(CreateDescriptorPool) X(DestroyDescriptorPool) X(ResetDescriptorPool) \
  X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreatePipelineLayout) X(DestroyPipelineLayout) \
  X(CreateGraphicsPipelines) X(DestroyPipeline) X(CreatePipelineCache) X(DestroyPipelineCache) X(GetPipelineCacheData) \
- X(CreateSampler) X(DestroySampler) X(CmdBindPipeline) X(CmdBindDescriptorSets) \
+ X(CreateSampler) X(DestroySampler) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) \
  X(CmdSetViewport) X(CmdSetScissor) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) \
  X(CmdSetDepthTestEnable) X(CmdSetDepthWriteEnable) X(CmdSetDepthCompareOp) \
  X(CmdDraw) X(CmdDrawIndexed) X(CreateQueryPool) X(DestroyQueryPool) \
@@ -57,7 +58,7 @@ NVK_DEVICE_FUNCTIONS(DECLARE)
 
 #pragma comment(lib,"bcrypt.lib")
 
-extern "C" { uint64_t g_nvk_timings[8]{}; }
+extern "C" { uint64_t g_nvk_timings[8]{},g_nvk_dxt1_uploads[5]{}; }
 namespace {
 bool timing_enabled;
 bool load_timing_enabled;
@@ -110,8 +111,34 @@ template<size_t Capacity> struct StateKey {
 };
 using PipelineKey=StateKey<512>;
 using SamplerKey=StateKey<64>;
-using PipelineCache=std::map<PipelineKey,VkPipeline>;
-using DescriptorSets = std::map<std::array<uint64_t,16>,VkDescriptorSet>;
+// Vulkan object addresses can share many low bits. Mix before the table
+// selects a bucket, then check the entire serialized state for identity.
+inline size_t state_bucket(uint64_t value) noexcept {
+    value^=value>>32;
+    return (value*UINT64_C(0x9e3779b97f4a7c15))>>16;
+}
+struct PipelineHash {
+    size_t operator()(const PipelineKey &key) const noexcept {
+        // Include the enabled stencil masks and vertex layout as well as
+        // the shader handles. Fold only bytes written by pipeline_key.
+        __m128i sum=_mm_setzero_si128();
+        size_t i=0;
+        for(;i+16<=key.size;i+=16)
+            sum=_mm_add_epi64(sum,_mm_loadu_si128(reinterpret_cast<const __m128i *>(key.data.data()+i)));
+        if(i<key.size) {
+            // Even the smallest pipeline key contains three module handles.
+            const auto *last=key.data.data()+key.size-16;
+            sum=_mm_add_epi64(sum,_mm_loadu_si128(reinterpret_cast<const __m128i *>(last)));
+        }
+        const uint64_t a=_mm_cvtsi128_si64(sum),b=_mm_cvtsi128_si64(_mm_srli_si128(sum,8));
+        return state_bucket(a+_rotl64(b,21)+key.size);
+    }
+};
+inline bool operator==(const PipelineKey &a,const PipelineKey &b) noexcept {
+    return a.size==b.size && !std::memcmp(a.data.data(),b.data.data(),a.size);
+}
+using PipelineCache=std::unordered_map<PipelineKey,VkPipeline,PipelineHash>;
+using DescriptorKey=std::array<uint64_t,16>;
 template<typename T,size_t Count>
 inline bool same_draw_binding(const std::array<T,Count> &left,const std::array<T,Count> &right) {
     constexpr size_t bytes=Count*sizeof(T);
@@ -132,16 +159,49 @@ inline bool same_draw_binding(const std::array<T,Count> &left,const std::array<T
     }
     return _mm_movemask_epi8(_mm_cmpeq_epi8(difference,_mm_setzero_si128()))==0xffff;
 }
+struct DescriptorHash {
+    size_t operator()(const DescriptorKey &key) const noexcept {
+        uint64_t a=0,b=0;
+        for(unsigned i=0;i<key.size();i+=2) {
+            a=5*a+key[i];
+            b=5*b+key[i+1];
+        }
+        return state_bucket(a+3*b);
+    }
+};
+struct DescriptorEqual {
+    bool operator()(const DescriptorKey &a,const DescriptorKey &b) const noexcept {
+        return same_draw_binding(a,b);
+    }
+};
+using DescriptorSets=std::unordered_map<DescriptorKey,VkDescriptorSet,DescriptorHash,DescriptorEqual>;
+// Keep the two most recently uploaded values for each binding. A hit changes
+// neither slot, so drawing and its capacity estimate can use the same history.
+template<class Entry> struct UniformHistory {
+    std::array<Entry,2> values{};
+    unsigned next{};
+
+    template<class Matches>
+    const Entry *find(Matches matches) const {
+        if(matches(values[next^1u]))return &values[next^1u];
+        if(matches(values[next]))return &values[next];
+        return nullptr;
+    }
+    Entry &insert() {
+        auto &entry=values[next];
+        next^=1u;
+        return entry;
+    }
+};
 struct Chunk {
     VkCommandBuffer commands{};
     VkDescriptorPool descriptors{};
-    VkSemaphore acquired{};
-    Buffer upload;
-    VkDeviceSize used{};
-    uint64_t serial{},acquire_serial{},last_read{},generation{};
+    Buffer upload,uniform_upload;
+    VkDeviceSize used{},uniform_used{};
+    uint64_t serial{},last_read{},generation{},uniform_generation{1};
     unsigned sets{},read_chunks{};
     DescriptorSets descriptor_sets;
-    std::array<UniformRange,8> uniforms;
+    std::array<UniformHistory<UniformRange>,8> uniforms;
 };
 constexpr unsigned uniform_bindings[]={0,1,2,3,9,10,16,17};
 constexpr auto uniform_slots=[] {
@@ -161,8 +221,29 @@ unsigned uniform_slot(unsigned binding) {
 constexpr unsigned chunk_count=4;
 constexpr uint32_t depth_test_bit=1u,depth_write_bit=2u,depth_compare_shift=2u;
 constexpr VkDeviceSize upload_size=16*1024*1024;
+constexpr VkDeviceSize uniform_upload_size=1024*1024;
 using ShaderDigest=std::array<uint8_t,32>;
+constexpr unsigned window_frame_count=3;
+struct WindowFrame {
+    VkCommandBuffer commands{};
+    VkSemaphore acquired{};
+    uint64_t serial{};
+};
+struct WindowCommands {
+    VkCommandPool pool{};
+    VkSemaphore timeline{};
+    std::array<WindowFrame,window_frame_count> frames{};
+    uint64_t submitted{},completed{};
+    unsigned next{};
+};
+struct ImagePage {
+    static constexpr unsigned slots=16;
+    VkDeviceMemory memory{};
+    VkDeviceSize stride{};
+    unsigned type{},used{};
+};
 struct Context {
+    std::list<ImagePage> image_pages;
     HMODULE loader{},compiler_module{};
     VkInstance instance{};
     VkPhysicalDevice physical{};
@@ -180,18 +261,28 @@ struct Context {
     VkDescriptorSetLayout descriptor_layout{};
     VkPipelineLayout pipeline_layout{};
     VkPipelineCache pipeline_cache{};
+    VkDescriptorSetLayout dxt_descriptors{};
+    VkPipelineLayout dxt_layout{};
+    std::array<VkPipeline,2> dxt_pipelines{};
+    NvkShader *dxt_vertex{},*dxt_pixel{};
     std::array<Chunk,chunk_count> chunks{};
     const NvkVertexSnapshot *vertex_snapshot{};
     Buffer sync_transfer;
     unsigned active{};
     bool recording{};
+    // Protected by the recording lock. Only the most recently issued game
+    // serial can be awaiting submission while the window owns the queue.
+    bool presenting{};
+    VkCommandBuffer pending_frame{};
+    std::array<VkDeviceSize,chunk_count> geometry_write_start{};
+    VkDeviceSize recording_uniform_start{};
     NvkImage *render_color{},*render_depth{};
     const PipelineCache::value_type *bound_pipeline{};
     uint32_t bound_depth_state=UINT32_MAX;
     const DescriptorSets::value_type *bound_descriptors{};
     std::array<uint32_t,8> bound_uniform_offsets{};
     VkBuffer bound_vertex{},bound_index{};
-    VkDeviceSize bound_vertex_offset{},bound_index_offset{};
+    VkDeviceSize bound_vertex_offset{};
     VkBuffer bound_current_vertex{};
     VkDeviceSize bound_current_offset{};
     unsigned viewport_width{},viewport_height{};
@@ -200,6 +291,7 @@ struct Context {
     std::wstring shader_cache_directory;
     ShaderDigest shader_compiler_digest{};
     bool shader_compiler_identified{};
+    WindowCommands window_commands;
     VkSurfaceKHR surface{};
     VkSwapchainKHR swapchain{};
     HWND window{};
@@ -210,6 +302,7 @@ struct Context {
     std::vector<VkSemaphore> ready;
     std::vector<bool> presented;
 } context;
+SRWLOCK queue_lock=SRWLOCK_INIT;
 
 /* The process-local shader owners still own VkShaderModule objects. These
  * files hold only the bytecode produced by the same DXC call. */
@@ -439,28 +532,63 @@ void host_memory(Buffer &b,bool read) {
     if(read)CHECK(vkInvalidateMappedMemoryRanges(context.device,1,&range));
     else CHECK(vkFlushMappedMemoryRanges(context.device,1,&range));
 }
-void wait_serial(uint64_t serial) {
-    if(serial<=context.completed)return;
-    require(serial<=context.submitted,"Cannot wait for unsubmitted Vulkan commands");
+VkDeviceSize align_upload(VkDeviceSize offset,VkDeviceSize alignment) {
+    return (offset+alignment-1)&~(alignment-1);
+}
+void flush_geometry(Buffer &buffer,VkDeviceSize start,VkDeviceSize end) {
+    if(buffer.coherent || start>=end)return;
+    const auto atom=context.properties.limits.nonCoherentAtomSize;
+    const auto aligned_end=align_upload(end,atom);
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory=buffer.memory;range.offset=start;
+    range.size=aligned_end<=buffer.size?aligned_end-start:VK_WHOLE_SIZE;
+    CHECK(vkFlushMappedMemoryRanges(context.device,1,&range));
+}
+void wait_timeline(VkSemaphore timeline,uint64_t serial,uint64_t submitted,uint64_t &completed) {
+    if(serial<=completed)return;
+    require(serial<=submitted,"Cannot wait for unsubmitted Vulkan commands");
     VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-    info.semaphoreCount=1;info.pSemaphores=&context.timeline;info.pValues=&serial;
+    info.semaphoreCount=1;info.pSemaphores=&timeline;info.pValues=&serial;
     uint64_t started=timing_clock();
     CHECK(vkWaitSemaphores(context.device,&info,UINT64_MAX));
     timing_finish(started,1);if(timing_enabled)++g_nvk_timings[5];
-    context.completed=serial;
+    completed=serial;
 }
-Chunk &begin() {
+void flush_frame();
+void wait_serial(uint64_t serial) {
+    if(serial==context.submitted && context.pending_frame)flush_frame();
+    wait_timeline(context.timeline,serial,context.submitted,context.completed);
+}
+void wait_reusable_serial(uint64_t serial) {
+    if(serial<=context.completed)return;
+    // The buffer may already be idle even if the host has not observed it.
+    const int completed=nvk_completed(serial,0);
+    if(completed<0)throw Failure(error);
+    if(!completed)wait_serial(serial);
+}
+// Keep the slot in the generation, so a live upload needs one range check.
+uint64_t next_upload_generation(unsigned slot) {
+    return ++context.generation*chunk_count+slot;
+}
+unsigned upload_slot(uint64_t generation,uint32_t offset,size_t bytes) {
+    const unsigned slot=static_cast<unsigned>(generation%chunk_count);
+    const auto &storage=context.chunks[slot];
+    return storage.generation==generation && offset<=storage.used && bytes<=storage.used-offset?slot:chunk_count;
+}
+Chunk &begin(bool depth_setup=false) {
     Chunk &chunk=context.chunks[context.active];
+    // A first depth-only clear uses a fresh command buffer and no window
+    // image. Publish the previous flip before recording any further work.
+    if(context.pending_frame && (context.recording || !depth_setup))flush_frame();
     if(!context.recording) {
-        wait_serial(chunk.serial);
-        CHECK(vkResetCommandBuffer(chunk.commands,0));
+        wait_reusable_serial(chunk.serial);
         context.bound_descriptors=nullptr;
         if(chunk.sets>=2048) {
             CHECK(vkResetDescriptorPool(context.device,chunk.descriptors,0));
             chunk.sets=0;chunk.descriptor_sets.clear();
         }
         chunk.read_chunks=0;
-        if(!chunk.generation)chunk.generation=++context.generation;
+        if(!chunk.generation)chunk.generation=next_upload_generation(context.active);
         context.bound_pipeline={};context.bound_depth_state=UINT32_MAX;
         context.viewport_width=context.viewport_height=0;
         context.bound_vertex=context.bound_index={};
@@ -468,6 +596,8 @@ Chunk &begin() {
         VkCommandBufferBeginInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         info.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         CHECK(vkBeginCommandBuffer(chunk.commands,&info));
+        context.geometry_write_start.fill(VK_WHOLE_SIZE);
+        context.recording_uniform_start=chunk.uniform_used;
         context.recording=true;
     }
     return chunk;
@@ -478,25 +608,55 @@ void end_rendering() {
         context.render_color=context.render_depth=nullptr;
     }
 }
-uint64_t submit(VkSemaphore acquired={},VkSemaphore ready={}) {
-    if(!context.recording)return context.submitted;
-    Chunk &chunk=context.chunks[context.active];
-    end_rendering();
-    host_memory(chunk.upload,false);
-    CHECK(vkEndCommandBuffer(chunk.commands));
-    uint64_t serial=context.submitted+1,wait_value=0;
-    VkSemaphore signals[2]={context.timeline,ready};uint64_t values[2]={serial,0};
+constexpr VkPipelineStageFlags window_acquire_stage=VK_PIPELINE_STAGE_TRANSFER_BIT;
+struct QueueGuard {
+    QueueGuard() {AcquireSRWLockExclusive(&queue_lock);}
+    ~QueueGuard() {ReleaseSRWLockExclusive(&queue_lock);}
+    QueueGuard(const QueueGuard &)=delete;
+    QueueGuard &operator=(const QueueGuard &)=delete;
+    void submit(VkCommandBuffer commands,VkSemaphore completion,uint64_t serial,
+                VkSemaphore acquired={},VkSemaphore ready={}) const;
+};
+void QueueGuard::submit(VkCommandBuffer commands,VkSemaphore completion,uint64_t serial,
+                        VkSemaphore acquired,VkSemaphore ready) const {
+    const uint64_t wait_value=0;
+    VkSemaphore signals[2]={completion,ready};uint64_t values[2]={serial,0};
     VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     timeline.waitSemaphoreValueCount=acquired?1:0;timeline.pWaitSemaphoreValues=&wait_value;
     timeline.signalSemaphoreValueCount=ready?2:1;timeline.pSignalSemaphoreValues=values;
-    VkPipelineStageFlags wait_stage=VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};info.pNext=&timeline;
-    info.waitSemaphoreCount=acquired?1:0;info.pWaitSemaphores=&acquired;info.pWaitDstStageMask=&wait_stage;
-    info.commandBufferCount=1;info.pCommandBuffers=&chunk.commands;
+    info.waitSemaphoreCount=acquired?1:0;info.pWaitSemaphores=&acquired;info.pWaitDstStageMask=&window_acquire_stage;
+    info.commandBufferCount=1;info.pCommandBuffers=&commands;
     info.signalSemaphoreCount=ready?2:1;info.pSignalSemaphores=signals;
     uint64_t started=timing_clock();
-    CHECK(vkQueueSubmit(context.queue,1,&info,{}));
-    timing_finish(started,0);if(timing_enabled)++g_nvk_timings[4];
+    const VkResult result=vkQueueSubmit(context.queue,1,&info,{});
+    timing_finish(started,0);
+    CHECK(result);
+    if(timing_enabled)++g_nvk_timings[4];
+}
+void flush_frame() {
+    if(!context.pending_frame)return;
+    QueueGuard{}.submit(context.pending_frame,context.timeline,context.submitted);
+    context.pending_frame={};
+    // Submitting on this queue proves the previous present has returned.
+    context.presenting=false;
+}
+uint64_t submit(bool frame_end=false) {
+    flush_frame();
+    if(!context.recording)return context.submitted;
+    Chunk &chunk=context.chunks[context.active];
+    end_rendering();
+    for(unsigned slot=0;slot<chunk_count;slot++) {
+        auto &storage=context.chunks[slot];
+        flush_geometry(storage.upload,context.geometry_write_start[slot],storage.used);
+    }
+    if(chunk.uniform_used!=context.recording_uniform_start)host_memory(chunk.uniform_upload,false);
+    CHECK(vkEndCommandBuffer(chunk.commands));
+    const auto serial=context.submitted+1;
+    // A finished flip can release the FIFO before present returns. Never
+    // defer partial recordings, readbacks or a second outstanding frame.
+    if(frame_end && context.presenting)context.pending_frame=chunk.commands;
+    else QueueGuard{}.submit(chunk.commands,context.timeline,serial);
     for(unsigned i=0;i<chunk_count;i++)if(chunk.read_chunks&(1u<<i))context.chunks[i].last_read=serial;
     chunk.serial=context.submitted=serial;context.recording=false;
     context.active=(context.active+1)%chunk_count;
@@ -507,83 +667,207 @@ void wait_recorded_serial(uint64_t serial) {
     wait_serial(serial);
 }
 template<class Write>
-VkDeviceSize upload_range(Chunk &chunk,size_t bytes,VkDeviceSize alignment,Write write) {
-    VkDeviceSize offset=(chunk.used+alignment-1)&~(alignment-1);
-    require(offset+bytes<=chunk.upload.size,"Vulkan draw exceeded its reserved upload range");
-    write(static_cast<char *>(chunk.upload.mapped)+offset);
+VkDeviceSize upload_range(Buffer &buffer,VkDeviceSize &used,size_t bytes,VkDeviceSize alignment,Write write) {
+    VkDeviceSize offset=(used+alignment-1)&~(alignment-1);
+    require(offset+bytes<=buffer.size,"Vulkan draw exceeded its reserved upload range");
+    write(static_cast<char *>(buffer.mapped)+offset);
     if(timing_enabled)g_nvk_timings[7]+=bytes;
-    chunk.used=offset+bytes;return offset;
+    used=offset+bytes;return offset;
 }
 VkDeviceSize upload(Chunk &chunk,const void *data,size_t bytes,VkDeviceSize alignment=16) {
-    return upload_range(chunk,bytes,alignment,[&](char *destination) {
+    return upload_range(chunk.upload,chunk.used,bytes,alignment,[&](char *destination) {
         std::memcpy(destination,data,bytes);
     });
 }
-bool uniform_matches(const UniformRange &range,uint64_t generation,const void *data,size_t bytes) {
-    return range.generation==generation && range.value.size()==bytes &&
-        !std::memcmp(range.value.data(),data,bytes);
+struct UniformView {
+    const void *data{};
+    size_t bytes{};
+};
+bool uniform_matches(UniformView view,const void *data,size_t bytes) {
+    return view.bytes==bytes && (view.data==data || !std::memcmp(view.data,data,bytes));
 }
 uint32_t upload_uniform(Chunk &chunk,unsigned slot,const void *data,size_t bytes,VkDeviceSize alignment) {
-    auto &range=chunk.uniforms[slot];
-    if(uniform_matches(range,chunk.generation,data,bytes))return range.offset;
-    range.offset=(uint32_t)upload(chunk,data,bytes,alignment);
+    auto &history=chunk.uniforms[slot];
+    const auto *cached=history.find([&](const UniformRange &entry) {
+        return entry.generation==chunk.uniform_generation &&
+            uniform_matches({entry.value.data(),entry.value.size()},data,bytes);
+    });
+    if(cached)return cached->offset;
+    auto &range=history.insert();
+    range.offset=static_cast<uint32_t>(upload_range(chunk.uniform_upload,chunk.uniform_used,bytes,alignment,[&](char *destination) {
+        std::memcpy(destination,data,bytes);
+    }));
     range.value.assign(static_cast<const unsigned char *>(data),static_cast<const unsigned char *>(data)+bytes);
-    range.generation=chunk.generation;
+    range.generation=chunk.uniform_generation;
     return range.offset;
 }
-size_t current_draw_reservation(const NvkDraw &draw,const Chunk &active,
-                                const unsigned shared_uniform[8],unsigned stream_chunk,size_t bytes) {
-    if(active.used>active.upload.size || bytes<=active.upload.size-active.used ||
-       active.sets>=2048 || stream_chunk==chunk_count || active.upload.size-active.used<32)
-        return bytes;
-    /* Preserve the original post-reserve error checks. Do not inspect any
-     * values unless every input can use the existing upload contract. */
-    for(unsigned i=0;i<draw.uniform_count;i++) {
-        const auto &uniform=draw.uniforms[i];
-        if(!uniform.data || !uniform.bytes ||
-           uniform.bytes>context.properties.limits.maxUniformBufferRange ||
-           !uniform_binding_slot(uniform.binding))return bytes;
-    }
-    for(unsigned i=0;i<draw.uniform_count;i++) {
-        const auto &uniform=draw.uniforms[i];
-        if(shared_uniform[i]==i && !uniform_matches(
-            active.uniforms[uniform_slot(uniform.binding)],active.generation,uniform.data,uniform.bytes))
-            return bytes;
-    }
-    /* Every unique value is already resident, so no slot is overwritten,
-     * including draws that repeat a binding with identical cached contents. */
-    return 32;
-}
-Chunk &reserve(size_t bytes) {
-    Chunk &current=context.chunks[context.active];
-    if(current.used+bytes<=current.upload.size) {
-        begin();
-        if(current.sets<2048)return current;
-    }
-    /* Capacity alone does not create GPU work. An idle, full segment can
-     * advance without opening and submitting an empty command buffer. */
-    if(context.recording)submit();
-    else context.active=(context.active+1)%chunk_count;
-    /* A texture upload or pipeline retirement can rotate the FIFO's strip
-     * out before its draw. Appending is safe, recycling its bytes is not. */
-    const Chunk &candidate=context.chunks[context.active];
-    if(context.vertex_snapshot && candidate.generation==context.vertex_snapshot->generation &&
-       candidate.used+bytes>candidate.upload.size)
-        context.active=(context.active+1)%chunk_count;
-    Chunk &next=begin();
-    if(next.used+bytes>next.upload.size) {
-        /* Only overwriting data waits for later submissions that reused its
-         * vertex ranges. Appending data and resetting commands do not. */
-        wait_serial(next.last_read);
-        next.used=0;next.generation=++context.generation;
-        if(bytes>next.upload.size) {
-            Buffer larger=buffer_create(bytes,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-            destroy(next.upload);next.upload=larger;
-            CHECK(vkResetDescriptorPool(context.device,next.descriptors,0));
-            next.sets=0;next.descriptor_sets.clear();
+// Each prefix has a fixed bound. Keep the first shared range even when
+// several descriptors name the same bytes.
+template<unsigned i=0>
+inline size_t plan_uniforms(const NvkDraw &draw,unsigned (&shared)[8],VkDeviceSize align) {
+    if(i==draw.uniform_count)return 0;
+    const auto &u=draw.uniforms[i];
+    shared[i]=i;
+    for(unsigned j=0;j<i;j++) {
+        if(draw.uniforms[j].data==u.data && draw.uniforms[j].bytes==u.bytes) {
+            shared[i]=j;
+            break;
         }
     }
-    return next;
+    size_t bytes=shared[i]==i?u.bytes+align:0;
+    if constexpr(i+1<8)bytes+=plan_uniforms<i+1>(draw,shared,align);
+    return bytes;
+}
+size_t current_uniform_reservation(const NvkDraw &draw,const Chunk &active,
+                                   const unsigned shared_uniform[8],size_t bytes,VkDeviceSize align) {
+    if(bytes<=active.uniform_upload.size-active.uniform_used || active.sets>=2048)
+        return bytes;
+
+    /* A capacity miss can still fit if existing constant uploads are reused.
+     * Replay the uniform history changes using views of the original bytes. */
+    std::array<UniformHistory<UniformView>,8> projected{};
+    unsigned initialized=0;
+    VkDeviceSize end=active.uniform_used;
+    for(unsigned i=0;i<draw.uniform_count;i++) {
+        const auto &uniform=draw.uniforms[i];
+        const unsigned binding=uniform_binding_slot(uniform.binding);
+        if(!uniform.data || !uniform.bytes ||
+           uniform.bytes>context.properties.limits.maxUniformBufferRange || !binding)
+            return bytes;
+        if(shared_uniform[i]!=i)continue;
+
+        const unsigned slot=binding-1;
+        auto &history=projected[slot];
+        const unsigned bit=1u<<slot;
+        if(!(initialized&bit)) {
+            const auto &cached=active.uniforms[slot];
+            history.next=cached.next;
+            for(unsigned i=0;i<cached.values.size();++i) {
+                const auto &entry=cached.values[i];
+                if(entry.generation==active.uniform_generation)
+                    history.values[i]={entry.value.data(),entry.value.size()};
+            }
+            initialized|=bit;
+        }
+        if(history.find([&](UniformView entry) {
+            return uniform_matches(entry,uniform.data,uniform.bytes);
+        }))continue;
+        end=((end+align-1)&~(align-1))+uniform.bytes;
+        if(end>active.uniform_upload.size)return bytes;
+        history.insert()={uniform.data,uniform.bytes};
+    }
+    return end-active.uniform_used;
+}
+void recycle_upload(Chunk &chunk) {
+    chunk.used=0;
+    chunk.generation=next_upload_generation(context.active);
+    context.geometry_write_start[context.active]=VK_WHOLE_SIZE;
+}
+void recycle_uniforms(Chunk &chunk,size_t bytes) {
+    if(bytes>chunk.uniform_upload.size) {
+        // The command slot is retired and the new recording has no draws.
+        // Descriptors in this slot that named the previous buffer are stale.
+        CHECK(vkResetDescriptorPool(context.device,chunk.descriptors,0));
+        chunk.sets=0;chunk.descriptor_sets.clear();context.bound_descriptors=nullptr;
+        Buffer larger=buffer_create(bytes,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        destroy(chunk.uniform_upload);chunk.uniform_upload=larger;
+    }
+    chunk.uniform_used=0;
+    ++chunk.uniform_generation;
+    context.recording_uniform_start=0;
+}
+void prepare_uniforms(Chunk &chunk,size_t bytes) {
+    // Reclaim retired storage before the first draw. Keep the cached ranges
+    // while there is still room for another batch of constants.
+    if(bytes && (chunk.uniform_used>chunk.uniform_upload.size/2 ||
+                 bytes>chunk.uniform_upload.size-chunk.uniform_used))
+        recycle_uniforms(chunk,bytes);
+}
+struct UploadReservation {
+    Chunk &commands;
+    Chunk &storage;
+};
+VkDeviceSize geometry_append_offset(unsigned slot) {
+    const auto &storage=context.chunks[slot];
+    if(storage.upload.coherent || (context.recording && context.geometry_write_start[slot]!=VK_WHOLE_SIZE))
+        return storage.used;
+    return align_upload(storage.used,context.properties.limits.nonCoherentAtomSize);
+}
+bool geometry_fits(unsigned slot,size_t bytes) {
+    if(!bytes)return true;
+    const auto start=geometry_append_offset(slot);
+    const auto capacity=context.chunks[slot].upload.size;
+    return start<=capacity && bytes<=capacity-start;
+}
+unsigned geometry_slot(size_t bytes) {
+    for(unsigned distance=0;distance<chunk_count;distance++) {
+        const unsigned slot=(context.active+distance)%chunk_count;
+        if(geometry_fits(slot,bytes))return slot;
+    }
+    return chunk_count;
+}
+UploadReservation claim_geometry(Chunk &commands,unsigned slot,size_t bytes) {
+    auto &storage=context.chunks[slot];
+    if(bytes) {
+        // Each recording starts on its own noncoherent atom when sharing a buffer.
+        const auto offset=geometry_append_offset(slot);
+        auto &start=context.geometry_write_start[slot];
+        if(start==VK_WHOLE_SIZE)start=offset;
+        storage.used=offset;
+        if(!storage.generation)storage.generation=next_upload_generation(slot);
+        if(slot!=context.active)commands.read_chunks|=1u<<slot;
+    }
+    return {commands,storage};
+}
+UploadReservation reserve(size_t bytes,size_t uniform_bytes=0,size_t fresh_uniform_bytes=0) {
+    if(!context.recording) {
+        const unsigned slot=geometry_slot(bytes);
+        if(slot<chunk_count) {
+            auto &command=begin();
+            prepare_uniforms(command,fresh_uniform_bytes);
+            return claim_geometry(command,slot,bytes);
+        }
+    } else {
+        auto &current=context.chunks[context.active];
+        if(current.sets<2048) {
+            const bool uniform_fits=uniform_bytes<=current.uniform_upload.size-current.uniform_used;
+            if(uniform_fits || !context.bound_pipeline) {
+                unsigned slot=context.active;
+                if(!geometry_fits(slot,bytes)) {
+                    if(!context.bound_pipeline && context.geometry_write_start[slot]==VK_WHOLE_SIZE &&
+                       bytes<=current.upload.size && current.last_read<=context.completed &&
+                       (!context.vertex_snapshot || context.vertex_snapshot->generation!=current.generation))
+                        recycle_upload(current);
+                    else slot=geometry_slot(bytes);
+                }
+                if(slot<chunk_count) {
+                    if(!context.bound_pipeline)prepare_uniforms(current,fresh_uniform_bytes);
+                    return claim_geometry(current,slot,bytes);
+                }
+            }
+        }
+    }
+    // Command capacity and exhausted geometry storage keep the existing timeline.
+    if(context.recording)submit();
+    else context.active=(context.active+1)%chunk_count;
+    unsigned slot=geometry_slot(bytes);
+    if(slot==chunk_count) {
+        const auto &candidate=context.chunks[context.active];
+        if(context.vertex_snapshot && candidate.generation==context.vertex_snapshot->generation)
+            context.active=(context.active+1)%chunk_count;
+    }
+    auto &next=begin();
+    if(slot==chunk_count) {
+        slot=context.active;
+        wait_serial(next.last_read);
+        recycle_upload(next);
+        if(bytes>next.upload.size) {
+            Buffer larger=buffer_create(bytes,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            destroy(next.upload);next.upload=larger;
+        }
+    }
+    prepare_uniforms(next,fresh_uniform_bytes);
+    return claim_geometry(next,slot,bytes);
 }
 VkImageAspectFlags aspects(VkFormat format) {
     return format==VK_FORMAT_D32_SFLOAT_S8_UINT?VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
@@ -604,15 +888,24 @@ ImageAccess image_access(VkImageLayout layout) {
     default:throw Failure("Unsupported Vulkan image access layout");
     }
 }
-void barrier(VkImage image,VkImageLayout before,VkImageLayout after,VkImageAspectFlags aspect,unsigned layers) {
-    end_rendering();
+void barrier(VkCommandBuffer commands,VkImage image,VkImageLayout before,VkImageLayout after,
+             VkImageAspectFlags aspect,unsigned layers,ImageAccess source) {
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    const auto source=image_access(before),destination=image_access(after);
+    const auto destination=image_access(after);
     b.srcAccessMask=source.access;b.dstAccessMask=destination.access;
     b.oldLayout=before;b.newLayout=after;
     b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.image=image;
     b.subresourceRange={aspect,0,1,0,layers};
-    vkCmdPipelineBarrier(begin().commands,source.stages,destination.stages,0,0,nullptr,0,nullptr,1,&b);
+    vkCmdPipelineBarrier(commands,source.stages,destination.stages,0,0,nullptr,0,nullptr,1,&b);
+}
+void barrier(VkCommandBuffer commands,VkImage image,VkImageLayout before,VkImageLayout after,
+             VkImageAspectFlags aspect,unsigned layers) {
+    barrier(commands,image,before,after,aspect,layers,image_access(before));
+}
+void barrier(VkImage image,VkImageLayout before,VkImageLayout after,VkImageAspectFlags aspect,unsigned layers) {
+    end_rendering();
+    const bool depth_setup=before==after && after==VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    barrier(begin(depth_setup).commands,image,before,after,aspect,layers);
 }
 PipelineCache pipelines;
 using SamplerCache=std::map<SamplerKey,VkSampler>;
@@ -637,9 +930,11 @@ template<size_t Capacity,class T> void append(StateKey<Capacity> &key,const T &v
 
 struct NvkImage {
     VkImage image{};VkDeviceMemory memory{};VkImageView view{};
-    VkFormat format{};unsigned width{},height{},layers{},depth{};bool volume{},cached_descriptor{};
+    VkFormat format{};unsigned width{},height{},layers{},depth{};bool volume{};
     VkDeviceSize allocation_bytes{};
-    uint64_t last_use{};
+    std::list<ImagePage>::iterator page{};
+    unsigned page_bit{};
+    uint64_t last_use{},window_read{},view_generation{};
     VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
 };
 // The cached allocation retains its layout and can still be in flight.
@@ -652,7 +947,10 @@ struct NvkShader {
     std::array<VkVertexInputAttributeDescription,16> packed_attributes;
     uint32_t packed_input_mask{};
     unsigned texture_slots{};
-    bool packed_attributes_valid{};
+    bool packed_attributes_valid{},uses_system_inputs{};
+    // The split view uses the same reflected slots as the base layout.
+    std::array<VkVertexInputAttributeDescription,16> split_attributes;
+    uint32_t split_streams{};
     bool prepared{};
     ShaderDigest cache_key{};
 };
@@ -734,17 +1032,71 @@ void transition(NvkImage *image,VkImageLayout layout) {
     // Layout reuse can still reference the image in a new command buffer.
     image->last_use=context.submitted+1;
 }
-void invalidate_image_descriptors() {
-    context.bound_descriptors=nullptr;
-    for(auto &chunk:context.chunks)chunk.descriptor_sets.clear();
-}
 void image_destroy(NvkImage *image) {
     if(!image)return;
-    if(image->cached_descriptor)invalidate_image_descriptors();
+    auto &window=context.window_commands;
+    wait_timeline(window.timeline,image->window_read,window.submitted,window.completed);
     if(image->view)vkDestroyImageView(context.device,image->view,nullptr);
     if(image->image)vkDestroyImage(context.device,image->image,nullptr);
-    if(image->memory)vkFreeMemory(context.device,image->memory,nullptr);
+    if(image->page_bit) {
+        auto page=image->page;
+        page->used&=~image->page_bit;
+        if(!page->used) {
+            vkFreeMemory(context.device,page->memory,nullptr);
+            context.image_pages.erase(page);
+        }
+    } else if(image->memory)vkFreeMemory(context.device,image->memory,nullptr);
     delete image;
+}
+void bind_image_memory(NvkImage *image) {
+    VkImageMemoryRequirementsInfo2 info{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+    info.image=image->image;
+    VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 requirements{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    requirements.pNext=&dedicated;
+    vkGetImageMemoryRequirements2(context.device,&info,&requirements);
+    const auto &req=requirements.memoryRequirements;
+    image->allocation_bytes=req.size;
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.memoryTypeIndex=memory_type(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const bool single=dedicated.requiresDedicatedAllocation || dedicated.prefersDedicatedAllocation;
+    VkDeviceSize offset=0;
+    // Only optimal 2D color images share a page. A slot is an entire aligned
+    // allocation, independent of the image layout and texture cache identity.
+    if(!single && image->format==VK_FORMAT_B8G8R8A8_UNORM && image->layers==1 && !image->volume &&
+       req.size>=4096 && req.size<=65536 && !(req.size&(req.size-1)) && req.size%req.alignment==0) {
+        auto &pages=context.image_pages;
+        auto page=std::find_if(pages.begin(),pages.end(),[&](const ImagePage &p) {
+            return p.used!=(1u<<ImagePage::slots)-1 && p.stride==req.size && p.type==alloc.memoryTypeIndex;
+        });
+        if(page==pages.end()) {
+            page=pages.emplace(pages.begin());
+            page->stride=req.size;
+            page->type=alloc.memoryTypeIndex;
+            alloc.allocationSize=req.size*ImagePage::slots;
+            const auto result=vkAllocateMemory(context.device,&alloc,nullptr,&page->memory);
+            if(result!=VK_SUCCESS) {
+                pages.erase(page);
+                check(result,"vkAllocateMemory for small images");
+            }
+        }
+        unsigned index=0;
+        while(page->used&(1u<<index))++index;
+        image->page=page;
+        image->page_bit=1u<<index;
+        page->used|=image->page_bit;
+        image->memory=page->memory;
+        offset=req.size*index;
+    } else {
+        VkMemoryDedicatedAllocateInfo owner{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        owner.image=image->image;
+        if(single)alloc.pNext=&owner;
+        alloc.allocationSize=req.size;
+        VkDeviceMemory memory{};
+        CHECK(vkAllocateMemory(context.device,&alloc,nullptr,&memory));
+        image->memory=memory;
+    }
+    CHECK(vkBindImageMemory(context.device,image->image,image->memory,offset));
 }
 NvkImage *image_create(unsigned width,unsigned height,unsigned layers,unsigned depth,VkFormat format,bool cube,bool volume) {
     require(width && height && depth && (cube?layers==6:layers==1) && (volume?!cube && layers==1:depth==1),"Invalid Vulkan image dimensions");
@@ -762,20 +1114,59 @@ NvkImage *image_create(unsigned width,unsigned height,unsigned layers,unsigned d
         if(aspects(format)==VK_IMAGE_ASPECT_COLOR_BIT)info.usage|=VK_IMAGE_USAGE_SAMPLED_BIT|(volume?0:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         else info.usage|=VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         CHECK(vkCreateImage(context.device,&info,nullptr,&image->image));
-        VkMemoryRequirements req;vkGetImageMemoryRequirements(context.device,image->image,&req);image->allocation_bytes=req.size;
-        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};alloc.allocationSize=req.size;
-        alloc.memoryTypeIndex=memory_type(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        CHECK(vkAllocateMemory(context.device,&alloc,nullptr,&image->memory));
-        CHECK(vkBindImageMemory(context.device,image->image,image->memory,0));
+        bind_image_memory(image);
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};view.image=image->image;view.format=format;
         view.viewType=volume?VK_IMAGE_VIEW_TYPE_3D:cube?VK_IMAGE_VIEW_TYPE_CUBE:VK_IMAGE_VIEW_TYPE_2D;
         view.subresourceRange={aspects(format),0,1,0,layers};
         CHECK(vkCreateImageView(context.device,&view,nullptr,&image->view));
+        // A driver can recycle a view handle while other descriptor sets in the pool are still useful.
+        image->view_generation=++context.generation;
         return image;
     } catch(...) {image_destroy(image);throw;}
 }
+void window_commands_destroy(WindowCommands &window) {
+    for(auto &frame:window.frames)if(frame.acquired)vkDestroySemaphore(context.device,frame.acquired,nullptr);
+    if(window.timeline)vkDestroySemaphore(context.device,window.timeline,nullptr);
+    if(window.pool)vkDestroyCommandPool(context.device,window.pool,nullptr);
+    window={};
+}
+void window_commands_create(WindowCommands &window) {
+    if(window.pool)return;
+    try {
+        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pool.queueFamilyIndex=context.family;pool.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        CHECK(vkCreateCommandPool(context.device,&pool,nullptr,&window.pool));
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type.semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        semaphore.pNext=&type;
+        CHECK(vkCreateSemaphore(context.device,&semaphore,nullptr,&window.timeline));
+        semaphore.pNext=nullptr;
+        std::array<VkCommandBuffer,window_frame_count> buffers;
+        VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        alloc.commandPool=window.pool;alloc.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        alloc.commandBufferCount=static_cast<uint32_t>(buffers.size());
+        CHECK(vkAllocateCommandBuffers(context.device,&alloc,buffers.data()));
+        for(unsigned i=0;i<buffers.size();i++) {
+            auto &frame=window.frames[i];frame.commands=buffers[i];
+            CHECK(vkCreateSemaphore(context.device,&semaphore,nullptr,&frame.acquired));
+        }
+    } catch(...) {
+        window_commands_destroy(window);
+        throw;
+    }
+}
+bool window_slot_ready(WindowCommands &window,const WindowFrame &frame) {
+    if(frame.serial<=window.completed)return true;
+    CHECK(vkGetSemaphoreCounterValue(context.device,window.timeline,&window.completed));
+    return frame.serial<=window.completed;
+}
 void window_close() {
-    if(context.queue && vkQueueWaitIdle) {wait_serial(submit());CHECK(vkQueueWaitIdle(context.queue));}
+    if(context.swapchain) {
+        QueueGuard guard;
+        CHECK(vkQueueWaitIdle(context.queue));
+        context.window_commands.completed=context.window_commands.submitted;
+    }
     for(auto s:context.ready)vkDestroySemaphore(context.device,s,nullptr);
     context.ready.clear();context.swap_images.clear();context.presented.clear();
     if(context.swapchain)vkDestroySwapchainKHR(context.device,context.swapchain,nullptr);
@@ -789,6 +1180,138 @@ void window_close() {
 #define NVK_END(value) } catch(const std::exception &e) {error=e.what();return value;}
 
 const char *nvk_error(void) { return error.c_str(); }
+static void prepare_dxt() {
+    static constexpr char vertex_source[]=
+        "float4 main(uint id : SV_VertexID) : SV_Position {"
+        "return float4(id==1?3:-1,id==2?3:-1,0,1);}";
+    static constexpr char pixel_source[]=R"NINEDXT(
+struct DecodeParameters {
+    uint columns;
+};
+[[vk::push_constant]] ConstantBuffer<DecodeParameters> params;
+[[vk::binding(0,0)]] StructuredBuffer<uint> blocks;
+[[vk::constant_id(0)]] const uint words_per_block = 2;
+
+uint d3d8_dxt_rgb565(uint rgb)
+{
+    uint r = (rgb >> 11) & 0x1Fu;
+    uint g = (rgb >> 5) & 0x3Fu;
+    uint blue = rgb & 0x1Fu;
+    return (((r * 1053u) >> 7) << 16)
+         | ((((g * 259u) + 3u) >> 6) << 8)
+         | ((blue * 1053u) >> 7);
+}
+
+
+uint dxt5_alpha(uint word, uint texel)
+{
+    const uint low = blocks[word];
+    const uint high = blocks[word + 1];
+    // The sixth selector crosses the two 32-bit words.
+    const uint shift = 16 + 3 * texel;
+    const uint bits = shift == 31 ? ((high << 1) | (low >> 31))
+                    : (shift < 32 ? low : high) >> (shift & 31);
+    const uint selector = bits & 7;
+    const uint a0 = low & 255, a1 = (low >> 8) & 255;
+    if(selector < 2)
+        return selector ? a1 : a0;
+    const uint weight = selector - 1;
+    if(a0 > a1)
+        return ((7 - weight) * a0 + weight * a1) / 7;
+    if(selector < 6)
+        return ((5 - weight) * a0 + weight * a1) / 5;
+    return selector == 6 ? 0 : 255;
+}
+
+float4 main(float4 position : SV_Position) : SV_Target
+{
+    const uint x = uint(position.x), y = uint(position.y);
+    const uint texel = (y & 3) * 4 + (x & 3);
+    const uint word = words_per_block * ((y / 4) * params.columns + x / 4);
+    const bool dxt5 = words_per_block == 4;
+    const uint color_word = word + (dxt5 ? 2 : 0);
+    const uint packed = blocks[color_word];
+    const uint start = packed & 65535;
+    const uint end = packed >> 16;
+    const uint selector = (blocks[color_word + 1] >> (texel * 2)) & 3;
+    const uint alpha = dxt5 ? dxt5_alpha(word, texel) << 24 : 0xff000000u;
+    uint pixel = 0;
+    if(selector < 2) {
+        pixel = alpha | d3d8_dxt_rgb565(selector ? end : start);
+    } else if(dxt5 || start > end) {
+        const uint a = d3d8_dxt_rgb565(selector==2 ? start : end);
+        const uint b = d3d8_dxt_rgb565(selector==2 ? end : start);
+        pixel = alpha;
+        [unroll] for(uint i=0; i<3; i++) {
+            const uint sh = i * 8, m0 = (a >> sh) & 255, m1 = (b >> sh) & 255;
+            pixel |= (((2 * m0 + m1) * 683u) >> 11) << sh;
+        }
+    } else if(selector==2) {
+        const uint a = d3d8_dxt_rgb565(start), b = d3d8_dxt_rgb565(end);
+        pixel = alpha | ((a & b) + (((a ^ b) & 0xfefefefeu) >> 1));
+    }
+    return float4((pixel >> 16) & 255, (pixel >> 8) & 255,
+                  pixel & 255, pixel >> 24) * (1.0 / 255.0);
+}
+
+)NINEDXT";
+    context.dxt_vertex=nvk_shader_create(vertex_source,"main",VK_SHADER_STAGE_VERTEX_BIT);
+    require(context.dxt_vertex!=nullptr,error.c_str());
+    context.dxt_pixel=nvk_shader_create(pixel_source,"main",VK_SHADER_STAGE_FRAGMENT_BIT);
+    require(context.dxt_pixel!=nullptr,error.c_str());
+
+    const VkDescriptorSetLayoutBinding input{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,
+                                            VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
+    VkDescriptorSetLayoutCreateInfo descriptors{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    descriptors.bindingCount=1;descriptors.pBindings=&input;
+    CHECK(vkCreateDescriptorSetLayout(context.device,&descriptors,nullptr,&context.dxt_descriptors));
+    const VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(uint32_t)};
+    VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout.setLayoutCount=1;layout.pSetLayouts=&context.dxt_descriptors;
+    layout.pushConstantRangeCount=1;layout.pPushConstantRanges=&push;
+    CHECK(vkCreatePipelineLayout(context.device,&layout,nullptr,&context.dxt_layout));
+
+    VkPipelineShaderStageCreateInfo stages[]={
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,context.dxt_vertex->module,"main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_FRAGMENT_BIT,context.dxt_pixel->module,"main"}
+    };
+    const VkPipelineVertexInputStateCreateInfo vertices{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount=viewport.scissorCount=1;
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode=VK_POLYGON_MODE_FILL;raster.lineWidth=1;
+    VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    samples.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState color{};
+    color.colorWriteMask=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend.attachmentCount=1;blend.pAttachments=&color;
+    const VkDynamicState dynamic_states[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount=2;dynamic.pDynamicStates=dynamic_states;
+    const VkFormat format=VK_FORMAT_B8G8R8A8_UNORM;
+    VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rendering.colorAttachmentCount=1;rendering.pColorAttachmentFormats=&format;
+    VkGraphicsPipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pipeline.pNext=&rendering;pipeline.stageCount=2;pipeline.pStages=stages;
+    pipeline.pVertexInputState=&vertices;pipeline.pInputAssemblyState=&assembly;
+    pipeline.pViewportState=&viewport;pipeline.pRasterizationState=&raster;
+    pipeline.pMultisampleState=&samples;pipeline.pColorBlendState=&blend;
+    pipeline.pDynamicState=&dynamic;pipeline.layout=context.dxt_layout;
+    PipelineCacheGuard cache;
+    const VkSpecializationMapEntry block_size{0,0,sizeof(uint32_t)};
+    uint32_t words=2;
+    const VkSpecializationInfo specialization{1,&block_size,sizeof words,&words};
+    stages[1].pSpecializationInfo=&specialization;
+    for(auto &decode_pipeline:context.dxt_pipelines) {
+        CHECK(vkCreateGraphicsPipelines(context.device,context.pipeline_cache,1,&pipeline,nullptr,&decode_pipeline));
+        words+=2;
+    }
+    pipeline_cache_dirty=true;
+}
+
 int nvk_initialize(const wchar_t *compiler_path) {
     NVK_BEGIN
     timing_enabled=std::getenv("RECOMP_GPU_TIMING")!=nullptr;
@@ -896,15 +1419,15 @@ int nvk_initialize(const wchar_t *compiler_path) {
         pipeline_cache_dirty=false;
         pipeline_seed_ready=false;
     }
-    VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2048*8},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2048*4},{VK_DESCRIPTOR_TYPE_SAMPLER,2048*4}};
+    VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2048*8},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2048*4},{VK_DESCRIPTOR_TYPE_SAMPLER,2048*4},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2048}};
     for(auto &chunk:context.chunks) {
         VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         alloc.commandPool=context.pool;alloc.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;alloc.commandBufferCount=1;
         CHECK(vkAllocateCommandBuffers(context.device,&alloc,&chunk.commands));
-        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dp.maxSets=2048;dp.poolSizeCount=3;dp.pPoolSizes=sizes;
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dp.maxSets=2048;dp.poolSizeCount=static_cast<uint32_t>(std::size(sizes));dp.pPoolSizes=sizes;
         CHECK(vkCreateDescriptorPool(context.device,&dp,nullptr,&chunk.descriptors));
-        CHECK(vkCreateSemaphore(context.device,&semaphore,nullptr,&chunk.acquired));
-        chunk.upload=buffer_create(upload_size,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        chunk.upload=buffer_create(upload_size,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        chunk.uniform_upload=buffer_create(uniform_upload_size,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     }
     CacheFile compiler_file{CreateFileW(compiler_path,GENERIC_READ,FILE_SHARE_READ,nullptr,
                                         OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
@@ -916,19 +1439,21 @@ int nvk_initialize(const wchar_t *compiler_path) {
     initialize_shader_cache(compiler_file.handle);
     load_bundled_shaders();
     prepare_pipeline_seed(restored_cache?&cache_digest:nullptr);
+    prepare_dxt();
     std::fprintf(stderr,"[GPU Vulkan native] %s; Vulkan %u.%u; direct Vulkan queue/resources, no D3D device\n",
         context.properties.deviceName,VK_API_VERSION_MAJOR(context.properties.apiVersion),VK_API_VERSION_MINOR(context.properties.apiVersion));
     return 1;
     NVK_END(0)
 }
 
-uint64_t nvk_submit(void) {NVK_BEGIN return submit();NVK_END(0)}
+uint64_t nvk_submit(void) {NVK_BEGIN return submit(true);NVK_END(0)}
 uint64_t nvk_fence(void) {return context.submitted+(context.recording?1:0);}
 int nvk_wait(uint64_t serial) {NVK_BEGIN wait_recorded_serial(serial);return 1;NVK_END(0)}
 // A timeline poll can run repeatedly while the game waits for one fence.
-static __declspec(noinline) bool submit_for_completion() {
+static __declspec(noinline) bool submit_for_completion(uint64_t serial) {
     NVK_BEGIN
-    submit();
+    if(serial>context.submitted)submit();
+    else flush_frame();
     return true;
     NVK_END(false)
 }
@@ -940,9 +1465,9 @@ static __declspec(noinline) int completion_poll_failure(VkResult result) {
 }
 int nvk_completed(uint64_t serial,int submit_pending) {
     if(serial<=context.completed)return 1;
-    if(serial>context.submitted) {
+    if(serial>context.submitted || (serial==context.submitted && context.pending_frame)) {
         if(!submit_pending)return 0;
-        if(!submit_for_completion())return -1;
+        if(!submit_for_completion(serial))return -1;
     }
     uint64_t done;
     const VkResult result=vkGetSemaphoreCounterValue(context.device,context.timeline,&done);
@@ -990,14 +1515,14 @@ static void upload_image(NvkImage *image,Write write,unsigned bytes_per_texel=4,
     const size_t row=(size_t)image->width*bytes_per_texel;
     const size_t rows=(size_t)image->height*image->layers*image->depth;
     const size_t bytes=row*rows;
-    auto &chunk=reserve(bytes+3);
-    const VkDeviceSize offset=upload_range(chunk,bytes,4,[&](char *destination) {
+    auto [chunk,storage]=reserve(bytes+3);
+    const VkDeviceSize offset=upload_range(storage.upload,storage.used,bytes,4,[&](char *destination) {
         write(destination,row,rows,bytes);
     });
     transition(image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy copy{};copy.bufferOffset=offset;
     copy.imageSubresource={aspect,0,0,image->layers};copy.imageExtent={image->width,image->height,image->depth};
-    vkCmdCopyBufferToImage(chunk.commands,chunk.upload.buffer,image->image,image->layout,1,&copy);
+    vkCmdCopyBufferToImage(chunk.commands,storage.upload.buffer,image->image,image->layout,1,&copy);
 }
 int nvk_image_upload(NvkImage *image,const void *pixels,size_t pitch) {
     NVK_BEGIN
@@ -1019,6 +1544,65 @@ int nvk_image_upload_written(NvkImage *image,NvkTextureWriter write,const void *
     return 1;
     NVK_END(0)
 }
+// The target is the ordinary sampled BGRA texture with its existing attachment view.
+int nvk_image_upload_dxt(NvkImage *image,const void *blocks,size_t size,NvkDxtFormat format) {
+    NVK_BEGIN
+    require(image && image->format==VK_FORMAT_B8G8R8A8_UNORM && !image->volume &&
+            image->layers==1 && blocks && (format==NVK_DXT1 || format==NVK_DXT5),
+            "Invalid Vulkan DXT upload");
+    const uint32_t columns=(image->width+3)/4;
+    const size_t bytes=size_t(columns)*((image->height+3)/4)*(format==NVK_DXT5?16:8);
+    const auto &limits=context.properties.limits;
+    require(bytes<=size && bytes<=limits.maxStorageBufferRange,"Invalid Vulkan DXT block span");
+    const auto alignment=std::max<VkDeviceSize>(4,limits.minStorageBufferOffsetAlignment);
+    auto [chunk,storage]=reserve(bytes+alignment-1);
+    const auto offset=upload(storage,blocks,bytes,alignment);
+    transition(image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+    VkDescriptorSet set;
+    VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    alloc.descriptorPool=chunk.descriptors;alloc.descriptorSetCount=1;
+    alloc.pSetLayouts=&context.dxt_descriptors;
+    CHECK(vkAllocateDescriptorSets(context.device,&alloc,&set));
+    ++chunk.sets;
+    const VkDescriptorBufferInfo input{storage.upload.buffer,offset,bytes};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet=set;write.descriptorCount=1;
+    write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=&input;
+    vkUpdateDescriptorSets(context.device,1,&write,0,nullptr);
+
+    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    color.imageView=image->view;color.imageLayout=image->layout;
+    color.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;color.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea.extent={image->width,image->height};
+    rendering.layerCount=1;rendering.colorAttachmentCount=1;rendering.pColorAttachments=&color;
+    const VkViewport viewport{0,float(image->height),float(image->width),-float(image->height),0,1};
+    vkCmdBeginRendering(chunk.commands,&rendering);
+    vkCmdBindPipeline(chunk.commands,VK_PIPELINE_BIND_POINT_GRAPHICS,context.dxt_pipelines[format]);
+    vkCmdSetViewport(chunk.commands,0,1,&viewport);
+    vkCmdSetScissor(chunk.commands,0,1,&rendering.renderArea);
+    vkCmdBindDescriptorSets(chunk.commands,VK_PIPELINE_BIND_POINT_GRAPHICS,context.dxt_layout,
+                            0,1,&set,0,nullptr);
+    vkCmdPushConstants(chunk.commands,context.dxt_layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof columns,&columns);
+    vkCmdDraw(chunk.commands,3,1,0,0);
+    vkCmdEndRendering(chunk.commands);
+
+    context.bound_pipeline=nullptr;
+    context.bound_descriptors=nullptr;
+    context.bound_depth_state=UINT32_MAX;
+    context.viewport_width=image->width;context.viewport_height=image->height;
+    if(timing_enabled && format==NVK_DXT1) {
+        ++g_nvk_dxt1_uploads[0];
+        g_nvk_dxt1_uploads[1]+=bytes;
+        g_nvk_dxt1_uploads[2]+=(size_t)image->width*image->height*4;
+        g_nvk_dxt1_uploads[3]+=image->width==1024 && image->height==1024;
+        g_nvk_dxt1_uploads[4]+=image->width==256 && image->height==256;
+    }
+    return 1;
+    NVK_END(0)
+}
+
 int nvk_depth_stencil_upload_written(NvkImage *image,NvkTextureWriter write,const void *source) {
     NVK_BEGIN
     require(image && write && source && image->format==VK_FORMAT_D32_SFLOAT_S8_UINT &&
@@ -1207,13 +1791,24 @@ int nvk_depth_clear(NvkImage *image,VkImageAspectFlags mask,float depth,unsigned
         require(bounds[0]>=0 && bounds[1]>=0 && bounds[2]>(int)bounds[0] && bounds[3]>(int)bounds[1] && bounds[2]<=(int)image->width && bounds[3]<=(int)image->height,"Invalid Vulkan clear bounds");
         transition(image,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        attachment.imageView=image->view;attachment.imageLayout=image->layout;attachment.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;attachment.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
-        VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};rendering.renderArea.extent={image->width,image->height};rendering.layerCount=1;
-        rendering.pDepthAttachment=&attachment;rendering.pStencilAttachment=&attachment;
-        vkCmdBeginRendering(begin().commands,&rendering);
-        VkClearAttachment clear{};clear.aspectMask=mask;clear.clearValue.depthStencil={depth,stencil};
-        VkClearRect rect{{{bounds[0],bounds[1]},{(unsigned)(bounds[2]-bounds[0]),(unsigned)(bounds[3]-bounds[1])}},0,1};
-        vkCmdClearAttachments(begin().commands,1,&clear,1,&rect);vkCmdEndRendering(begin().commands);
+        attachment.imageView=image->view;
+        attachment.imageLayout=image->layout;
+        attachment.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;
+        attachment.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
+        attachment.clearValue.depthStencil={depth,stencil};
+
+        // Load/store operations cover the render area. Only the aspects named
+        // by the guest's clear need an attachment in this rendering instance.
+        VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        rendering.renderArea={{bounds[0],bounds[1]},
+            {static_cast<uint32_t>(bounds[2]-bounds[0]),static_cast<uint32_t>(bounds[3]-bounds[1])}};
+        rendering.layerCount=1;
+        if(mask&VK_IMAGE_ASPECT_DEPTH_BIT)rendering.pDepthAttachment=&attachment;
+        if(mask&VK_IMAGE_ASPECT_STENCIL_BIT)rendering.pStencilAttachment=&attachment;
+        // The depth transition above already began this command buffer.
+        const auto commands=context.chunks[context.active].commands;
+        vkCmdBeginRendering(commands,&rendering);
+        vkCmdEndRendering(commands);
     }
     return 1;NVK_END(0)
 }
@@ -1333,7 +1928,9 @@ static void reflect_shader(NvkShader *shader) {
         i+=count;
     }
     for(uint32_t id:inputs) {
-        auto it=names.find(id);if(it==names.end() || loc.find(id)==loc.end())continue;
+        // A built-in input such as VertexIndex has no Location decoration.
+        if(loc.find(id)==loc.end()){shader->uses_system_inputs=true;continue;}
+        auto it=names.find(id);if(it==names.end())continue;
         auto start=it->second.find("ATTR");if(start==std::string::npos)continue;
         shader->inputs.emplace_back(loc[id],(unsigned)std::stoul(it->second.substr(start+4)));
     }
@@ -1342,7 +1939,9 @@ int nvk_packed28_vertex_input_supported(void) {
     return context.device && context.packed28_vertex_input;
 }
 
-unsigned nvk_shader_vertex_attributes(NvkShader *shader,uint32_t input_mask,VkVertexInputAttributeDescription attributes[16]) {
+unsigned nvk_shader_vertex_attributes(NvkShader *shader,uint32_t input_mask,
+                                      const NvkVertexStreams *split,
+                                      VkVertexInputAttributeDescription attributes[16]) {
     if(!shader)return 0;
     const auto count=shader->inputs.size();
     if(count>shader->packed_attributes.size())return (unsigned)count;
@@ -1356,8 +1955,36 @@ unsigned nvk_shader_vertex_attributes(NvkShader *shader,uint32_t input_mask,VkVe
         }
         shader->packed_input_mask=input_mask;
         shader->packed_attributes_valid=true;
+        shader->split_streams=0;
     }
-    std::copy_n(shader->packed_attributes.data(),count,attributes);
+    if(!split) {
+        std::copy_n(shader->packed_attributes.data(),count,attributes);
+        return (unsigned)count;
+    }
+    // The FIFO assigns dense offsets in each stream. Only validated
+    // interleaved rows use position, BGRA and shared UV byte offsets.
+    const bool packed28=split->stride==28;
+    const uint32_t streams=split->current_slots|(packed28?1u<<16:0);
+    if(shader->split_streams!=streams) {
+        for(size_t i=0;i<count;++i) {
+            const auto &input=shader->packed_attributes[i];
+            const unsigned slot=input.offset/16;
+            const unsigned binding=(split->current_slots>>slot)&1u;
+            const unsigned offset=split->offsets[slot];
+            VkFormat format=VK_FORMAT_R32G32B32A32_SFLOAT;
+            if(packed28 && !binding) {
+                switch(offset) {
+                case 0: break;
+                case 16: format=VK_FORMAT_B8G8R8A8_UNORM; break;
+                case 20: format=VK_FORMAT_R32G32_SFLOAT; break;
+                default: shader->split_streams=0;return UINT32_MAX;
+                }
+            }
+            shader->split_attributes[i]={input.location,binding,format,offset};
+        }
+        shader->split_streams=streams;
+    }
+    std::copy_n(shader->split_attributes.data(),count,attributes);
     return (unsigned)count;
 }
 
@@ -1467,8 +2094,7 @@ const PipelineCache::value_type *pipeline(const NvkDraw &draw) {
     const VkFormat depth_format=draw.depth?draw.depth->format:VK_FORMAT_UNDEFINED;
     const auto key=pipeline_key(draw,depth_format);
     const auto *bound=context.bound_pipeline;
-    if(bound && bound->first.size==key.size &&
-        !std::memcmp(bound->first.data.data(),key.data.data(),key.size))return bound;
+    if(bound && bound->first==key)return bound;
     auto found=pipelines.find(key);if(found!=pipelines.end())return &*found;
     if(pipelines.size()>=8192)retire_pipelines();
     VkPipelineShaderStageCreateInfo stages[3]{};unsigned count=0;
@@ -1549,8 +2175,8 @@ int nvk_begin_vertex_snapshot(NvkVertexSnapshot *snapshot,size_t bytes) {
     require(snapshot && bytes && !context.vertex_snapshot,"Invalid Vulkan vertex snapshot");
     const auto atom=std::max<VkDeviceSize>(16,context.properties.limits.nonCoherentAtomSize);
     const auto reserved=(bytes+atom-1)&~(atom-1);
-    auto &chunk=reserve(reserved+atom-1);
-    snapshot->offset=static_cast<uint32_t>(upload_range(chunk,bytes,atom,[&](char *destination) {
+    auto &chunk=reserve(reserved+atom-1).storage;
+    snapshot->offset=static_cast<uint32_t>(upload_range(chunk.upload,chunk.used,bytes,atom,[&](char *destination) {
         snapshot->mapped=destination;
     }));
     chunk.used=snapshot->offset+reserved;
@@ -1581,65 +2207,65 @@ int nvk_draw(NvkDraw *input) {
                 "Invalid Vulkan vertex attribute binding");
         }
     }
-    const size_t stream_bytes=draw.vertex_bytes+(draw.indices?draw.count*4:0);
-    size_t bytes=32;
+    const size_t index_bytes=draw.indices?draw.count*sizeof(uint32_t):0;
+    const size_t stream_bytes=draw.vertex_bytes+index_bytes;
     VkDeviceSize align=std::max<VkDeviceSize>(16,context.properties.limits.minUniformBufferOffsetAlignment);
-    // Only entries below uniform_count are read, after this loop writes them.
     unsigned shared_uniform[8];
-    for(unsigned i=0;i<draw.uniform_count;i++) {
-        const auto &uniform=draw.uniforms[i];shared_uniform[i]=i;
-        for(unsigned j=0;j<i;j++)if(draw.uniforms[j].data==uniform.data && draw.uniforms[j].bytes==uniform.bytes){shared_uniform[i]=j;break;}
-        if(shared_uniform[i]==i)bytes+=uniform.bytes+align;
-    }
+    const size_t fresh_uniform_bytes=plan_uniforms(draw,shared_uniform,align);
     /* Pipeline retirement may submit and rotate chunks. Select before this
      * draw reserves or captures any upload, descriptor or command ownership. */
     const auto *selected_pipeline=pipeline(draw);
     unsigned stream_chunk=chunk_count;
-    if(draw.upload_generation && draw.upload_offset && *draw.upload_generation) {
-        for(unsigned i=0;i<chunk_count;i++) {
-            const auto &cached=context.chunks[i];
-            if(cached.generation==*draw.upload_generation && *draw.upload_offset+stream_bytes<=cached.used) {
-                stream_chunk=i;
-                break;
-            }
-        }
-    }
+    if(draw.upload_generation && draw.upload_offset && *draw.upload_generation)
+        stream_chunk=upload_slot(*draw.upload_generation,*draw.upload_offset,stream_bytes);
     const auto &active=context.chunks[context.active];
-    /* Reclaiming a chunk can invalidate a resident stream. Reserve its full
-     * size if the constants alone would already require a rotation. */
-    if(stream_chunk==chunk_count || active.used+bytes>active.upload.size || active.sets>=2048)
-        bytes+=stream_bytes;
-    /* Refine only a capacity miss that can stay in this exact generation. */
-    bytes=current_draw_reservation(draw,active,shared_uniform,stream_chunk,bytes);
-    auto &chunk=reserve(bytes);
+    // A resident stream needs no new vertex space, even on command rotation.
+    const size_t bytes=stream_chunk==chunk_count?stream_bytes+32:0;
+    const size_t uniform_bytes=current_uniform_reservation(draw,active,shared_uniform,fresh_uniform_bytes,align);
+    auto [chunk,storage]=reserve(bytes,uniform_bytes,fresh_uniform_bytes);
     VkBuffer vertex_buffer{};VkDeviceSize vertex_offset=0,index_offset=0;
     input->uploaded=input->upload_started=0;
     if(stream_chunk<chunk_count && context.chunks[stream_chunk].generation==*draw.upload_generation) {
         vertex_buffer=context.chunks[stream_chunk].upload.buffer;vertex_offset=*draw.upload_offset;
         index_offset=vertex_offset+draw.vertex_bytes;chunk.read_chunks|=1u<<stream_chunk;
-        if(stream_chunk!=context.active && !context.chunks[stream_chunk].upload.coherent &&
+        if(vertex_offset<context.geometry_write_start[stream_chunk] &&
            context.vertex_snapshot && draw.upload_generation==&context.vertex_snapshot->generation) {
             /* A guarded guest read can submit halfway through the FIFO copy.
              * Flush the completed snapshot if this draw will submit elsewhere. */
-            const auto atom=context.properties.limits.nonCoherentAtomSize;
-            VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-            range.memory=context.chunks[stream_chunk].upload.memory;
-            range.offset=vertex_offset;range.size=(draw.vertex_bytes+atom-1)&~(atom-1);
-            CHECK(vkFlushMappedMemoryRanges(context.device,1,&range));
+            flush_geometry(context.chunks[stream_chunk].upload,vertex_offset,vertex_offset+draw.vertex_bytes);
         }
     }
     if(!vertex_buffer) {
-        vertex_buffer=chunk.upload.buffer;vertex_offset=upload(chunk,draw.vertices,draw.vertex_bytes);
+        vertex_buffer=storage.upload.buffer;vertex_offset=upload(storage,draw.vertices,draw.vertex_bytes);
         if(draw.indices) {
             if(draw.prepare_indices)draw.prepare_indices(draw.indices_context);
-            index_offset=upload(chunk,draw.indices,draw.count*4,4);
+            index_offset=upload(storage,draw.indices,index_bytes,sizeof(uint32_t));
         }
         input->uploaded=1;input->upload_started=vertex_offset==0;
         if(draw.upload_generation && draw.upload_offset) {
-            *draw.upload_generation=chunk.generation;*draw.upload_offset=(uint32_t)vertex_offset;
+            *draw.upload_generation=storage.generation;*draw.upload_offset=(uint32_t)vertex_offset;
         }
     }
-    std::array<uint64_t,16> descriptor_key{};
+    // A resident stream and a fresh upload use the same byte origin. Keep
+    // the subdraw's first index relative to that origin, in uint32_t units.
+    uint32_t first=draw.draw_first;
+    if(draw.indices) {
+        const VkDeviceSize first_index=index_offset/sizeof(uint32_t)+first;
+        require(!(index_offset%sizeof(uint32_t)) && first_index<=UINT32_MAX,
+            "Invalid Vulkan first index");
+        first=static_cast<uint32_t>(first_index);
+    } else if(!draw.current_bytes && context.bound_vertex==vertex_buffer &&
+              vertex_offset>context.bound_vertex_offset && draw.stride && !draw.vertex->uses_system_inputs) {
+        // A later whole row can be selected by firstVertex without moving
+        // the binding. Shaders reading vertex IDs need the original start.
+        const VkDeviceSize delta=vertex_offset-context.bound_vertex_offset;
+        const VkDeviceSize rows=delta/draw.stride;
+        if(delta%draw.stride==0 && rows<=UINT32_MAX-draw.count) {
+            first+=static_cast<uint32_t>(rows);
+            vertex_offset=context.bound_vertex_offset;
+        }
+    }
+    DescriptorKey descriptor_key{};
     std::array<uint32_t,8> dynamic_offsets{};
     // A shared entry refers only to an earlier uniform in this draw.
     uint32_t uniform_offsets[8];
@@ -1658,7 +2284,7 @@ int nvk_draw(NvkDraw *input) {
         texture_slots|=1u<<i;
         transition(texture.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         const VkSampler handle=sampler(texture);
-        std::memcpy(&descriptor_key[8+i],&texture.image->view,sizeof(VkImageView));
+        descriptor_key[8+i]=texture.image->view_generation;
         std::memcpy(&descriptor_key[12+i],&handle,sizeof handle);
     }
     const auto *descriptor=context.bound_descriptors;
@@ -1673,14 +2299,13 @@ int nvk_draw(NvkDraw *input) {
             if(timing_enabled)++g_nvk_timings[6];
             VkWriteDescriptorSet writes[16]{};VkDescriptorBufferInfo buffers[8]{};unsigned write_count=0;
             for(unsigned i=0;i<8;i++) {
-                buffers[i]={chunk.upload.buffer,0,descriptor_key[i]};
+                buffers[i]={chunk.uniform_upload.buffer,0,descriptor_key[i]};
                 auto &write=writes[write_count++];write.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;write.dstSet=descriptors;
                 write.dstBinding=uniform_bindings[i];write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;write.pBufferInfo=&buffers[i];
             }
             VkDescriptorImageInfo images[8];
             for(unsigned i=0;i<4;i++)if(texture_slots&(1u<<i)) {
                 auto *image=draw.textures[i].image;
-                image->cached_descriptor=true;
                 VkSampler handle;
                 std::memcpy(&handle,&descriptor_key[12+i],sizeof handle);
                 images[i*2]={VkSampler{},image->view,image->layout};
@@ -1764,12 +2389,12 @@ int nvk_draw(NvkDraw *input) {
         draw.query->reset_recorded=false;
     }
     if(draw.indices) {
-        if(context.bound_index!=vertex_buffer || context.bound_index_offset!=index_offset) {
-            vkCmdBindIndexBuffer(chunk.commands,vertex_buffer,index_offset,VK_INDEX_TYPE_UINT32);
-            context.bound_index=vertex_buffer;context.bound_index_offset=index_offset;
+        if(context.bound_index!=vertex_buffer) {
+            vkCmdBindIndexBuffer(chunk.commands,vertex_buffer,0,VK_INDEX_TYPE_UINT32);
+            context.bound_index=vertex_buffer;
         }
-        vkCmdDrawIndexed(chunk.commands,draw.draw_count,1,draw.draw_first,0,0);
-    } else vkCmdDraw(chunk.commands,draw.draw_count,1,draw.draw_first,0);
+        vkCmdDrawIndexed(chunk.commands,draw.draw_count,1,first,0,0);
+    } else vkCmdDraw(chunk.commands,draw.draw_count,1,first,0);
     if(draw.query){vkCmdEndQuery(chunk.commands,draw.query->pool->handle,draw.query->index);draw.query->serial=context.submitted+1;}
     return 1;
     NVK_END(0)
@@ -1777,7 +2402,9 @@ int nvk_draw(NvkDraw *input) {
 int nvk_read_upload(uint64_t generation,uint32_t offset,void *output,size_t bytes) {
     NVK_BEGIN
     require(output!=nullptr,"Missing upload inspection destination");
-    for(const auto &chunk:context.chunks)if(chunk.generation==generation && offset<=chunk.used && bytes<=chunk.used-offset) {
+    const unsigned slot=upload_slot(generation,offset,bytes);
+    if(slot<chunk_count) {
+        const auto &chunk=context.chunks[slot];
         std::memcpy(output,static_cast<const char *>(chunk.upload.mapped)+offset,bytes);return 1;
     }
     throw Failure("Vulkan upload range is no longer live");
@@ -1813,11 +2440,13 @@ void nvk_query_destroy(NvkQuery *query) {
     }catch(const std::exception &e){error=e.what();}
 }
 
-int nvk_window_present(void *window,NvkImage *image,unsigned width,unsigned height,const int32_t bounds[4],int vsync) {
+int nvk_window_present(void *window,NvkImage *image,unsigned width,unsigned height,
+                       const int32_t bounds[4],int vsync,CRITICAL_SECTION *recording_lock) {
     NVK_BEGIN
     if(!width || !height)return 2;
-    require(window && image && !image->volume && bounds,"Invalid Vulkan display image/window");
+    require(window && image && !image->volume && bounds && recording_lock,"Invalid Vulkan display image/window");
     if(context.window && context.window!=(HWND)window)throw Failure("Vulkan display window changed without closing");
+    if(image->layout==VK_IMAGE_LAYOUT_UNDEFINED)return 2;
     const VkPresentModeKHR mode=vsync?VK_PRESENT_MODE_FIFO_KHR:VK_PRESENT_MODE_IMMEDIATE_KHR;
     if(context.swapchain && (context.window_width!=width || context.window_height!=height || context.window_mode!=mode))window_close();
     if(!context.surface) {
@@ -1857,39 +2486,70 @@ int nvk_window_present(void *window,NvkImage *image,unsigned width,unsigned heig
         VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for(auto &s:context.ready)CHECK(vkCreateSemaphore(context.device,&semaphore,nullptr,&s));
     }
-    Chunk &chunk=context.chunks[context.active];
-    /* Acquiring only reuses the semaphore. begin() waits for the command buffer. */
-    if(!context.recording)wait_serial(chunk.acquire_serial);
+    auto &presenter=context.window_commands;
+    window_commands_create(presenter);
+    auto &frame=presenter.frames[presenter.next];
+    if(!window_slot_ready(presenter,frame))return 2;
     unsigned index;uint64_t acquisition_started=timing_clock();
-    VkResult acquired=vkAcquireNextImageKHR(context.device,context.swapchain,0,chunk.acquired,{},&index);
+    VkResult acquired=vkAcquireNextImageKHR(context.device,context.swapchain,0,frame.acquired,{},&index);
     timing_finish(acquisition_started,3);
     if(acquired==VK_NOT_READY || acquired==VK_TIMEOUT)return 2;
     if(acquired==VK_ERROR_OUT_OF_DATE_KHR){window_close();return 2;}
     require(acquired==VK_SUCCESS || acquired==VK_SUBOPTIMAL_KHR,"Vulkan swapchain acquisition failed");
-    begin();
-    transition(image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    // A restored or preserved front buffer may still be in the game recording.
+    // Publish its producer before the window uses the staged image layout.
+    if(image->last_use>context.submitted)submit();
+    auto commands=frame.commands;
+    VkCommandBufferBeginInfo start{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    start.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    CHECK(vkBeginCommandBuffer(commands,&start));
+    const auto layout=image->layout;
+    if(layout!=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        barrier(commands,image->image,layout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,aspects(image->format),image->layers);
     VkImage target=context.swap_images[index];
-    barrier(target,context.presented[index]?VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,1);
+    // Synchronize first use and reacquisition with the transfer semaphore wait.
+    barrier(commands,target,context.presented[index]?VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,1,{window_acquire_stage,0});
     if(bounds[0]!=0 || bounds[1]!=0 ||
        bounds[2]!=(int32_t)context.swap_extent.width || bounds[3]!=(int32_t)context.swap_extent.height) {
         VkClearColorValue black{{0,0,0,1}};
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-        vkCmdClearColorImage(chunk.commands,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&black,1,&range);
-        barrier(target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,1);
+        vkCmdClearColorImage(commands,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&black,1,&range);
+        barrier(commands,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,1);
     }
     VkImageBlit blit{};blit.srcSubresource=blit.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
     blit.srcOffsets[1]={(int32_t)image->width,(int32_t)image->height,1};
     blit.dstOffsets[0]={bounds[0],bounds[1],0};blit.dstOffsets[1]={bounds[2],bounds[3],1};
     VkFilter filter=(unsigned)(bounds[2]-bounds[0])>image->width?VK_FILTER_NEAREST:VK_FILTER_LINEAR;
-    vkCmdBlitImage(chunk.commands,image->image,image->layout,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,filter);
-    barrier(target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_IMAGE_ASPECT_COLOR_BIT,1);
-    chunk.acquire_serial=submit(chunk.acquired,context.ready[index]);
+    vkCmdBlitImage(commands,image->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,filter);
+    if(layout!=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        barrier(commands,image->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,layout,aspects(image->format),image->layers);
+    barrier(commands,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_IMAGE_ASPECT_COLOR_BIT,1);
+    CHECK(vkEndCommandBuffer(commands));
+    const auto serial=presenter.submitted+1;
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};present.waitSemaphoreCount=1;present.pWaitSemaphores=&context.ready[index];
     present.swapchainCount=1;present.pSwapchains=&context.swapchain;present.pImageIndices=&index;
-    uint64_t presentation_started=timing_clock();
-    VkResult result=vkQueuePresentKHR(context.queue,&present);context.presented[index]=true;
-    timing_finish(presentation_started,2);
+    VkResult result;
+    uint64_t presentation_ticks;
+    {
+        // Keep the queue from the window copy through presentation. FIFO
+        // recording can resume after the copy is submitted. Drop the queue
+        // before reacquiring the recording lock to preserve lock order.
+        QueueGuard queue;
+        queue.submit(commands,presenter.timeline,serial,frame.acquired,context.ready[index]);
+        frame.serial=image->window_read=presenter.submitted=serial;
+        presenter.next=(presenter.next+1)%presenter.frames.size();
+        context.presenting=true;
+        LeaveCriticalSection(recording_lock);
+        const uint64_t presentation_started=timing_clock();
+        result=vkQueuePresentKHR(context.queue,&present);
+        presentation_ticks=presentation_started?timing_clock()-presentation_started:0;
+    }
+    EnterCriticalSection(recording_lock);
+    context.presenting=false;
+    flush_frame();
+    context.presented[index]=true;
+    g_nvk_timings[2]+=presentation_ticks;
     if(result==VK_ERROR_OUT_OF_DATE_KHR || result==VK_SUBOPTIMAL_KHR || acquired==VK_SUBOPTIMAL_KHR){window_close();return 2;}
     CHECK(result);return 1;NVK_END(0)
 }
@@ -1903,8 +2563,15 @@ void nvk_save_pipeline_cache(void) {
 void nvk_shutdown(void) {
     try {
         if(context.device) {
+            if(context.queue)wait_serial(submit());
             window_close();
             image_destroy(idle_depth);idle_depth=nullptr;
+            for(auto pipeline:context.dxt_pipelines)
+                if(pipeline)vkDestroyPipeline(context.device,pipeline,nullptr);
+            if(context.dxt_layout)vkDestroyPipelineLayout(context.device,context.dxt_layout,nullptr);
+            if(context.dxt_descriptors)vkDestroyDescriptorSetLayout(context.device,context.dxt_descriptors,nullptr);
+            nvk_shader_destroy(context.dxt_pixel);
+            nvk_shader_destroy(context.dxt_vertex);
             context.bound_pipeline=nullptr;
             for(auto &p:pipelines)vkDestroyPipeline(context.device,p.second,nullptr);pipelines.clear();
             for(const auto &shader:prepared_shaders)vkDestroyShaderModule(context.device,shader.module,nullptr);
@@ -1916,9 +2583,9 @@ void nvk_shutdown(void) {
             free_occlusion_query=nullptr;
             destroy(context.sync_transfer);
             for(auto &chunk:context.chunks) {
+                destroy(chunk.uniform_upload);
                 destroy(chunk.upload);
                 if(chunk.descriptors)vkDestroyDescriptorPool(context.device,chunk.descriptors,nullptr);
-                if(chunk.acquired)vkDestroySemaphore(context.device,chunk.acquired,nullptr);
             }
             {
                 PipelineCacheGuard guard;
@@ -1927,6 +2594,7 @@ void nvk_shutdown(void) {
             }
             if(context.pipeline_layout)vkDestroyPipelineLayout(context.device,context.pipeline_layout,nullptr);
             if(context.descriptor_layout)vkDestroyDescriptorSetLayout(context.device,context.descriptor_layout,nullptr);
+            window_commands_destroy(context.window_commands);
             if(context.timeline)vkDestroySemaphore(context.device,context.timeline,nullptr);
             if(context.pool)vkDestroyCommandPool(context.device,context.pool,nullptr);
             vkDestroyDevice(context.device,nullptr);

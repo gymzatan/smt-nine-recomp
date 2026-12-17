@@ -573,6 +573,8 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
  * Free a block from the Xbox heap. Currently a no-op (bump allocator).
  */
 void xbox_HeapFree(uint32_t xbox_va);
+/* Release an exact heap block and report whether the address belongs to the heap. */
+int xbox_HeapReleaseVirtual(uint32_t xbox_va);
 
 /**
  * Bytes remaining in the heap block containing this guest address, or 0 if the

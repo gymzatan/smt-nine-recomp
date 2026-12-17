@@ -50,11 +50,17 @@ void prepare_pipeline_seed(const ShaderDigest *cache_digest) {
     const auto valid_stage=[&](uint32_t id,uint32_t stage) {
         return id<modules.size() && modules[id].stage==stage;
     };
-    for(const auto &recipe:recipes)
+    for(const auto &recipe:recipes) {
         if(!valid_stage(recipe.vertex,VK_SHADER_STAGE_VERTEX_BIT) ||
            !valid_stage(recipe.pixel,VK_SHADER_STAGE_FRAGMENT_BIT) ||
            (recipe.geometry!=no_geometry && !valid_stage(recipe.geometry,VK_SHADER_STAGE_GEOMETRY_BIT)) ||
            recipe.attribute_count>std::size(recipe.attributes))return;
+        for(uint32_t i=0;i<recipe.attribute_count;i++) {
+            const auto &a=recipe.attributes[i];
+            if(a.binding>1 || (a.binding==1 && (a.format!=VK_FORMAT_R32G32B32A32_SFLOAT ||
+               a.offset%16 || a.offset>=16*std::size(recipe.attributes))))return;
+        }
+    }
 
     SeedModules shaders;
     shaders.values.resize(modules.size());
@@ -90,6 +96,11 @@ void prepare_pipeline_seed(const ShaderDigest *cache_digest) {
         draw.topology=static_cast<VkPrimitiveTopology>(recipe.topology);
         draw.attribute_count=recipe.attribute_count;
         std::copy_n(recipe.attributes,recipe.attribute_count,draw.attributes);
+        // The pipeline key and vertex input both depend on the current-attribute stream.
+        for(uint32_t i=0;i<draw.attribute_count;i++) {
+            const auto &a=draw.attributes[i];
+            if(a.binding==1)draw.current_bytes=std::max(draw.current_bytes,a.offset+16u);
+        }
         draw.color_mask=recipe.color_mask;
         draw.blend=recipe.blend;
         draw.source_blend=static_cast<VkBlendFactor>(recipe.source_blend);

@@ -31,6 +31,10 @@ typedef struct HwDepth {
     HwMemory *memory;
     size_t memory_offset;
     int dirty, upload_needed;
+    float clear_depth;
+    uint8_t clear_aspects, clear_stencil; /* Aspects still filled with a known clear value. */
+    uint8_t stencil_guest_aligned;
+    uint32_t clear_view_width, clear_view_height; /* Logical clear extent while the full image owns RAM. */
     ID3D11Texture2D *texture;
     ID3D11DepthStencilView *view;
     NvkImage *native;
@@ -104,15 +108,14 @@ static int s_hw_program_active, s_hw_fixed_active, s_hw_output_active;
 static uint32_t s_hw_polygon_info[NV_MAX_INDICES];
 static D3D11_PRIMITIVE_TOPOLOGY s_hw_topology;
 static unsigned s_hw_fill_column_x16;
-static uint32_t s_hw_program_vertex_count, s_hw_program_vertex_stride;
-static uint32_t s_hw_program_current_bytes, s_hw_program_current_slots;
+static uint32_t s_hw_program_vertex_count,s_hw_program_current_bytes;
+static NvkVertexStreams s_hw_program_streams;
 static NvkVertexSnapshot s_hw_strip_snapshot;
-static uint32_t s_hw_program_attribute_offsets[16];
 static uint32_t s_hw_program_inputs;
 /* Valid only during raster_batch_vertices and its immediate flush. */
 static const uint32_t *s_hw_program;
 static int s_hw_program_length;
-static uint64_t s_hw_program_revision;
+static uint32_t s_hw_program_hash;
 static uint32_t s_hw_program_vertex_rows[NV_MAX_INDICES];
 /* Bound by the original command consumer for the duration of primitive assembly. */
 static const uint32_t *s_hw_program_row_view;
@@ -315,10 +318,18 @@ static NvkImage *hw_finished_vk_image(void)
     return s_hw_vk_front_source ? s_hw_vk_front_source : s_hw_vk_front;
 }
 
-static void hw_preserve_vk_front(HwColor *color)
+enum HwColorWrite { HW_KEEP_COLOR, HW_REPLACE_COLOR };
+static void hw_preserve_vk_front(HwColor *color,enum HwColorWrite write)
 {
     if(!s_hw_vk_front_source || s_hw_vk_front_source!=hw_vk_render(color))return;
-    hw_vk_check(nvk_image_copy(s_hw_vk_front_source,s_hw_vk_front,NULL,0),"preserve finished display image");
+    if(write==HW_REPLACE_COLOR) {
+        /* Only an exact-size BGRA target can be published directly. Keep
+         * its image (including outstanding window reads) as the snapshot
+         * and reuse the matching spare for the next complete write. */
+        if(color->native_host)color->native_host=s_hw_vk_front;
+        else color->native_surface=s_hw_vk_front;
+        s_hw_vk_front=s_hw_vk_front_source;
+    } else hw_vk_check(nvk_image_copy(s_hw_vk_front_source,s_hw_vk_front,NULL,0),"preserve finished display image");
     s_hw_vk_front_source=NULL;
 }
 static int hw_enabled(void)
@@ -678,12 +689,15 @@ static void hw_release_cpu_write_range(HwMemory *memory,size_t offset,size_t byt
 {
     hw_invalidate_texture_range(memory,offset,bytes);
     size_t lo=offset&~(size_t)4095,hi=(offset+bytes+4095)&~(size_t)4095;
+    const unsigned views=memory->views.view_count;
     for(size_t page=lo;page<hi;page+=4096) {
-        DWORD *permissions=memory->write_guard_protections+(page/4096)*memory->views.view_count;
-        int owned=0;for(unsigned i=0;i<memory->views.view_count;i++) if(permissions[i]){owned=1;break;}
-        if(!owned) continue;
+        DWORD *permissions=memory->write_guard_protections+(page/4096)*views;
+        unsigned first=0;
         int output=0;DWORD protection=0;
         if(owners!=HW_WRITE_OWNER_FREE) {
+            /* Surface and output checks are only needed for a guarded view. */
+            while(first<views && !permissions[first]) ++first;
+            if(first==views) continue;
             if(owners==HW_WRITE_CHECK_OWNERS)output=hw_pending_output(memory,page,4096);
             protection=output?PAGE_READONLY:0;
             for(HwColor *c=s_hw_colors;c;c=c->next) if(c->memory==memory && hw_ranges_overlap(page,4096,c->memory_offset,hw_color_bytes(c))) {
@@ -694,17 +708,21 @@ static void hw_release_cpu_write_range(HwMemory *memory,size_t offset,size_t byt
                 if(d->dirty){protection=PAGE_NOACCESS;break;}if(!d->upload_needed)protection=PAGE_READONLY;
             }
         }
-        for(unsigned i=0;i<memory->views.view_count;i++) if(permissions[i]) {
+        for(unsigned i=first;i<views;i++) {
+            const DWORD saved=permissions[i];
+            if(!saved) continue;
             size_t end=page+4096;
-            unsigned views=memory->views.view_count;
             if(owners==HW_WRITE_OWNER_FREE)
-                while(end<hi && memory->write_guard_protections[(end/4096)*views+i]==permissions[i])
+                while(end<hi && memory->write_guard_protections[(end/4096)*views+i]==saved)
                     end+=4096;
             DWORD previous;
-            if(!VirtualProtect(xbox_SharedMemoryViewAddress(&memory->views.cpu_views[i],page),end-page,protection?protection:permissions[i],&previous))
+            if(!VirtualProtect(xbox_SharedMemoryViewAddress(&memory->views.cpu_views[i],page),end-page,protection?protection:saved,&previous))
                 hw_check(HRESULT_FROM_WIN32(GetLastError()),"texture protection release");
-            if(!output) for(size_t restored=page;restored<end;restored+=4096)
-                memory->write_guard_protections[(restored/4096)*views+i]=0;
+            if(!output) {
+                permissions[i]=0;
+                for(size_t restored=page+4096;restored<end;restored+=4096)
+                    memory->write_guard_protections[(restored/4096)*views+i]=0;
+            }
         }
     }
 }
@@ -736,22 +754,18 @@ static void hw_free_vertex_batches(void)
     memset(s_hw_vertex_buckets,0,sizeof s_hw_vertex_buckets);
     s_hw_vertex_batch=NULL;
 }
-static const uint8_t *hw_xyzrhw_color_uv_range(const unsigned *attributes,
-                                               unsigned attribute_count, uint32_t n);
+enum { HW_PACKED28_ARRAYS=(1u<<0)|(1u<<3)|(1u<<9),
+       HW_PACKED28_UV_ALIASES=(1u<<11)|(1u<<12) };
+static const uint8_t *hw_xyzrhw_color_uv_range(uint32_t arrays,uint32_t n);
 
-/* Retain the normal cache for static draws. Only inspect the raw format
- * after a write invalidates a matching converted quad batch. */
-static int hw_rewritten_packed_quads(uint32_t inputs, uint32_t n)
+/* Keep valid converted quads resident. When invalidated, a matching raw
+ * stream can be copied into the upload ring without rearming the cache. */
+static int hw_rewritten_packed_quads(uint32_t inputs,uint32_t arrays,uint32_t n)
 {
-    const uint32_t streams = (1u << 0) | (1u << 3) | (1u << 9);
-    const uint32_t current = (inputs & 0xffffu) & ~streams;
     if (n < 16 || s_gpu.prim != NV_PRIM_QUADS || s_hw_fixed_active ||
-        (inputs & streams) != streams || !current ||
-        !d3d8_IsNativeVulkan() || nv2a_vsh_cxt_write()) return 0;
-    for (uint32_t rest = current; rest; rest &= rest - 1)
-        if (s_gpu.attr[ctz32(rest)].size) return 0;
-    static const unsigned attributes[] = {0, 3, 9};
-    return hw_xyzrhw_color_uv_range(attributes, 3, n) != NULL;
+        !(inputs & ~arrays & 0xffffu) || !d3d8_IsNativeVulkan() ||
+        nv2a_vsh_cxt_write()) return 0;
+    return hw_xyzrhw_color_uv_range(arrays,n) != NULL;
 }
 
 /* Each attribute contributes four words after the source mask. */
@@ -768,7 +782,12 @@ static __forceinline int hw_vertex_key_matches(const uint32_t *cached,const uint
     return _mm_movemask_epi8(_mm_cmpeq_epi8(differences,zero))==0xffff;
 }
 
-static HwVertexBatch *hw_vertex_batch_begin(uint32_t inputs,unsigned attribute_count,int *hit)
+static unsigned hw_vertex_key_attributes(unsigned key_words)
+{
+    return (key_words-1u)/4u;
+}
+
+static HwVertexBatch *hw_vertex_batch_begin(uint32_t inputs,int *hit)
 {
     uint32_t n=s_gpu.idx_count;
     *hit=0;
@@ -777,16 +796,6 @@ static HwVertexBatch *hw_vertex_batch_begin(uint32_t inputs,unsigned attribute_c
     /* Tiny triangles/quads cost less to convert than to guard their source
      * pages; keep them in the existing uncached conversion path. */
     if(s_gpu.inline_active || n<=4) return NULL;
-    const uint64_t requested_bytes=(uint64_t)n*(attribute_count*16u+8u);
-    if(requested_bytes>HW_VERTEX_CACHE_ENTRY_BYTES) {
-        /* Preserve mixed-current, packed28 and non-Vulkan conversion paths. */
-        if(s_hw_fixed_active || s_hw_output_active || !d3d8_IsNativeVulkan() ||
-           requested_bytes>HW_VERTEX_CACHE_LARGE_ENTRY_BYTES) return NULL;
-        for(uint32_t active=inputs&0xffffu;active;active&=active-1) {
-            const VertexAttr *attr=&s_gpu.attr[(unsigned)ctz32(active)];
-            if(!attr->size || !attr->stride || !attr->offset) return NULL;
-        }
-    }
     /* fetch_attr reads only the resolved array layout or the current register.
      * The first word distinguishes their otherwise equal-sized payloads. */
     uint32_t key[HW_VERTEX_CACHE_KEY_WORDS];
@@ -805,6 +814,17 @@ static HwVertexBatch *hw_vertex_batch_begin(uint32_t inputs,unsigned attribute_c
             memcpy(key+key_words,s_gpu.imm_attr[i],sizeof s_gpu.imm_attr[i]);
         }
         key_words+=4;
+    }
+    const unsigned attribute_count=hw_vertex_key_attributes(key_words);
+    const uint64_t requested_bytes=(uint64_t)n*(attribute_count*16u+8u);
+    if(requested_bytes>HW_VERTEX_CACHE_ENTRY_BYTES) {
+        /* Preserve mixed-current, packed28 and non-Vulkan conversion paths. */
+        if(s_hw_fixed_active || s_hw_output_active || !d3d8_IsNativeVulkan() ||
+           requested_bytes>HW_VERTEX_CACHE_LARGE_ENTRY_BYTES) return NULL;
+        for(uint32_t active=inputs&0xffffu;active;active&=active-1) {
+            const VertexAttr *attr=&s_gpu.attr[(unsigned)ctz32(active)];
+            if(!attr->size || !attr->stride || !attr->offset) return NULL;
+        }
     }
     /* The first word is the array mask, followed by four words per attribute.
      * Hash the two halves independently to shorten the per-draw dependency chain. */
@@ -831,7 +851,7 @@ static HwVertexBatch *hw_vertex_batch_begin(uint32_t inputs,unsigned attribute_c
                 s_gpu.vertices_reused+=n-entry->vertices;
                 ++s_hw_vertex_cache_hits;*hit=1;return entry;
             }
-            if (hw_rewritten_packed_quads(inputs,n)) return NULL;
+            if (hw_rewritten_packed_quads(inputs,key[0],n)) return NULL;
             for(unsigned i=0;i<entry->range_count;i++)
                 hw_guard_cpu_write_range(entry->ranges[i].memory,entry->ranges[i].offset,entry->ranges[i].bytes);
             ++s_hw_vertex_cache_misses;return entry;
@@ -849,7 +869,7 @@ static HwVertexBatch *hw_vertex_batch_begin(uint32_t inputs,unsigned attribute_c
     }
 vertex_batch_selected:
     hw_vertex_batch_remove(selected);
-    const size_t allocation_bytes=(size_t)n*(attribute_count*16u+8u);
+    const size_t allocation_bytes=(size_t)requested_bytes;
     uint32_t first=s_gpu.idx[0],last=first;
     for(uint32_t i=1;i<n;i++) {
         if(s_gpu.idx[i]<first)first=s_gpu.idx[i];
@@ -967,6 +987,7 @@ static void hw_upload_native_color(HwColor *color)
 {
     if(hw_pending_output(color->memory,color->memory_offset,hw_color_bytes(color))) hw_collect_queries_locked(HW_COMPLETION_WAIT);
     hw_preserve_cpu_write(color->memory,color->memory_offset,hw_color_bytes(color),0,0);
+    hw_preserve_vk_front(color,HW_REPLACE_COLOR);
     hw_protect(color->memory,color->memory_offset,hw_color_bytes(color),PAGE_READONLY,HW_PROTECT_NORMAL);
     const uint8_t *memory=color->memory->host_view+color->memory_offset;
     if(color_swizzled(color->format)) {
@@ -1010,13 +1031,13 @@ static void hw_clear_color_image(HwColor *color)
 }
 static void hw_upload_color(HwColor *color,uint32_t cleared_channels)
 {
-    hw_preserve_vk_front(color);
     ClearBounds bounds=clear_bounds();
     if((cleared_channels&NV097_CLEAR_COLOR_MASK)==NV097_CLEAR_COLOR_MASK &&
        !bounds.x0 && !bounds.y0 && bounds.x1==color->width && bounds.y1==color->height) {
         /* The original CPU clear has already written every target byte. */
         if(hw_pending_output(color->memory,color->memory_offset,hw_color_bytes(color))) hw_collect_queries_locked(HW_COMPLETION_WAIT);
         hw_protect(color->memory,color->memory_offset,hw_color_bytes(color),PAGE_READONLY,HW_PROTECT_NORMAL);
+        hw_preserve_vk_front(color,HW_REPLACE_COLOR);
         hw_clear_color_image(color);
         color->upload_needed=0;
     } else {
@@ -1371,7 +1392,7 @@ void nv2a_pb_release_memory_views(void)
     hw_free_textures();
     for(HwColor *c=s_hw_colors;c;) {
         HwColor *next=c->next;if(c->height) hw_protect(c->memory,c->memory_offset,hw_color_bytes(c),PAGE_READWRITE,HW_PROTECT_NORMAL);
-        hw_preserve_vk_front(c);
+        hw_preserve_vk_front(c,HW_REPLACE_COLOR);
         if(c->native_host)nvk_image_destroy(c->native_host);
         if(c->native_surface)nvk_image_destroy(c->native_surface);
         if(c->host_surface)c->host_surface->lpVtbl->Release(c->host_surface);
@@ -1402,7 +1423,7 @@ static void hw_create_color_image(HwColor *color,uint32_t width,uint32_t height)
     if(color->memory_offset>color->memory->views.section_size || hw_color_bytes(color)>color->memory->views.section_size-color->memory_offset) hw_check(E_INVALIDARG,"physical colour shared extent");
     unsigned scale=d3d8_RenderScale();
     if(d3d8_IsNativeVulkan()) {
-        hw_preserve_vk_front(color);
+        hw_preserve_vk_front(color,HW_REPLACE_COLOR);
         nvk_image_destroy(color->native_host);nvk_image_destroy(color->native_surface);
         color->native_host=NULL;
         color->native_surface=hw_vk_image(nvk_image_create(width,height,1,VK_FORMAT_B8G8R8A8_UNORM,0),"physical render target");
@@ -1592,7 +1613,7 @@ static int hw_display_native(void *window,unsigned width,unsigned height,const i
     hw_context_enter();
     NvkImage *image=hw_finished_vk_image();
     if(image) {
-        int result=nvk_window_present(window,image,width,height,bounds,d3d8_DisplayVSync());
+        int result=nvk_window_present(window,image,width,height,bounds,d3d8_DisplayVSync(),&s_hw_lock);
         hw_vk_check(result,"native window present");
         LeaveCriticalSection(&s_hw_lock);return result==1;
     }
@@ -1674,6 +1695,7 @@ static int hw_create_depth_image(HwDepth *d,const void *pixels)
 static int hw_depth_transfer(HwDepth *d,void *pixels,int upload,unsigned read_step)
 {
     if(!read_step || (upload && read_step!=1) || (d->width*d3d8_RenderScale())%read_step || (d->height*d3d8_RenderScale())%read_step)hw_check(E_INVALIDARG,"depth sampling step");
+    if(upload){d->clear_aspects=0;d->stencil_guest_aligned=0;}
     if(d->native)return nvk_depth_transfer(d->native,pixels,upload,read_step);
     if(upload)return hw_create_depth_image(d,pixels);
     ID3D11Device *device=d3d8_GetD3D11Device();ID3D11DeviceContext *ctx=d3d8_GetD3D11Context();
@@ -1747,7 +1769,9 @@ static int hw_upload_depth_for_clear(HwDepth *d,enum HwDepthClearUpload overwrit
         return 1;
     }
     if(overwrite==HW_DEPTH_PRESERVE_STENCIL) {
+        d->clear_aspects=0;
         hw_vk_check(nvk_depth_stencil_upload_written(d->native,hw_write_stencil_plane,d),"depth stencil RAM upload");
+        d->stencil_guest_aligned=1;
         d->upload_needed=0;d->dirty=1;
         hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_NOACCESS,HW_PROTECT_NORMAL);
         return 1;
@@ -1770,6 +1794,7 @@ static int hw_upload_depth_for_clear(HwDepth *d,enum HwDepthClearUpload overwrit
         }
     }
     hw_vk_check(hw_depth_transfer(d,pixels,1,1),"depth RAM upload");free(pixels);d->upload_needed=0;
+    d->stencil_guest_aligned=d->native!=NULL;
     hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_READONLY,HW_PROTECT_NORMAL);
     return 0;
 }
@@ -1878,9 +1903,12 @@ static void hw_begin_depth_write(HwDepth *d)
     for(HwColor *c=s_hw_colors;c;c=c->next)if(c->memory==d->memory && c->dirty && hw_ranges_overlap(c->memory_offset,hw_color_bytes(c),d->memory_offset,hw_depth_bytes(d))){hw_copy_color_to_memory(c);d->upload_needed=1;}
     hw_upload_depth(d);d->dirty=1;hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_NOACCESS,HW_PROTECT_NORMAL);
 }
-static void hw_depth_draw_write(HwDepth *d,int writes_depth)
+enum HwDepthWrite { HW_DEPTH_WRITE=NV097_CLEAR_SURFACE_Z,HW_STENCIL_WRITE=NV097_CLEAR_SURFACE_STENCIL };
+static void hw_depth_draw_write(HwDepth *d,unsigned writes)
 {
-    if(!d || !writes_depth)return;
+    if(!d || !writes)return;
+    if(d->clear_aspects&writes)d->clear_aspects&=~writes;
+    if(writes&HW_STENCIL_WRITE)d->stencil_guest_aligned=0;
     if(d->dirty)return; /* All protection writers preserve dirty-depth ownership. */
     d->dirty=1;hw_protect(d->memory,d->memory_offset,hw_depth_bytes(d),PAGE_NOACCESS,HW_PROTECT_NORMAL);
 }
@@ -1903,6 +1931,17 @@ static void hw_publish_native_stencil(void *destination,const void *depth,const 
         uint8_t *row=pixels+(size_t)y*d->pitch;
         const uint8_t *input=plane+(size_t)y*physical_width*step;
         for(unsigned x=0;x<d->width;++x)row[(size_t)x*4]=input[(size_t)x*step];
+    }
+}
+
+static void hw_publish_uniform_stencil(HwDepth *d,unsigned width,unsigned height)
+{
+    xbox_RetireNativeCodeSharedRange(&d->memory->views,d->memory_offset,(size_t)d->pitch*height);
+    uint8_t *pixels=d->memory->host_view+d->memory_offset;
+    const uint8_t stencil=d->clear_stencil;
+    for(unsigned y=0;y<height;++y) {
+        uint8_t *row=pixels+(size_t)y*d->pitch;
+        for(unsigned x=0;x<width;++x)row[(size_t)x*4]=stencil;
     }
 }
 
@@ -1945,13 +1984,59 @@ static int hw_read_depth_before_clear(HwDepth *d,uint32_t width,uint32_t height,
                           d->height-overlap_height,depth_stencil);
         ++count;
     }
-    if(clear_mask==NV097_CLEAR_SURFACE_Z) {
+    const int preserve_stencil=clear_mask==NV097_CLEAR_SURFACE_Z;
+    const int uniform_stencil=d->clear_aspects&HW_STENCIL_WRITE;
+    if(preserve_stencil && !uniform_stencil) {
         hw_add_depth_read(d,&slices[count],&reads[count],0,0,overlap_width,overlap_height,
                           VK_IMAGE_ASPECT_STENCIL_BIT);
         ++count;
     }
     if(count)hw_vk_check(nvk_depth_read_regions(d->native,reads,count,d3d8_RenderScale()),"depth rebind preservation");
+    if(preserve_stencil && uniform_stencil)
+        hw_publish_uniform_stencil(d,overlap_width,overlap_height);
     hw_finish_depth_publication(d);
+    return 1;
+}
+
+/* Depth publication and alias protection continue to use width and height
+ * of the physical image while a clear uses the smaller logical extent. */
+static void hw_materialize_depth_clear_view(HwDepth *d)
+{
+    if(!d->clear_view_width)return;
+    hw_copy_depth_to_memory(d);
+    const size_t bytes=hw_depth_bytes(d);
+    d->width=d->clear_view_width;d->height=d->clear_view_height;
+    d->clear_view_width=0;d->clear_view_height=0;
+    d->clear_aspects=0;d->stencil_guest_aligned=0;d->upload_needed=1;
+    const unsigned scale=d3d8_RenderScale();
+    d->native=hw_vk_image(nvk_depth_image_replace(d->native,d->width*scale,d->height*scale),
+                         "materialized depth clear view");
+    hw_protect(d->memory,d->memory_offset,bytes,PAGE_READWRITE,HW_PROTECT_NORMAL);
+}
+
+static int hw_retain_depth_for_clear(HwDepth *d,unsigned width,unsigned height,unsigned pitch,
+    unsigned format,unsigned layout,const ClearBounds *bounds,unsigned mask)
+{
+    const unsigned both=HW_DEPTH_WRITE|HW_STENCIL_WRITE;
+    if(!d->native || !d->dirty || d->upload_needed || !d->stencil_guest_aligned ||
+       d->format!=2 || format!=2 || pitch!=d->pitch ||
+       GET_MASK(d->surface_format,NV097_SET_SURFACE_FORMAT_TYPE)!=NV097_SET_SURFACE_FORMAT_TYPE_PITCH ||
+       GET_MASK(layout,NV097_SET_SURFACE_FORMAT_TYPE)!=NV097_SET_SURFACE_FORMAT_TYPE_PITCH ||
+       !bounds || bounds->x0 || bounds->y0 || bounds->x1!=width || bounds->y1!=height)return 0;
+
+    const int restoring=d->clear_view_width && width==d->width && height==d->height && mask==HW_DEPTH_WRITE;
+    if(d->clear_view_width && !restoring)
+        return mask==both && width==d->clear_view_width && height==d->clear_view_height && layout==d->surface_format;
+    /* The recurring depth-only clear keeps the stencil uploaded from RAM. */
+    if(!restoring && (mask!=both || width>=d->width || height>=d->height ||
+                       (d->clear_aspects&HW_STENCIL_WRITE)))return 0;
+    if(!hw_depth_has_private_pages(d,d->memory,d->memory_offset,hw_depth_bytes(d)))return 0;
+    if(hw_pending_output(NULL,0,0))hw_collect_queries_locked(HW_COMPLETION_WAIT);
+    if(!d->dirty || d->upload_needed)return 0;
+
+    d->clear_view_width=restoring?0:width;
+    d->clear_view_height=restoring?0:height;
+    d->surface_format=layout;d->clear_aspects=0;
     return 1;
 }
 
@@ -1966,6 +2051,10 @@ static HwDepth *hw_depth_target_with_clear(const ClearBounds *overwrite,unsigned
     uint32_t address=dma_resolve(nv2a_get_state()->pgraph.dma_zeta,s_gpu.zeta_offset,(size_t)pitch*height);
     HwDepth *d;for(d=s_hw_depths;d;d=d->next)if(d->address==address)break;
     if(!d){d=calloc(1,sizeof *d);if(!d)hw_check(E_OUTOFMEMORY,"depth identity");d->address=address;d->next=s_hw_depths;s_hw_depths=d;}
+    if(write_ready && hw_retain_depth_for_clear(d,width,height,pitch,format,layout,overwrite,clear_mask)) {
+        *write_ready=1;return d;
+    }
+    hw_materialize_depth_clear_view(d);
     int reinterpret=d->pitch!=pitch || d->format!=format || d->surface_format!=layout || d->width!=width;
     if(!d->memory || reinterpret || d->height<height) {
         const size_t bytes=(size_t)pitch*height;
@@ -1999,7 +2088,7 @@ static HwDepth *hw_depth_target_with_clear(const ClearBounds *overwrite,unsigned
                            selective?HW_PROTECT_CACHE_INVALIDATED:HW_PROTECT_NORMAL);
         }
         d->width=width;d->height=height;d->format=format;d->pitch=pitch;d->surface_format=layout;
-        d->memory=memory;d->memory_offset=views.offset;d->upload_needed=1;
+        d->memory=memory;d->memory_offset=views.offset;d->upload_needed=1;d->clear_aspects=0;d->stencil_guest_aligned=0;
         if(d3d8_IsNativeVulkan())d->native=hw_vk_image(replacement,"physical depth target");
     }
     for(HwDepth *other=s_hw_depths;other;other=other->next)if(other!=d && other->memory==d->memory && other->dirty && hw_ranges_overlap(other->memory_offset,hw_depth_bytes(other),d->memory_offset,hw_depth_bytes(d))){hw_copy_depth_to_memory(other);d->upload_needed=1;}
@@ -2025,6 +2114,7 @@ static int hw_save_depths(FILE *out) {
     if(fwrite(&count,4,1,out)!=1) return 0;
     ID3D11Device *device=d3d8_GetD3D11Device();ID3D11DeviceContext *ctx=d3d8_GetD3D11Context();
     for(HwDepth *d=s_hw_depths;d;d=d->next) if(d->texture || d->native) {
+        hw_materialize_depth_clear_view(d);
         hw_upload_depth(d);
         unsigned scale=d3d8_RenderScale();
         HwDepthCheckpoint header={d->address,d->width,d->height,d->format,scale,d->pitch,d->surface_format,d->format==1?65536u:16777216u,(uint64_t)d->width*d->height*scale*scale*8};
@@ -2196,27 +2286,51 @@ static void hw_clear_depth(uint32_t param)
     ClearBounds bounds=clear_bounds();
     if(bounds.x0>=bounds.x1 || bounds.y0>=bounds.y1) { hw_leave();return; }
     int write_ready=0;
-    HwDepth *depth=hw_depth_target_with_clear(&bounds,param&(NV097_CLEAR_SURFACE_Z|NV097_CLEAR_SURFACE_STENCIL),&write_ready);
-    if(bounds.x1>depth->width || bounds.y1>depth->height) hw_check(E_INVALIDARG,"depth clear extent");
+    const unsigned aspects=param&(HW_DEPTH_WRITE|HW_STENCIL_WRITE);
+    HwDepth *depth=hw_depth_target_with_clear(&bounds,aspects,&write_ready);
+    const unsigned width=depth->clear_view_width?depth->clear_view_width:depth->width;
+    const unsigned height=depth->clear_view_height?depth->clear_view_height:depth->height;
+    if(bounds.x1>width || bounds.y1>height) hw_check(E_INVALIDARG,"depth clear extent");
     UINT flags=((param&NV097_CLEAR_SURFACE_Z)?D3D11_CLEAR_DEPTH:0)|((param&NV097_CLEAR_SURFACE_STENCIL)?D3D11_CLEAR_STENCIL:0);
-    if(!write_ready)hw_begin_depth_write(depth);
     float scale=depth->format==1?65536.0f:16777216.0f;
     float normalized_depth=zclear_value()/scale;
-    if(!bounds.x0 && !bounds.y0 && bounds.x1==depth->width && bounds.y1==depth->height)
+    const int full=!bounds.x0 && !bounds.y0 && bounds.x1==width && bounds.y1==height;
+    const UINT8 stencil=(UINT8)s_gpu.zstencil_clear;
+    const int same_depth=!(aspects&HW_DEPTH_WRITE) || depth->clear_depth==normalized_depth;
+    const int same_stencil=!(aspects&HW_STENCIL_WRITE) || depth->clear_stencil==stencil;
+    const int same_clear=depth->native && full && (depth->clear_aspects&aspects)==aspects && same_depth && same_stencil;
+    /* An unchanged GPU-owned image still has dirty-depth page protection. */
+    if(!write_ready && !(same_clear && depth->dirty))hw_begin_depth_write(depth);
+    if(same_clear) { hw_leave();return; }
+    if(depth->native) {
+        if(full) {
+            depth->clear_aspects|=aspects;
+            if(aspects&HW_DEPTH_WRITE)depth->clear_depth=normalized_depth;
+            if(aspects&HW_STENCIL_WRITE) {
+                depth->clear_stencil=stencil;
+                if(!depth->clear_view_width)depth->stencil_guest_aligned=1;
+            }
+        } else {
+            if(!same_depth)depth->clear_aspects&=~HW_DEPTH_WRITE;
+            if(!same_stencil)depth->clear_aspects&=~HW_STENCIL_WRITE;
+        }
+    }
+    if(depth->clear_view_width)hw_clear_depth_rect(depth,bounds,flags,normalized_depth,stencil);
+    else if(full)
         if(depth->native) {
             VkImageAspectFlags mask=((flags&D3D11_CLEAR_DEPTH)?VK_IMAGE_ASPECT_DEPTH_BIT:0)|((flags&D3D11_CLEAR_STENCIL)?VK_IMAGE_ASPECT_STENCIL_BIT:0);
-            hw_vk_check(nvk_depth_clear(depth->native,mask,normalized_depth,(UINT8)s_gpu.zstencil_clear,NULL),"depth/stencil clear");
-        } else ID3D11DeviceContext_ClearDepthStencilView(d3d8_GetD3D11Context(),depth->view,flags,normalized_depth,(UINT8)s_gpu.zstencil_clear);
+            hw_vk_check(nvk_depth_clear(depth->native,mask,normalized_depth,stencil,NULL),"depth/stencil clear");
+        } else ID3D11DeviceContext_ClearDepthStencilView(d3d8_GetD3D11Context(),depth->view,flags,normalized_depth,stencil);
     else {
         static unsigned log_count;
         if(log_count++<8) fprintf(stderr,"[DEPTH RECT] address=%08X size=%ux%u bounds=%u,%u,%u,%u flags=%u value=%08X\n",depth->address,depth->width,depth->height,bounds.x0,bounds.y0,bounds.x1,bounds.y1,flags,s_gpu.zstencil_clear);
-        hw_clear_depth_rect(depth,bounds,flags,normalized_depth,(UINT8)s_gpu.zstencil_clear);
+        hw_clear_depth_rect(depth,bounds,flags,normalized_depth,stencil);
     }
     hw_leave();
 }
-static void hw_begin_color_write(HwColor *color)
+static void hw_begin_color_write(HwColor *color,enum HwColorWrite write)
 {
-    hw_preserve_vk_front(color);
+    hw_preserve_vk_front(color,write);
     color->uniform_clear=0;
     for(HwDepth *d=s_hw_depths;d;d=d->next)if(d->memory==color->memory && hw_ranges_overlap(d->memory_offset,hw_depth_bytes(d),color->memory_offset,hw_color_bytes(color))) {
         if(d->dirty)hw_copy_depth_to_memory(d);d->upload_needed=1;
@@ -2246,7 +2360,7 @@ static int hw_clear_full_color(void)
     HwColor *color=hw_color_target_with_clear(&bounds);
     /* A retained taller target still needs its untouched rows. */
     if(bounds.x1!=color->width || bounds.y1!=color->height) {hw_leave();return 0;}
-    hw_begin_color_write(color);
+    hw_begin_color_write(color,HW_REPLACE_COLOR);
     hw_clear_color_image(color);
     color->upload_needed=0;
     hw_end_color_write(color,(RECT){0,0,(LONG)color->width,(LONG)color->height});
@@ -2460,9 +2574,14 @@ static NvkImage *hw_texture_bind(unsigned stage,HwColor *current_target)
             /* Capture guarded guest bytes before Vulkan reserves its range.
              * Both writers read only this cache copy while filling it. */
             memcpy(entry->raw,raw,bytes);
-            hw_vk_check(nvk_image_upload_written(entry->native,
-                write_dxt?hw_write_dxt_upload:hw_write_yuv_upload,entry),
-                write_dxt?"DXT texture upload":"YUV texture upload");
+            if(write_dxt && (uint64_t)width*height>=256u*256u) {
+                const NvkDxtFormat format=source->color==D3DFMT_DXT1?NVK_DXT1:NVK_DXT5;
+                hw_vk_check(nvk_image_upload_dxt(entry->native,entry->raw,entry->raw_size,format),"DXT texture decode");
+            }
+            else
+                hw_vk_check(nvk_image_upload_written(entry->native,
+                    write_dxt?hw_write_dxt_upload:hw_write_yuv_upload,entry),
+                    write_dxt?"DXT texture upload":"YUV texture upload");
         } else if(direct_upload) {
             hw_vk_check(nvk_image_upload(entry->native,asset?asset:raw,asset?native_row:source->pitch),"texture upload");
         } else if(volume) {
@@ -2706,8 +2825,8 @@ static void hw_fixed_line(const Nv2aVshOutput *a,const Nv2aVshOutput *b)
     s_hw_bounds=(RECT){(LONG)s_gpu.clip_x,(LONG)s_gpu.clip_y,(LONG)(s_gpu.clip_x+s_gpu.clip_w),(LONG)(s_gpu.clip_y+s_gpu.clip_h)};
     s_hw_topology=D3D11_PRIMITIVE_TOPOLOGY_LINELIST;note_drawn();
 }
-enum { HW_VK_GEOMETRY_DEPTH_GUARD=9, HW_VK_GEOMETRY_SMOOTH_TRIANGLE, HW_VK_GEOMETRY_PROGRAM_STRIP };
-static NvkShader *s_hw_vk_geometry[HW_VK_GEOMETRY_PROGRAM_STRIP+1],*s_hw_vk_fixed[2],*s_hw_vk_outputs;
+enum { HW_VK_GEOMETRY_DEPTH_GUARD=9, HW_VK_GEOMETRY_SMOOTH_TRIANGLE, HW_VK_GEOMETRY_PROGRAM_STRIP, HW_VK_GEOMETRY_SMOOTH_STRIP };
+static NvkShader *s_hw_vk_geometry[2][HW_VK_GEOMETRY_SMOOTH_STRIP+1],*s_hw_vk_fixed[2],*s_hw_vk_outputs;
 static NvkShader *hw_vk_shader(NvkShader *shader,const char *operation)
 { hw_vk_check(shader!=NULL,operation);return shader; }
 static VkPrimitiveTopology hw_vk_topology(D3D11_PRIMITIVE_TOPOLOGY topology)
@@ -2757,29 +2876,30 @@ static unsigned hw_geometry_kind(unsigned mode)
     if(s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ)return s_hw_output_active?6:1;
     return s_hw_output_active?(mode==2?7:mode==1?8:5):(mode==2?3:mode==1?4:0);
 }
-static NvkShader *hw_vk_geometry_shader(unsigned kind)
+static NvkShader *hw_vk_geometry_shader(unsigned kind,int packed_clip)
 {
     static const char *entries[]={"main","main_line","main_point","main_polygon_line","main_polygon_point",
-        "main_output","main_output_line","main_output_polygon_line","main_output_polygon_point","main_depth_guard","main","main_strip"};
-    if(!s_hw_vk_geometry[kind]) {
-        const char *source=d3d8_vsh_geometry_source();
+        "main_output","main_output_line","main_output_polygon_line","main_output_polygon_point","main_depth_guard","main","main_strip","main_strip"};
+    NvkShader **cached=&s_hw_vk_geometry[packed_clip][kind];
+    if(!*cached) {
+        const char *source=d3d8_vsh_geometry_source(packed_clip);
         char *owned_source=NULL;
         if(kind==HW_VK_GEOMETRY_DEPTH_GUARD) {
-            owned_source=d3d8_vsh_depth_guard_source();
+            owned_source=d3d8_vsh_depth_guard_source(packed_clip);
             hw_check(owned_source?S_OK:E_OUTOFMEMORY,"depth guard geometry source");
             source=owned_source;
         } else if(kind==HW_VK_GEOMETRY_PROGRAM_STRIP) {
-            owned_source=d3d8_vsh_program_strip_source();
+            owned_source=d3d8_vsh_program_strip_source(packed_clip);
             hw_check(owned_source?S_OK:E_OUTOFMEMORY,"program strip geometry source");
             source=owned_source;
-        } else if(kind==HW_VK_GEOMETRY_SMOOTH_TRIANGLE) {
-            source=d3d8_vsh_smooth_triangle_source();
+        } else if(kind==HW_VK_GEOMETRY_SMOOTH_TRIANGLE || kind==HW_VK_GEOMETRY_SMOOTH_STRIP) {
+            source=d3d8_vsh_smooth_triangle_source(packed_clip);
         }
         NvkShader *shader=nvk_shader_create(source,entries[kind],VK_SHADER_STAGE_GEOMETRY_BIT);
         free(owned_source);
-        s_hw_vk_geometry[kind]=hw_vk_shader(shader,"geometry shader");
+        *cached=hw_vk_shader(shader,"geometry shader");
     }
-    return s_hw_vk_geometry[kind];
+    return *cached;
 }
 static int hw_outputs_have_constant_w(void)
 {
@@ -2839,25 +2959,29 @@ static unsigned hw_line_copies(const NV2ANativeGeometry *geometry)
 {
     return (unsigned)fmaxf(1,floorf(geometry->raster[0]+0.5f))*(unsigned)geometry->raster[3];
 }
-static void hw_issue_geometry_draw(ID3D11DeviceContext *ctx,NvkDraw *draw,NV2ANativeGeometry *geometry,const HwPixelState *native,unsigned kind,unsigned first,unsigned count)
+static unsigned hw_vk_fill_kind(const NvkDraw *draw,const NV2ANativeGeometry *geometry)
+{
+    if(!draw->depth || !draw->depth_test || !draw->depth_write ||
+       geometry->polygon[0] || geometry->polygon[1])return 0;
+    if(!draw->color_mask || (draw->blend && draw->blend_op==VK_BLEND_OP_ADD &&
+       draw->source_blend==VK_BLEND_FACTOR_ZERO && draw->destination_blend==VK_BLEND_FACTOR_ONE))
+        return HW_VK_GEOMETRY_DEPTH_GUARD;
+    if(draw->topology!=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY ||
+       s_hw_fixed_active || (geometry->polygon[3]&255u)==4 ||
+       geometry->flags[0] || geometry->flags[1] || geometry->point_flags[2])return 0;
+    /* Only a complete, unappended strip owns the original row map here. */
+    if(s_hw_deferred_indices.pending && s_hw_deferred_indices.primitive==NV_PRIM_TRIANGLE_STRIP)
+        return HW_VK_GEOMETRY_SMOOTH_STRIP;
+    return HW_VK_GEOMETRY_SMOOTH_TRIANGLE;
+}
+static void hw_issue_geometry_draw(ID3D11DeviceContext *ctx,NvkDraw *draw,NV2ANativeGeometry *geometry,const HwPixelState *native,unsigned kind,unsigned first,unsigned count,int packed_clip)
 {
     const int vulkan=d3d8_IsNativeVulkan();
-    if(vulkan && kind==0 && !geometry->polygon[0] && !geometry->polygon[1] &&
-       draw->depth && draw->depth_test && draw->depth_write &&
-       (!draw->color_mask || (draw->blend && draw->blend_op==VK_BLEND_OP_ADD &&
-        draw->source_blend==VK_BLEND_FACTOR_ZERO && draw->destination_blend==VK_BLEND_FACTOR_ONE)))
-        kind=HW_VK_GEOMETRY_DEPTH_GUARD;
-    else if(vulkan && kind==0 && draw->depth && draw->depth_test && draw->depth_write &&
-            draw->topology==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY &&
-            s_hw_program_active && !s_hw_fixed_active && !s_hw_output_active &&
-            !geometry->polygon[0] && !geometry->polygon[1] && (geometry->polygon[3]&255u)!=4 &&
-            !geometry->flags[0] && !geometry->flags[1] && !geometry->point_flags[2])
-        kind=HW_VK_GEOMETRY_SMOOTH_TRIANGLE;
     int lines=kind==1 || kind==3 || kind==6 || kind==7;
     unsigned copies=lines?hw_line_copies(geometry):1;
     for(unsigned copy=0;copy<copies;copy+=32) {
         geometry->raster[2]=(float)copy;
-        if(vulkan)draw->geometry=hw_vk_geometry_shader(kind);
+        if(vulkan)draw->geometry=hw_vk_geometry_shader(kind,packed_clip);
         else {hw_bind_pixel_state(ctx,native);hw_check(d3d8_vsh_bind_geometry(nv2a_vsh_constant(0),geometry,kind),"raster geometry state");}
         hw_issue_draw(ctx,draw,first,count);
     }
@@ -2878,7 +3002,7 @@ static unsigned hw_fixed_fill_empty_prefix(const unsigned char *vertices,unsigne
 }
 
 /* Decode the guest state once. Native draws consume it directly. */
-static __declspec(noinline) int hw_set_batch_raster_states(const struct PGRAPHState *draw_pgraph,
+static __declspec(noinline) unsigned hw_set_batch_raster_states(const struct PGRAPHState *draw_pgraph,
                                                            NvkDraw *draw)
 {
     uint32_t logic_state=draw_pgraph->regs[NV_PGRAPH_BLEND];
@@ -2935,10 +3059,11 @@ static __declspec(noinline) int hw_set_batch_raster_states(const struct PGRAPHSt
         d3d8_SetRenderStates(raster_states, sizeof raster_states/sizeof raster_states[0]);
     }
     /* Page protection uses the original stencil codes, including reserved zero. */
-    return depth_write || (stencil_on && (stencil_write&255) &&
+    const int writes_stencil=stencil_on && (stencil_write&255) &&
         (fail!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP ||
          depth_fail!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP ||
-         pass!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP));
+         pass!=NV_PGRAPH_CONTROL_2_STENCIL_OP_V_KEEP);
+    return (depth_write?HW_DEPTH_WRITE:0)|(writes_stencil?HW_STENCIL_WRITE:0);
 }
 
 /* The draw mutates its own copy. Reuse the register decode under the existing
@@ -2969,8 +3094,18 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
     ID3D11DeviceContext *ctx=d3d8_GetD3D11Context();
     const int direct_fill=s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && s_hw_fixed_active;
     const int native_strip=s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && !s_hw_fixed_active;
-    NvkDraw native_draw={0};NV2ANativeGeometry geometry={0};
-    unsigned vertex_constant_count=NV2A_VS_MAX_CONSTANTS;
+    /* Producers fill the two counted arrays before publishing each draw.
+     * Keep the default state of all other fields, including unused textures. */
+    NvkDraw native_draw;
+    memset(&native_draw,0,offsetof(NvkDraw,attributes));
+    native_draw.uniform_count=0;
+    memset((unsigned char *)&native_draw+offsetof(NvkDraw,textures),0,sizeof native_draw-offsetof(NvkDraw,textures));
+    NV2ANativeGeometry geometry={0};
+    /* Screen outputs only need the geometry stage's viewport constants.
+     * Programmable draws supply the decoded range, including indirect reads. */
+    const NV2AVshConstantLayout *vertex_constants_layout=NULL;
+    unsigned vertex_constant_count=60;
+    NV2AVSConstants packed_constants;
     int constant_w=0;
     struct PGRAPHState *offset_pg=draw_pgraph;
     if(s_gpu.prim>=NV_PRIM_TRIANGLES && (offset_pg->regs[NV_PGRAPH_CONTROL_0]&NV_PGRAPH_CONTROL_0_Z_PERSPECTIVE_ENABLE)) {
@@ -2994,16 +3129,22 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
     timing_start=gpu_timing_clock();
     DWORD fill_mode=D3DFILL_SOLID;
     int polygon_modes=s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ && polygon_modes_active(offset_pg);
-    const int writes_depth=hw_set_batch_raster_states(draw_pgraph,native_vulkan?&native_draw:NULL);
+    const unsigned depth_writes=hw_set_batch_raster_states(draw_pgraph,native_vulkan?&native_draw:NULL);
     NV2ACombinerState combiner=*hw_decoded_combiner(&s_gpu.rc);
     unsigned combiner_count=(unsigned)combiner.num_stages;
     combiner.clip_plane_mode=s_gpu.clip_plane_mode;
     NV2APSConstants constants={0};
+    /* Native shaders never read alpha_only. Extend the Vulkan range when
+     * decoding a stage that uses the color key or the bump/dot parameters. */
+    unsigned combiner_bytes=offsetof(NV2APSConstants,alpha_only);
     for(unsigned stage=0;stage<(combiner_count?combiner_count:1);stage++) {
         nv2a_rc_unpack(combiner.c0[stage],constants.c0[stage]);
         nv2a_rc_unpack(combiner.c1[stage],constants.c1[stage]);
     }
-    nv2a_rc_unpack(s_gpu.rc.final_c0,constants.final_c0); nv2a_rc_unpack(s_gpu.rc.final_c1,constants.final_c1);
+    if(s_gpu.rc.final_c0 | s_gpu.rc.final_c1) {
+        nv2a_rc_unpack(s_gpu.rc.final_c0,constants.final_c0);
+        nv2a_rc_unpack(s_gpu.rc.final_c1,constants.final_c1);
+    }
     nv2a_rc_unpack(s_gpu.fog_color,constants.fog_color); float red=constants.fog_color[0];constants.fog_color[0]=constants.fog_color[2];constants.fog_color[2]=red;
     if(s_gpu.alpha_test) d3d8_combiners_set_alpha_test(&constants,s_gpu.alpha_func-0x1FF,s_gpu.alpha_ref&255);
     if(!s_gpu.rc_seen) hw_check(E_NOTIMPL,"unprogrammed combiner state");
@@ -3014,6 +3155,7 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
         if(mode==2 && texture_volume(&s_gpu.texs[stage])) { combiner.tex_mode[stage]=NV2A_TEXMODE_3D;combiner.volume_mask|=1u<<stage; }
         if(mode==13 || mode==18 || mode==9 || mode==11 || mode==12 || mode==14 || mode==17) {
             combiner.tex_mode[stage]=mode==13?NV2A_TEXMODE_DOT_STR:mode==18?NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST:mode==11?NV2A_TEXMODE_DOT_RFLCT_DIFF:mode==9?NV2A_TEXMODE_DOT_ST:mode==14?NV2A_TEXMODE_DOT_STR_CUBE:mode==12?NV2A_TEXMODE_DOT_RFLCT_SPEC:NV2A_TEXMODE_DOTPRODUCT;
+            combiner_bytes=sizeof constants;
             combiner.dependent_source[stage]=texture_dot_source(stage,mode);
             combiner.dot_mapping[stage]=texture_dot_mapping(stage);
             if(mode==13 && texture_volume(&s_gpu.texs[stage]))combiner.volume_mask|=1u<<stage;
@@ -3027,6 +3169,7 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
         }
         if(mode==6 || mode==7) {
             combiner.tex_mode[stage]=mode==6?NV2A_TEXMODE_BUMP:NV2A_TEXMODE_BUMP_LUM;
+            combiner_bytes=sizeof constants;
             combiner.dependent_source[stage]=texture_bump_source(stage);
             texture_bump_parameters(stage,constants.bump_matrix[stage],constants.bump_lum_coord[stage]);
         }
@@ -3046,8 +3189,12 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
         if(samples && texture_alpha_kill_enabled(stage)) combiner.alpha_kill_mask|=1u<<stage;
         if(samples) {
             combiner.color_key_mode[stage]=texture_color_key_mode(stage);
-            constants.color_key[stage]=draw_pgraph->regs[NV_PGRAPH_COLORKEYCOLOR0+stage*4];
-            constants.color_key_mask[stage]=texture_color_key_mask(stage);
+            if(combiner.color_key_mode[stage] || !native_vulkan) {
+                if(combiner_bytes<offsetof(NV2APSConstants,bump_matrix))
+                    combiner_bytes=offsetof(NV2APSConstants,bump_matrix);
+                constants.color_key[stage]=draw_pgraph->regs[NV_PGRAPH_COLORKEYCOLOR0+stage*4];
+                constants.color_key_mask[stage]=texture_color_key_mask(stage);
+            }
         }
         NvkImage *bound_image=(samples || !native_vulkan)?hw_texture_bind(stage,color):NULL;
         const Texture *texture=&s_gpu.texs[stage];
@@ -3118,8 +3265,8 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
             const DWORD *program=(const DWORD *)s_hw_program;int length=s_hw_program_length;
             if(native_vulkan) {
                 unsigned diffuse_constant;
-                native_draw.vertex=hw_vk_shader(d3d8_vsh_vulkan_program(program,length,s_hw_program_revision,
-                    &s_hw_program_inputs,&vertex_constant_count,&diffuse_constant),"vertex program");
+                native_draw.vertex=hw_vk_shader(d3d8_vsh_vulkan_program(program,length,s_hw_program_hash,
+                    &s_hw_program_inputs,&vertex_constants_layout,&diffuse_constant),"vertex program");
                 if(diffuse_constant && combiner.num_stages==1 && combiner.texture0_unorm &&
                    s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ &&
                    geometry.flags[0] && !geometry.point_flags[2] && !geometry.polygon[0] && !geometry.polygon[1]) {
@@ -3128,7 +3275,7 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
                         combiner.white_diffuse=bits[3]==0x3f800000u?2:1;
                 }
             }
-            else hw_check(d3d8_vsh_bind_native(program,length,s_hw_program_revision,nv2a_vsh_constant(0),&geometry,s_hw_topology,&s_hw_program_inputs),"native vertex program binding");
+            else hw_check(d3d8_vsh_bind_native(program,length,s_hw_program_hash,nv2a_vsh_constant(0),&geometry,s_hw_topology,&s_hw_program_inputs),"native vertex program binding");
         } else {
             struct PGRAPHState *pg=point_pg;
             memset(fixed,0,sizeof *fixed);
@@ -3194,6 +3341,9 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
                 memcpy(fixed->spot_direction[i],pg->ltctxa[NV_IGRAPH_XF_LTCTXA_L0_SPT+i*2],16);
             }
             if(native_vulkan) {
+                /* Direct attributes bypass texture generation and matrices.
+                 * The last texture matrix spans C[92] through C[95]. */
+                if(!fixed->direct_attributes)vertex_constant_count=96;
                 if(!s_hw_vk_fixed[direct_fill]) {
                     char *source=d3d8_vsh_fixed_source(direct_fill);
                     if(!source)hw_check(E_OUTOFMEMORY,"fixed shader source");
@@ -3212,7 +3362,8 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
     HwPixelState native={0};
     struct PGRAPHState *pg=draw_pgraph;
     if(!polygon_modes && (s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ))hw_polygon_offset(&native,0,constant_w);
-    memcpy(native.stipple_pattern,pg->polygon_stipple,sizeof native.stipple_pattern);
+    if(!native_vulkan || native.stipple_enabled || polygon_modes)
+        memcpy(native.stipple_pattern,pg->polygon_stipple,sizeof native.stipple_pattern);
     memcpy(&native.depth[0],&pg->regs[NV_PGRAPH_ZCLIPMIN],4);memcpy(&native.depth[1],&pg->regs[NV_PGRAPH_ZCLIPMAX],4);
     native.depth[2]=1.0f/(((s_gpu.format>>4)&15)==1?65536.0f:16777216.0f);
     if(pg->regs[NV_PGRAPH_SETUPRASTER]&NV_PGRAPH_SETUPRASTER_Z_FORMAT)
@@ -3222,6 +3373,16 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
     native.flags[2]=(pg->regs[NV_PGRAPH_CONTROL_0]&NV_PGRAPH_CONTROL_0_Z_PERSPECTIVE_ENABLE)!=0;
     native.flags[3]=d3d8_RenderScale();
     native.bounds[0]=s_gpu.clip_x;native.bounds[1]=s_gpu.clip_y;native.bounds[2]=s_gpu.clip_x+s_gpu.clip_w;native.bounds[3]=s_gpu.clip_y+s_gpu.clip_h;
+    if(native_vulkan) {
+        native_draw.color=hw_vk_render(color);native_draw.depth=depth?depth->native:NULL;
+    }
+    /* Per-polygon passes can still change depth offset and stipple. */
+    const int full_surface=!native.flags[0] && !native.bounds[0] && !native.bounds[1] &&
+        native.bounds[2]==color->width && native.bounds[3]==color->height;
+    const int can_use_fullscreen_z=native_vulkan && full_surface && !polygon_modes &&
+        !native_draw.depth && !native_draw.depth_test && !native_draw.stencil &&
+        !native.stipple_enabled && native.flags[1] && !native.flags[2] &&
+        native.depth_offset[0]==0.0f && native.depth_offset[1]==0.0f;
     for(unsigned i=0;i<8;i++) {
         uint32_t cx=pg->regs[NV_PGRAPH_WINDOWCLIPX0+i*4],cy=pg->regs[NV_PGRAPH_WINDOWCLIPY0+i*4];
         native.cx[i]=cx;native.cy[i]=cy;
@@ -3231,20 +3392,30 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
                 (cy&4095u)<=native.bounds[1] &&
                 ((cx>>16)&4095u)+1>=native.bounds[2] &&
                 ((cy>>16)&4095u)+1>=native.bounds[3];
+        if(can_use_fullscreen_z && native.window_covers_surface)break;
     }
     /* The color target already clips the same rectangle in this case. */
-    native.skip_xy_clipping=native.window_covers_surface && !native.flags[0] &&
-        !native.bounds[0] && !native.bounds[1] &&
-        native.bounds[2]==color->width && native.bounds[3]==color->height;
+    native.skip_xy_clipping=native.window_covers_surface && full_surface;
+    const int packed_clip=vertex_constants_layout && vertex_constants_layout->packed_count!=0;
     if(native_vulkan) {
-        native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){&constants,sizeof constants,16};
-        native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){&native,sizeof native,17};
+        const int fullscreen_z=can_use_fullscreen_z && native.window_covers_surface;
+        /* Fullscreen variants read only depth_params from NativeCB. */
+        const unsigned pixel_bytes=fullscreen_z?offsetof(HwPixelState,flags):sizeof native;
+        native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){&constants,combiner_bytes,16};
+        native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){&native,pixel_bytes,17};
         if(s_hw_program_active) {
             if(s_hw_output_active)native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){output_screen,sizeof output_screen,0};
-            /* The geometry shader uses c[58] and c[59] for W clipping.
-             * Keep both bindings on the same upload to share its range. */
-            unsigned constant_bytes=(vertex_constant_count<60?60:vertex_constant_count)*16;
+            unsigned count=vertex_constants_layout?vertex_constants_layout->prefix_count:vertex_constant_count;
             const float *vertex_constants=nv2a_vsh_constant(0);
+            if(packed_clip) {
+                d3d8_vsh_pack_constants(&packed_constants,vertex_constants,vertex_constants_layout);
+                vertex_constants=packed_constants.c[0];
+                count=vertex_constants_layout->packed_count;
+            } else if(count<60) {
+                /* The original geometry layout reads c[58] and c[59]. */
+                count=60;
+            }
+            const size_t constant_bytes=count*sizeof packed_constants.c[0];
             native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){vertex_constants,constant_bytes,1};
             if(!direct_fill) {
                 native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){vertex_constants,constant_bytes,9};
@@ -3258,39 +3429,18 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
                 const unsigned output_locations[]={2,0,1,7,3,4,5,6};native_draw.attribute_count=8;
                 for(unsigned i=0;i<8;i++)native_draw.attributes[i]=(VkVertexInputAttributeDescription){output_locations[i],0,VK_FORMAT_R32G32B32A32_SFLOAT,i*16};
             } else {
-                native_draw.attribute_count=nvk_shader_vertex_attributes(native_draw.vertex,s_hw_program_inputs,native_draw.attributes);
-                if(native_draw.attribute_count>16)hw_check(E_INVALIDARG,"vertex shader inputs");
-                if(s_hw_program_current_bytes) {
-                    for(unsigned i=0;i<native_draw.attribute_count;++i) {
-                        VkVertexInputAttributeDescription *attribute=&native_draw.attributes[i];
-                        const unsigned slot=attribute->offset/16u;
-                        attribute->binding=(s_hw_program_current_slots>>slot)&1u;
-                        attribute->offset=s_hw_program_attribute_offsets[slot];
-                        if(s_hw_program_vertex_stride==28 && !attribute->binding) {
-                            switch(attribute->offset) {
-                            case 0: attribute->format=VK_FORMAT_R32G32B32A32_SFLOAT; break;
-                            case 16: attribute->format=VK_FORMAT_B8G8R8A8_UNORM; break;
-                            case 32:
-                                attribute->format=VK_FORMAT_R32G32_SFLOAT;
-                                attribute->offset=20;
-                                break;
-                            default: hw_check(E_INVALIDARG,"packed vertex attribute offset");
-                            }
-                        }
-                    }
-                }
+                native_draw.attribute_count=nvk_shader_vertex_attributes(native_draw.vertex,s_hw_program_inputs,
+                    s_hw_program_current_bytes?&s_hw_program_streams:0,native_draw.attributes);
+                if(native_draw.attribute_count>16)
+                    hw_check(E_INVALIDARG,native_draw.attribute_count==UINT32_MAX?"packed vertex attribute offset":"vertex shader inputs");
             }
         } else {
             native_draw.uniforms[native_draw.uniform_count++]=(NvkUniform){output_screen,sizeof output_screen,0};
             const unsigned locations[]={2,0,1,7,3,4,5,6};native_draw.attribute_count=8;
             for(unsigned i=0;i<8;i++)native_draw.attributes[i]=(VkVertexInputAttributeDescription){locations[i],0,VK_FORMAT_R32G32B32A32_SFLOAT,i*16};
         }
-        native_draw.color=hw_vk_render(color);native_draw.depth=depth?depth->native:NULL;
         native_draw.topology=hw_vk_topology(s_hw_topology);
-        /* Per-polygon passes can still change depth offset and stipple. */
-        if(!polygon_modes && !native_draw.depth && !native_draw.depth_test && !native_draw.stencil &&
-           native.skip_xy_clipping && !native.stipple_enabled && native.flags[1] && !native.flags[2] &&
-           native.depth_offset[0]==0.0f && native.depth_offset[1]==0.0f) {
+        if(fullscreen_z) {
             combiner.native_clip_mode=constants.alpha_test_mode ? NV2A_NATIVE_CLIP_FULLSCREEN_Z_WITH_ALPHA_TEST :
                 NV2A_NATIVE_CLIP_FULLSCREEN_Z;
             if (combiner.alpha_kill_mask & 1u)
@@ -3306,10 +3456,21 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
     gpu_timing_finish(timing_start,&s_gpu.hardware_state_ticks);
     timing_start=gpu_timing_clock();
     UINT vertex_stride=sizeof *s_hw_vertices;
-    if(s_hw_program_active)vertex_stride=s_hw_program_vertex_stride;
+    if(s_hw_program_active)vertex_stride=s_hw_program_streams.stride;
     uint32_t vertex_bytes=s_hw_program_active?s_hw_program_vertex_count*vertex_stride:s_hw_count*sizeof *s_hw_vertices;
     if(s_hw_program_active)vertex_bytes+=s_hw_program_current_bytes;
-    uint32_t index_bytes=s_hw_program_active && !direct_fill && !native_strip?s_hw_count*sizeof(uint32_t):0;
+    unsigned kind=0,draw_count=s_hw_count;
+    if(s_hw_program_active && !direct_fill && !polygon_modes) {
+        kind=hw_geometry_kind(0);
+        if(native_vulkan && kind==0) {
+            kind=hw_vk_fill_kind(&native_draw,&geometry);
+            if(kind==HW_VK_GEOMETRY_SMOOTH_STRIP) {
+                native_draw.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+                draw_count=s_hw_deferred_indices.vertices;
+            }
+        }
+    }
+    uint32_t index_bytes=s_hw_program_active && !direct_fill && !native_strip?draw_count*sizeof(uint32_t):0;
     uint32_t bytes=vertex_bytes+index_bytes;
     ID3D11Buffer *vertices_buffer=NULL;
     UINT offset=0;
@@ -3319,14 +3480,16 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
     uint32_t provoking=pg->regs[NV_PGRAPH_CONTROL_3]&NV_PGRAPH_CONTROL_3_PROVOKING_VERTEX;
     if(native_vulkan) {
         native_draw.vertices=vertex_data;
-        native_draw.vertex_bytes=vertex_bytes;native_draw.stride=vertex_stride;native_draw.count=s_hw_count;
+        native_draw.vertex_bytes=vertex_bytes;native_draw.stride=vertex_stride;native_draw.count=draw_count;
         native_draw.current_bytes=s_hw_program_active?s_hw_program_current_bytes:0;
         if(s_hw_strip_snapshot.mapped) {
             native_draw.vertices=s_hw_strip_snapshot.mapped;
             native_draw.upload_generation=&s_hw_strip_snapshot.generation;
             native_draw.upload_offset=&s_hw_strip_snapshot.offset;
         }
-        if(index_bytes) {
+        if(kind==HW_VK_GEOMETRY_SMOOTH_STRIP) {
+            native_draw.indices=s_hw_deferred_indices.rows;
+        } else if(index_bytes) {
             native_draw.indices=s_hw_program_upload.indices;
             if(s_hw_deferred_indices.pending) {
                 native_draw.prepare_indices=hw_prepare_program_indices;
@@ -3334,11 +3497,11 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
             }
         }
         if(entry && entry->valid) {
-            if(entry->upload_primitive!=s_gpu.prim || entry->upload_provoking!=provoking || entry->upload_indices!=s_hw_count)
+            if(entry->upload_primitive!=s_gpu.prim || entry->upload_provoking!=provoking || entry->upload_indices!=draw_count)
                 entry->upload_generation=0;
             native_draw.upload_generation=&entry->upload_generation;
             native_draw.upload_offset=&entry->upload_offset;
-            entry->upload_primitive=s_gpu.prim;entry->upload_provoking=provoking;entry->upload_indices=s_hw_count;
+            entry->upload_primitive=s_gpu.prim;entry->upload_provoking=provoking;entry->upload_indices=draw_count;
         }
     } else if(entry && entry->valid && entry->upload_primitive==s_gpu.prim &&
        entry->upload_provoking==provoking && entry->upload_indices==s_hw_count &&
@@ -3367,8 +3530,8 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
         ID3D11DeviceContext_Begin(ctx,(ID3D11Asynchronous *)query);
         }
     }
-    hw_begin_color_write(color);
-    hw_depth_draw_write(depth,writes_depth);
+    hw_begin_color_write(color,HW_KEEP_COLOR);
+    hw_depth_draw_write(depth,depth_writes);
     if(polygon_modes) {
         /* Keep original primitive order. Face-specific modes are separate
          * native raster consumers of each primitive, never reordered batches. */
@@ -3382,14 +3545,14 @@ static __declspec(noinline) void hw_flush_nonempty_batch(unsigned fill_column_x1
                 unsigned passes=mode==1 || (mode==2 && hw_line_copies(&geometry)>16)?9:1;
                 for(unsigned edge=0;edge<passes;edge++) {
                     geometry.raster[1]=passes==1?-1:(float)edge;
-                    hw_issue_geometry_draw(ctx,&native_draw,&geometry,&native,hw_geometry_kind(mode),first,6);
+                    hw_issue_geometry_draw(ctx,&native_draw,&geometry,&native,hw_geometry_kind(mode),first,6,packed_clip);
                 }
             }
         }
     } else if(s_hw_program_active && !direct_fill) {
         if(s_hw_topology==D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ && hw_line_copies(&geometry)>32) {
-            for(unsigned first=0;first<s_hw_count;first+=4)hw_issue_geometry_draw(ctx,&native_draw,&geometry,&native,hw_geometry_kind(0),first,4);
-        } else hw_issue_geometry_draw(ctx,&native_draw,&geometry,&native,hw_geometry_kind(0),0,s_hw_count);
+            for(unsigned first=0;first<s_hw_count;first+=4)hw_issue_geometry_draw(ctx,&native_draw,&geometry,&native,kind,first,4,packed_clip);
+        } else hw_issue_geometry_draw(ctx,&native_draw,&geometry,&native,kind,0,draw_count,packed_clip);
     } else if(!fill_column_x16 || s_gpu.zpass_enable || !native_vulkan || !direct_fill ||
               !nvk_fill_column_misses_samples(native_draw.color,color->width,fill_column_x16)) {
         unsigned count=s_hw_count;

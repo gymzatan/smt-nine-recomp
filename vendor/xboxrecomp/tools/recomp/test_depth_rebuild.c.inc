@@ -159,7 +159,7 @@ static void verify_color_creation_publication(void)
 static void verify_depth_full_clear_upload(void) {
     seed();method(NV097_SET_BEGIN_END,0);nv2a_pb_checkpoint_publish();
     struct PGRAPHState *pg=&nv2a_get_state()->pgraph;
-    unsigned scale=d3d8_RenderScale();assert(scale==1 || scale==2);
+    unsigned scale=d3d8_RenderScale();assert(scale>=1 && scale<=3);
     unsigned skipped=0,preserved=0;
     for(unsigned kind=0;kind<7;kind++) {
         nv2a_pb_checkpoint_publish();
@@ -307,19 +307,101 @@ static void verify_depth_full_clear_upload(void) {
             uint32_t raw=0x38526500u|at[0];memcpy(at,&raw,4);
         }
         first=*guest;MemoryBarrier();assert(!memcmp(guest,expected,bytes));
-        method(NV097_CLEAR_SURFACE,1);
+        const uint32_t small_clear=0x3579bd2a,large_clear=0x38526500;
+        NvkImage *retained=depth->native;
+        reads=depth_transfer_test_reads;stencils=depth_stencil_test_uploads;
+        for(unsigned pass=0;pass<3;++pass) {
+            method(NV097_SET_ZSTENCIL_CLEAR_VALUE,large_clear);method(NV097_CLEAR_SURFACE,1);
+            method(NV097_SET_SURFACE_PITCH,1024u|(pitch<<16));
+            method(NV097_SET_SURFACE_CLIP_HORIZONTAL,256u<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,256u<<16);
+            pg->regs[NV_PGRAPH_CLEARRECTX]=255u<<16;pg->regs[NV_PGRAPH_CLEARRECTY]=255u<<16;
+            method(NV097_SET_ZSTENCIL_CLEAR_VALUE,small_clear);method(NV097_CLEAR_SURFACE,3);
+            assert(depth->native==retained && depth->clear_view_width==256 && depth->clear_view_height==256);
+            for(unsigned clear=0;clear<5;++clear)method(NV097_CLEAR_SURFACE,3);
+            method(NV097_SET_SURFACE_PITCH,2560u|(pitch<<16));
+            method(NV097_SET_SURFACE_CLIP_HORIZONTAL,width<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,height<<16);
+            pg->regs[NV_PGRAPH_CLEARRECTX]=(width-1)<<16;pg->regs[NV_PGRAPH_CLEARRECTY]=(height-1)<<16;
+            method(NV097_SET_ZSTENCIL_CLEAR_VALUE,large_clear);method(NV097_CLEAR_SURFACE,1);
+            assert(depth->native==retained && !depth->clear_view_width && depth->dirty);
+        }
+        assert(depth_transfer_test_reads==reads && depth_stencil_test_uploads==stencils);
+        for(unsigned y=0;y<256;++y)for(unsigned x=0;x<256;++x)expected[(size_t)y*pitch+x*4]=(uint8_t)small_clear;
+        image=malloc(count*8);assert(image && hw_depth_transfer(depth,image,0,1));
+        for(unsigned y=0;y<height*scale;++y)for(unsigned x=0;x<width*scale;++x) {
+            size_t at=((size_t)y*width*scale+x)*2;float z;memcpy(&z,image+at,4);
+            assert(z==(float)(large_clear>>8)/16777216.0f);
+            assert((image[at+1]&255)==expected[(size_t)(y/scale)*pitch+(x/scale)*4]);
+        }
+        free(image);
+
         method(NV097_SET_SURFACE_PITCH,1024u|(pitch<<16));
         method(NV097_SET_SURFACE_CLIP_HORIZONTAL,256u<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,256u<<16);
         pg->regs[NV_PGRAPH_CLEARRECTX]=255u<<16;pg->regs[NV_PGRAPH_CLEARRECTY]=255u<<16;
         reads=depth_transfer_test_reads;region_bytes=depth_region_test_bytes;
-        const uint32_t small_clear=0x3579bd2a;
         method(NV097_SET_ZSTENCIL_CLEAR_VALUE,small_clear);method(NV097_CLEAR_SURFACE,3);
-        assert(depth_transfer_test_reads==reads+1 && depth_region_test_bytes-region_bytes==
-               ((size_t)width*height-256u*256u)*5*scale*scale);
+        assert(depth_transfer_test_reads==reads && depth_region_test_bytes==region_bytes);
+        assert(depth->clear_view_width==256);
         for(unsigned y=0;y<256;y++)for(unsigned x=0;x<256;x++)
             memcpy(expected+(size_t)y*pitch+x*4,&small_clear,4);
-        first=*guest;MemoryBarrier();assert(!memcmp(guest,expected,bytes));
+        assert(VirtualQuery(guest+400u*pitch,&guard,sizeof guard) && guard.Protect==PAGE_NOACCESS);
+        if(padded) {
+            snapshot=tmpfile();assert(snapshot && nv2a_gpu_save_checkpoint(snapshot));rewind(snapshot);
+            assert(nv2a_gpu_load_checkpoint(snapshot));fclose(snapshot);
+            depth=hw_depth();assert(depth->width==256 && depth->height==256 && !depth->clear_view_width);
+            assert(depth_raw_for_test(depth,255,255)==small_clear);
+        } else {
+            first=*((volatile uint8_t *)guest+400u*pitch);
+        }
+        MemoryBarrier();assert(!memcmp(guest,expected,bytes));
+        assert(!depth->dirty);
+        depth_guard_watch=(uintptr_t)xbox_SharedMemoryViewAddress(&depth->memory->views.cpu_views[0],depth->memory_offset);
+        depth_guard_test_calls=0;
         method(NV097_CLEAR_SURFACE,3);
+        depth=hw_depth();assert((depth->clear_aspects&HW_STENCIL_WRITE) && depth->clear_stencil==0x2a);
+        assert(depth->dirty && depth_guard_test_calls);
+        unsigned clears=depth_clear_test_calls;
+        depth_guard_test_calls=0;
+        for(unsigned i=0;i<5;i++)method(NV097_CLEAR_SURFACE,3);
+        assert(depth_clear_test_calls==clears && !depth_guard_test_calls);
+        depth_guard_watch=0;
+        if(padded) {
+            pg->regs[NV_PGRAPH_CLEARRECTX]=(4u<<16)|2;pg->regs[NV_PGRAPH_CLEARRECTY]=(2u<<16)|1;
+            method(NV097_SET_ZSTENCIL_CLEAR_VALUE,0xce);method(NV097_CLEAR_SURFACE,2);
+            assert(!(depth->clear_aspects&HW_STENCIL_WRITE) && depth_clear_test_calls==clears+1);
+            for(unsigned y=1;y<=2;y++)for(unsigned x=2;x<=4;x++)
+                expected[(size_t)y*pitch+x*4]=0xce;
+        } else {
+            hw_depth_draw_write(depth,HW_DEPTH_WRITE);
+            assert(depth->clear_aspects==HW_STENCIL_WRITE && depth->clear_stencil==0x2a);
+            method(NV097_CLEAR_SURFACE,3);
+            assert(depth_clear_test_calls==clears+1);
+        }
+        method(NV097_SET_SURFACE_PITCH,2560u|(pitch<<16));
+        method(NV097_SET_SURFACE_CLIP_HORIZONTAL,width<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,height<<16);
+        pg->regs[NV_PGRAPH_CLEARRECTX]=(width-1)<<16;pg->regs[NV_PGRAPH_CLEARRECTY]=(height-1)<<16;
+        reads=depth_transfer_test_reads;region_bytes=depth_region_test_bytes;
+        method(NV097_SET_ZSTENCIL_CLEAR_VALUE,0x28563400);method(NV097_CLEAR_SURFACE,1);
+        depth=hw_depth();assert(depth->clear_aspects==HW_DEPTH_WRITE && depth->width==width && depth->height==height);
+        assert(depth_transfer_test_reads==reads+padded);
+        assert(depth_region_test_bytes-region_bytes==(size_t)padded*256*256*scale*scale);
+        image=malloc(count*8);assert(image && hw_depth_transfer(depth,image,0,1));
+        for(unsigned y=0;y<height*scale;y++)for(unsigned x=0;x<width*scale;x++) {
+            size_t at=((size_t)y*width*scale+x)*2;float z;memcpy(&z,image+at,4);
+            assert(z==(float)0x285634/16777216.0f);
+            assert((image[at+1]&255)==expected[(size_t)(y/scale)*pitch+(x/scale)*4]);
+        }
+        free(image);
+        for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++) {
+            uint8_t *at=expected+(size_t)y*pitch+x*4;
+            uint32_t raw=0x28563400u|at[0];memcpy(at,&raw,4);
+        }
+        first=*guest;MemoryBarrier();assert(!memcmp(guest,expected,bytes));
+        method(NV097_SET_SURFACE_PITCH,1024u|(pitch<<16));
+        method(NV097_SET_SURFACE_CLIP_HORIZONTAL,256u<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,256u<<16);
+        pg->regs[NV_PGRAPH_CLEARRECTX]=255u<<16;pg->regs[NV_PGRAPH_CLEARRECTY]=255u<<16;
+        method(NV097_SET_ZSTENCIL_CLEAR_VALUE,small_clear);method(NV097_CLEAR_SURFACE,3);
+        depth=hw_depth();assert((depth->clear_aspects&HW_STENCIL_WRITE) && depth->clear_stencil==0x2a);
+        hw_depth_draw_write(depth,HW_STENCIL_WRITE);assert(depth->clear_aspects==HW_DEPTH_WRITE);
         method(NV097_SET_SURFACE_PITCH,2560u|(pitch<<16));
         method(NV097_SET_SURFACE_CLIP_HORIZONTAL,width<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,height<<16);
         pg->regs[NV_PGRAPH_CLEARRECTX]=(width-1)<<16;pg->regs[NV_PGRAPH_CLEARRECTY]=(height-1)<<16;
@@ -328,7 +410,32 @@ static void verify_depth_full_clear_upload(void) {
         assert(depth_transfer_test_reads==reads && depth_region_test_bytes==region_bytes);
         for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++)
             memcpy(expected+(size_t)y*pitch+x*4,&small_clear,4);
-        first=*guest;MemoryBarrier();assert(!memcmp(guest,expected,bytes));free(expected);
+        first=*guest;MemoryBarrier();assert(!memcmp(guest,expected,bytes));
+        if(scale>1) {
+            /* A real stencil change below guest-pixel granularity prevents
+             * reuse. The old top-left sample still reaches guest RAM. */
+            method(NV097_CLEAR_SURFACE,3);
+            depth=hw_depth();
+            int right=(int)(256*scale);
+            const int32_t subpixel[4]={right+1,0,right+2,1};
+            assert(nvk_depth_clear(depth->native,VK_IMAGE_ASPECT_STENCIL_BIT,0,0xce,subpixel));
+            hw_depth_draw_write(depth,HW_STENCIL_WRITE);
+            method(NV097_SET_SURFACE_PITCH,1024u|(pitch<<16));
+            method(NV097_SET_SURFACE_CLIP_HORIZONTAL,256u<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,256u<<16);
+            pg->regs[NV_PGRAPH_CLEARRECTX]=255u<<16;pg->regs[NV_PGRAPH_CLEARRECTY]=255u<<16;
+            reads=depth_transfer_test_reads;region_bytes=depth_region_test_bytes;
+            method(NV097_CLEAR_SURFACE,3);
+            depth=hw_depth();assert(!depth->clear_view_width && depth->width==256);
+            assert(depth_transfer_test_reads==reads+1 && depth_region_test_bytes-region_bytes==
+                   ((size_t)width*height-256u*256u)*5*scale*scale);
+            first=*((volatile uint8_t *)guest+256u*4);MemoryBarrier();
+            assert(!memcmp(guest,expected,bytes));
+            method(NV097_SET_SURFACE_PITCH,2560u|(pitch<<16));
+            method(NV097_SET_SURFACE_CLIP_HORIZONTAL,width<<16);method(NV097_SET_SURFACE_CLIP_VERTICAL,height<<16);
+            pg->regs[NV_PGRAPH_CLEARRECTX]=(width-1)<<16;pg->regs[NV_PGRAPH_CLEARRECTY]=(height-1)<<16;
+            method(NV097_CLEAR_SURFACE,3);
+        }
+        free(expected);
         for(unsigned format_case=0;format_case<2;format_case++) {
             uploads=depth_transfer_test_uploads;stencils=depth_stencil_test_uploads;
             method(NV097_SET_SURFACE_FORMAT,format_case?0x118:0x28);

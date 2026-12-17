@@ -10,6 +10,7 @@
 #include "nv2a_combiner.h"
 
 #include <string.h>
+#include <emmintrin.h>
 
 /* The rasteriser evaluates pixels on several threads. */
 #if defined(_MSC_VER)
@@ -23,10 +24,11 @@ enum { R_ZERO = 0, R_C0 = 1, R_C1 = 2, R_FOG = 3, R_V0 = 4, R_V1 = 5,
 
 void nv2a_rc_unpack(uint32_t c, float o[4])
 {
-    o[0] = (float)((c >> 16) & 0xFF) / 255.0f;
-    o[1] = (float)((c >>  8) & 0xFF) / 255.0f;
-    o[2] = (float)( c        & 0xFF) / 255.0f;
-    o[3] = (float)( c >> 24        ) / 255.0f;
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i bgra = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)c), zero);
+    const __m128i rgba = _mm_shufflelo_epi16(bgra, _MM_SHUFFLE(3, 0, 1, 2));
+    const __m128 channels = _mm_cvtepi32_ps(_mm_unpacklo_epi16(rgba, zero));
+    _mm_storeu_ps(o, _mm_div_ps(channels, _mm_set1_ps(255.0f)));
 }
 
 /* D3DCOLOR to floats, memoised: a program's constants are the same for

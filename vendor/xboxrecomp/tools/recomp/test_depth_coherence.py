@@ -42,7 +42,7 @@ def test_fresh_color_target_publishes_only_when_sharing_is_possible(native_gpu,t
     assert '[COLOR CREATION]' in result.stderr
 
 
-@pytest.mark.parametrize('backend,scale',[(b,s) for b in ('D3D11','Vulkan') for s in (1,2)])
+@pytest.mark.parametrize('backend,scale',[(b,s) for b in ('D3D11','Vulkan') for s in (1,2)]+[('Vulkan',3)])
 def test_full_depth_stencil_clear_skips_only_overwritten_upload(native_gpu,tmp_path,backend,scale):
     executable,xbe=native_gpu
     result=subprocess.run([str(executable),'depth-full-clear-upload',str(xbe),str(tmp_path/'gpu.state'),str(tmp_path/'memory.state'),'1'],env={**os.environ,'RECOMP_GPU_BACKEND':backend,'RECOMP_RENDER_SCALE':str(scale),'LOCALAPPDATA':str(tmp_path),'DXVK_LOG_PATH':str(tmp_path)},capture_output=True,text=True,errors='replace',timeout=90)

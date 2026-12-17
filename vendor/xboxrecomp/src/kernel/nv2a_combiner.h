@@ -12,7 +12,7 @@
  * The encoding (ICW/OCW bit layout, input mappings, output scale/bias, mux,
  * final combiner) follows xemu's pixel-shader generator
  * (hw/xbox/nv2a/pgraph/glsl/psh.c); the comments in nv2a_combiner.c say where
- * each rule comes from. Portable C, no graphics API.
+ * each rule comes from. ARGB unpacking uses SSE2. No graphics API is needed.
  */
 #ifndef XBOXRECOMP_NV2A_COMBINER_H
 #define XBOXRECOMP_NV2A_COMBINER_H

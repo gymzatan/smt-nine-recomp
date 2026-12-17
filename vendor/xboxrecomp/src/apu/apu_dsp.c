@@ -484,6 +484,21 @@ const MemoryRegionOps ep_ops = {
     .write = ep_write,
 };
 
+/* The caller owns DSP execution throughout. Only hardware callbacks need
+ * the device mutex while the DSP is running. */
+static void run_dsp_frame(MCPXAPUState *d, DSPState *dsp, bool realtime)
+{
+    dsp_start_frame(dsp);
+    dsp_set_halt_requested(dsp, false);
+    dsp_set_cycle_count(dsp, 0);
+
+    qemu_mutex_unlock(&d->lock);
+    do {
+        dsp_run(dsp, 1000);
+    } while (!dsp_get_halt_requested(dsp) && realtime);
+    qemu_mutex_lock(&d->lock);
+}
+
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
     /* The DSP execution lock owns MIXBUF. Let VP methods use the device mutex
@@ -513,14 +528,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
     /* Run GP */
     if ((d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPRST) &&
         (d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPDSPRST)) {
-        dsp_start_frame(d->gp.dsp);
-        dsp_set_halt_requested(d->gp.dsp, false);
-        dsp_set_cycle_count(d->gp.dsp, 0);
-        do {
-            qemu_mutex_unlock(&d->lock);
-            dsp_run(d->gp.dsp, 1000);
-            qemu_mutex_lock(&d->lock);
-        } while (!dsp_get_halt_requested(d->gp.dsp) && d->gp.realtime);
+        run_dsp_frame(d, d->gp.dsp, d->gp.realtime);
         g_dbg.gp.cycles = dsp_get_cycle_count(d->gp.dsp);
 
         if ((d->monitor.point == MCPX_APU_DEBUG_MON_GP) ||
@@ -537,14 +545,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
     /* Run EP */
     if (ep_enabled) {
         if (d->ep_frame_div % 8 == 0) {
-            dsp_start_frame(d->ep.dsp);
-            dsp_set_halt_requested(d->ep.dsp, false);
-            dsp_set_cycle_count(d->ep.dsp, 0);
-            do {
-                qemu_mutex_unlock(&d->lock);
-            dsp_run(d->ep.dsp, 1000);
-            qemu_mutex_lock(&d->lock);
-            } while (!dsp_get_halt_requested(d->ep.dsp) && d->ep.realtime);
+            run_dsp_frame(d, d->ep.dsp, d->ep.realtime);
             g_dbg.ep.cycles = dsp_get_cycle_count(d->ep.dsp);
         }
     }

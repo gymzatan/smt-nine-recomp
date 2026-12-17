@@ -62,26 +62,11 @@ typedef struct {
     uint32_t            layout_masks[16];  /* inputs_read | (texcoord-field<<16) */
     int                 layout_count;
     uint16_t            inputs_read;  /* Which v registers are read */
-    uint16_t            constant_count, diffuse_constant;
+    NV2AVshConstantLayout constant_layout;
+    uint16_t            diffuse_constant;
 } VshCacheEntry;
 
 static VshCacheEntry g_vsh_cache[NV2A_VS_CACHE_SIZE];
-
-/* ================================================================
- * Hash Function (FNV-1a)
- * ================================================================ */
-
-static uint32_t fnv1a_hash(const void *data, size_t len)
-{
-    const uint8_t *p = (const uint8_t *)data;
-    uint32_t h = 0x811c9dc5;
-    size_t i;
-    for (i = 0; i < len; i++) {
-        h ^= p[i];
-        h *= 0x01000193;
-    }
-    return h;
-}
 
 /* ================================================================
  * Microcode Parser
@@ -115,6 +100,9 @@ void d3d8_vsh_parse(const DWORD *microcode, int num_insns, NV2AVshProgram *progr
                 const unsigned count=decoded.relative || decoded.constant>=NV2A_VS_MAX_CONSTANTS
                     ? NV2A_VS_MAX_CONSTANTS : (unsigned)decoded.constant+1;
                 if(count>program->constant_count)program->constant_count=(uint16_t)count;
+                program->relative_constants|=decoded.relative!=0;
+                if(decoded.constant<NV2A_VS_MAX_CONSTANTS)
+                    program->direct_constants[decoded.constant/32]|=1u<<(decoded.constant%32);
             }
         }
         inst->ilu_src=inst->mac_src[2];
@@ -214,7 +202,8 @@ static void emit_scalar_swizzle(StrBuf *sb, const NV2AVshSwizzle *swz)
  *
  * Handles register bank selection, swizzle, negate, and relative addressing.
  */
-static void emit_source(StrBuf *sb, const NV2AVshSrcOperand *src, int scalar)
+static void emit_source(StrBuf *sb, const NV2AVshSrcOperand *src, int scalar,
+                        const uint8_t *physical_register)
 {
     if (src->negate)
         sb_append(sb, "(-");
@@ -232,8 +221,12 @@ static void emit_source(StrBuf *sb, const NV2AVshSrcOperand *src, int scalar)
     case NV2A_VSH_REG_CONST:
         if (src->rel_addr)
             sb_append(sb, "nv_constant((a0 + %d) & 255)", src->reg_index);
-        else
+        else if(!physical_register)
             sb_append(sb, "nv_constant(%d)", src->reg_index);
+        else if((unsigned)src->reg_index<NV2A_VS_MAX_CONSTANTS)
+            sb_append(sb, "c[%u]",(unsigned)physical_register[src->reg_index]);
+        else
+            sb_append(sb, "float4(0,0,0,0)");
         break;
     default:
         sb_append(sb, "float4(0,0,0,0)");
@@ -478,8 +471,9 @@ static const char *input_semantic_name(int reg_index)
     return "ATTR";
 }
 
-int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
-                            char *buf, int bufsize)
+static int generate_hlsl(const NV2AVshProgram *program,
+                         const uint8_t *physical_register,unsigned register_count,
+                         char *buf,int bufsize)
 {
     StrBuf sb;
     int i;
@@ -494,10 +488,11 @@ int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
         "cbuffer VSH_Constants : register(b1) {\n"
         "    float4 c[%d];\n"
         "};\n"
-        "\n", NV2A_VS_MAX_CONSTANTS);
+        "\n", register_count);
 
+    if(!physical_register)
+        sb_append(&sb,"float4 nv_constant(int index) { return (uint)index<192u ? c[index] : float4(0,0,0,0); }\n");
     sb_append(&sb,
-        "float4 nv_constant(int index) { return (uint)index<192u ? c[index] : float4(0,0,0,0); }\n"
         "float nv_bound_w(float x) { float m=abs(x); uint sign=asuint(x)&0x80000000u; if(m<5.42101086242752217e-20) return asfloat(sign|asuint(5.42101086242752217e-20)); if(m>18446744073709551616.0) return asfloat(sign|asuint(18446744073709551616.0)); return x; }\n"
         "float4 nv_exp(float x) { float f=floor(x); return float4(exp2(f),x-f,exp2(x),1); }\n"
         "float4 nv_log(float x) { float a=abs(x); if(a==0) return float4(asfloat(0xff800000u),1,asfloat(0xff800000u),1); float e=floor(log2(a)); return float4(e,a/exp2(e),log2(a),1); }\n"
@@ -581,7 +576,7 @@ int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
         sb_append(&sb,"    {\n");
         for(unsigned which=0;which<3;which++) {
             sb_append(&sb,"    precise float4 %c = ",'A'+which);
-            if(inst->sources_used&(1u<<which)) emit_source(&sb,&inst->mac_src[which],0);
+            if(inst->sources_used&(1u<<which)) emit_source(&sb,&inst->mac_src[which],0,physical_register);
             else sb_append(&sb,"float4(0,0,0,0)");
             sb_append(&sb,";\n");
         }
@@ -621,6 +616,11 @@ int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,
         "}\n");
 
     return sb.pos;
+}
+
+int d3d8_vsh_generate_hlsl(const NV2AVshProgram *program,char *buf,int bufsize)
+{
+    return generate_hlsl(program,NULL,NV2A_VS_MAX_CONSTANTS,buf,bufsize);
 }
 
 /* ================================================================
@@ -829,8 +829,23 @@ static VshCacheEntry *compile_shader(const DWORD *microcode, int num_insns,
     /* Parse microcode */
     d3d8_vsh_parse(microcode, num_insns, &program);
 
-    /* Generate HLSL */
-    hlsl_len = d3d8_vsh_generate_hlsl(&program, hlsl_buf, sizeof(hlsl_buf));
+    const int vulkan=d3d8_IsNativeVulkan();
+    NV2AVshConstantLayout layout={.prefix_count=program.constant_count};
+    uint8_t physical_register[NV2A_VS_MAX_CONSTANTS];
+    if(vulkan && !program.relative_constants) {
+        /* Geometry clipping reads the same buffer at slots zero and one. */
+        layout.registers[0]=58;layout.registers[1]=59;layout.packed_count=2;
+        physical_register[58]=0;physical_register[59]=1;
+        for(unsigned i=0;i<NV2A_VS_MAX_CONSTANTS;i++) {
+            if(i==58 || i==59 || !(program.direct_constants[i/32]&(1u<<(i%32))))continue;
+            physical_register[i]=(uint8_t)layout.packed_count;
+            layout.registers[layout.packed_count++]=(uint8_t)i;
+        }
+    }
+
+    hlsl_len=layout.packed_count
+        ? generate_hlsl(&program,physical_register,layout.packed_count,hlsl_buf,sizeof hlsl_buf)
+        : d3d8_vsh_generate_hlsl(&program,hlsl_buf,sizeof hlsl_buf);
     if (hlsl_len <= 0) {
         fprintf(stderr, "D3D8 VSH: HLSL generation failed\n");
         return NULL;
@@ -838,12 +853,12 @@ static VshCacheEntry *compile_shader(const DWORD *microcode, int num_insns,
     const char *source_dump=getenv("RECOMP_VSH_SOURCE_DUMP");
     if(source_dump){char path[512];snprintf(path,sizeof path,"%s%08X.hlsl",source_dump,hash);FILE *file=fopen(path,"wb");if(file){fwrite(hlsl_buf,1,(size_t)hlsl_len,file);fclose(file);}snprintf(path,sizeof path,"%s%08X.bin",source_dump,hash);file=fopen(path,"wb");if(file){fwrite(microcode,16,(size_t)num_insns,file);fclose(file);}}
 
-    if(d3d8_IsNativeVulkan()) {
+    if(vulkan) {
         NvkShader *shader=nvk_shader_create(hlsl_buf,"main",VK_SHADER_STAGE_VERTEX_BIT);
         if(!shader)return NULL;
         entry=cache_insert(hash);if(!entry){nvk_shader_destroy(shader);return NULL;}
         entry->vulkan=shader;entry->inputs_read=program.inputs_read;
-        entry->constant_count=program.constant_count;
+        entry->constant_layout=layout;
         entry->diffuse_constant=program.diffuse_constant;
         return entry;
     }
@@ -1091,33 +1106,42 @@ static HRESULT vsh_upload_constants(ID3D11DeviceContext *ctx)
 
 #include "d3d8_nv2a_geometry.inc"
 
-const char *d3d8_vsh_geometry_source(void) { return nv2a_geometry_source; }
-const char *d3d8_vsh_smooth_triangle_source(void) { return nv2a_smooth_triangle_source; }
-char *d3d8_vsh_program_strip_source(void)
+const char *d3d8_vsh_geometry_source(int packed_clip)
 {
-    const size_t base_bytes=sizeof nv2a_geometry_source-1;
+    return packed_clip?nv2a_packed_geometry_source:nv2a_geometry_source;
+}
+const char *d3d8_vsh_smooth_triangle_source(int packed_clip)
+{
+    return packed_clip?nv2a_packed_smooth_triangle_source:nv2a_smooth_triangle_source;
+}
+char *d3d8_vsh_program_strip_source(int packed_clip)
+{
+    const char *base=d3d8_vsh_geometry_source(packed_clip);
+    const size_t base_bytes=strlen(base);
     char *source=malloc(base_bytes+sizeof nv2a_program_strip_entry);
     if(source) {
-        memcpy(source,nv2a_geometry_source,base_bytes);
+        memcpy(source,base,base_bytes);
         memcpy(source+base_bytes,nv2a_program_strip_entry,sizeof nv2a_program_strip_entry);
     }
     return source;
 }
-char *d3d8_vsh_depth_guard_source(void)
+char *d3d8_vsh_depth_guard_source(int packed_clip)
 {
-    const size_t base_bytes=sizeof nv2a_geometry_source-1;
+    const char *base=d3d8_vsh_geometry_source(packed_clip);
+    const size_t base_bytes=strlen(base);
     char *source=malloc(base_bytes+sizeof nv2a_depth_guard_source);
     if(source) {
-        memcpy(source,nv2a_geometry_source,base_bytes);
+        memcpy(source,base,base_bytes);
         memcpy(source+base_bytes,nv2a_depth_guard_source,sizeof nv2a_depth_guard_source);
     }
     return source;
 }
-NvkShader *d3d8_vsh_vulkan_program(const DWORD *microcode,int length,uint64_t revision,uint32_t *inputs,unsigned *constant_count,unsigned *diffuse_constant)
+NvkShader *d3d8_vsh_vulkan_program(const DWORD *microcode,int length,uint32_t hash,
+    uint32_t *inputs,const NV2AVshConstantLayout **layout,unsigned *diffuse_constant)
 {
-    VshCacheEntry *entry=native_program(microcode,length,revision);
+    VshCacheEntry *entry=native_program(microcode,length,hash);
     if(!entry)return NULL;
-    *inputs=entry->inputs_read;*constant_count=entry->constant_count;
+    *inputs=entry->inputs_read;*layout=&entry->constant_layout;
     *diffuse_constant=entry->diffuse_constant;return entry->vulkan;
 }
 char *d3d8_vsh_fixed_source(int direct_fill)
@@ -1162,7 +1186,7 @@ BOOL d3d8_vsh_prepare_draw(DWORD handle)
         return FALSE;
 
     /* Hash the microcode to look up in cache */
-    hash = fnv1a_hash(vsh->microcode, (size_t)vsh->length * 4 * sizeof(DWORD));
+    hash = nv2a_vsh_hash(vsh->microcode, (size_t)vsh->length * 4 * sizeof(DWORD));
 
     /* Look up in cache */
     entry = cache_lookup(hash);

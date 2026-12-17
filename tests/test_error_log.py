@@ -150,14 +150,20 @@ def guest_context_probe(tmp_path_factory):
 #include <assert.h>
 static ptrdiff_t g_xbox_mem_offset;
 static uint32_t g_esp,g_xbox_code_lo=0x11000,g_xbox_code_hi=0x20000;
-volatile uint32_t g_icall_trace[16],g_icall_trace_idx;
+volatile uint32_t g_icall_trace[16];
+volatile uint64_t g_icall_count;
 ''' + original[begin:end] + r'''
 int main(int argc,char **argv) {
     assert(argc==2);SetErrorMode(SEM_NOGPFAULTERRORBOX);
     uint32_t *pages=VirtualAlloc(NULL,8192,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);assert(pages);
     pages[0]=0x12345;pages[1023]=0x12346;
     g_xbox_mem_offset=(ptrdiff_t)pages-0x10000;
-    if(!strcmp(argv[1],"full"))g_esp=0x10000;
+    if(!strcmp(argv[1],"ring")) {
+        g_esp=0x10000;
+        pages[0]=0;
+        g_icall_count=UINT64_C(0x100000005);
+        for(unsigned i=0;i<16;++i)g_icall_trace[(5+i)&15]=0x20000+i;
+    } else if(!strcmp(argv[1],"full"))g_esp=0x10000;
     else if(!strcmp(argv[1],"partial")) {
         DWORD old;assert(VirtualProtect(pages+1024,4096,PAGE_NOACCESS,&old));g_esp=0x10ffc;
     } else g_esp=0xffffffff;
@@ -181,3 +187,10 @@ def test_original_guest_context_reader_stays_inside_readable_memory(guest_contex
         assert '0x00012345' in result.stderr
     else:
         assert 'unreadable' in result.stderr or '0x00012346' in result.stderr
+
+
+def test_guest_context_indirect_targets_follow_wrapped_count(guest_context_probe):
+    result = subprocess.run([str(guest_context_probe), 'ring'], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    expected = ' '.join(f'{0x20000+i:08X}' for i in range(16))
+    assert f'recent ICALL targets: {expected}' in result.stderr

@@ -16,11 +16,14 @@ WAITER_TICK EQU 8
 WAITER_MILLISECONDS EQU 16
 WAITER_MULTIPLIER EQU 24
 
-smt9_waiter_clock_identity MACRO clock, tick, tick32, scale, refresh
-    mov tick32,SMT9_WIN_TICK_COUNT
-    mov tick,QWORD PTR [tick]
+smt9_waiter_clock_identity MACRO clock, tick, scale, refresh, resident_tick
+    mov tick,QWORD PTR [SMT9_WIN_TICK_COUNT]
     mov scale,DWORD PTR [SMT9_WIN_TICK_MULTIPLIER]
+IFB <resident_tick>
     cmp tick,QWORD PTR [clock+WAITER_TICK]
+ELSE
+    cmp tick,resident_tick
+ENDIF
     jne refresh
     cmp scale,DWORD PTR [clock+WAITER_MULTIPLIER]
     jne refresh

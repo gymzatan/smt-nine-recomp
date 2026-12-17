@@ -209,6 +209,12 @@ static void mapping_test(void) {
 
 #include "sound_scan_poll_checks.inc"
 int main(void){ram=VirtualAlloc(0,0x800000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);assert(ram);g_xbox_mem_offset=(ptrdiff_t)ram;FILE *f=fopen("table.bin","rb");assert(f&&fread(original,sizeof original,1,f)==1);fclose(f);
+#ifdef SMT9_SCAN_RELEASE_TEST
+ verify_row_transition();
+ verify_pending_apc_after_late_row_fault();
+ verify_scan_thread_observation();
+ return 0;
+#endif
  const unsigned miss_counts[] = {0, 1, 59};
  for (unsigned i = 0; i < sizeof miss_counts / sizeof miss_counts[0]; ++i) {
      seed(miss_counts[i], 0xa95);
@@ -254,4 +260,6 @@ int main(void){ram=VirtualAlloc(0,0x800000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE
  mapping_test();
  verify_protected_poll_reads();
  verify_poll_stage_delegation();
+ verify_pending_apc_after_late_row_fault();
+ verify_scan_thread_observation();
  return 0;}

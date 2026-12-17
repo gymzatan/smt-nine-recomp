@@ -37,7 +37,21 @@ int recomp_cont_restore_pending(void) { return recovery != 0; }
 int recomp_cont_recovering(uint32_t function) {
     return recovery && recovery_next<recovery_count && recovery[recovery_next].function==function;
 }
-RecompContFrame *recomp_cont_current(void) { return recomp_cont_head; }
+static CONT_TLS void (*pending_chain)(void);
+
+void recomp_cont_defer(void (*publish)(void)) {
+    if (publish && pending_chain) recomp_cont_invalid();
+    pending_chain = publish;
+}
+
+RecompContFrame *recomp_cont_current(void) {
+    if (pending_chain) {
+        void (*publish)(void) = pending_chain;
+        pending_chain = 0;
+        publish();
+    }
+    return recomp_cont_head;
+}
 
 void recomp_cont_invalid(void) {
     fputs("[STOP] invalid generated guest continuation\n", stderr);
@@ -99,7 +113,7 @@ static inline void cont_link(RecompContFrame *f, uint32_t function,
     f->site = 0;
     f->locals = locals;
     f->local_count = count;
-    f->parent = recomp_cont_head;
+    f->parent = recomp_cont_current();
     f->jumps = NULL;
     f->on_leave = NULL;
     f->on_unwind = NULL;
@@ -124,11 +138,14 @@ int recomp_cont_enter_relative(RecompContFrame *f, uint32_t function,
     restore_frame(f, function, count);
     return 1;
 }
+/* Keep the call to free and its register saves off the ordinary return. */
+CONT_NOINLINE void recomp_cont_leave_with_jumps(RecompContFrame *f) {
+    discard_jumps(f->jumps);
+    f->jumps = 0;
+    recomp_cont_unlink(f);
+}
 void recomp_cont_leave(RecompContFrame *f) {
-    if (recomp_cont_head!=f) recomp_cont_invalid();
-    if (f->jumps) discard_jumps(f->jumps); f->jumps=0;
-    recomp_cont_head=f->parent;
-    if (f->on_leave) f->on_leave(f);
+    recomp_cont_leave_inline(f);
 }
 static SavedJump *find_jump(const RecompContFrame *f, uint32_t buffer) {
     for (SavedJump *j=f->jumps; j; j=j->next)
@@ -136,7 +153,7 @@ static SavedJump *find_jump(const RecompContFrame *f, uint32_t buffer) {
     return 0;
 }
 void recomp_cont_jump_bind(RecompContFrame *f, uint32_t buffer, uint64_t site) {
-    if (recomp_cont_head!=f || !buffer || (site>>32)!=4 || f->local_count>UINT32_MAX)
+    if (recomp_cont_current()!=f || !buffer || (site>>32)!=4 || f->local_count>UINT32_MAX)
         recomp_cont_invalid();
     SavedJump *j=find_jump(f,buffer);
     if (!j) {
@@ -172,7 +189,7 @@ uint32_t recomp_cont_jump_buffer(const RecompContFrame *f,size_t index) {
     recomp_cont_invalid(); return 0;
 }
 int recomp_cont_jump_known(const RecompContFrame *f,uint32_t buffer) {
-    for (RecompContFrame *p=recomp_cont_head;p;p=p->parent)
+    for (RecompContFrame *p=recomp_cont_current();p;p=p->parent)
         if (p==f) return find_jump(f,buffer)!=0;
     return 0;
 }
@@ -180,8 +197,8 @@ int recomp_cont_jump_known(const RecompContFrame *f,uint32_t buffer) {
  * guest drivers and wait, so dropping their frame before cleanup loses the
  * saved call path. The retained target itself is not being abandoned. */
 void recomp_cont_prepare_unwind(RecompContFrame *stop) {
-    if(!recomp_cont_head) {if(stop)recomp_cont_invalid();return;}
-    RecompContFrame *owner=recomp_cont_head;
+    RecompContFrame *owner=recomp_cont_current();
+    if(!owner) {if(stop)recomp_cont_invalid();return;}
     while(owner && owner!=stop)owner=owner->parent;
     if(stop && !owner)recomp_cont_invalid();
     const uint32_t function=0xfe00074cu;
@@ -210,14 +227,14 @@ finish:
 }
 
 void recomp_cont_unwind(RecompContFrame *f,uint32_t buffer) {
-    RecompContFrame *p=recomp_cont_head;
+    RecompContFrame *p=recomp_cont_current();
     while (p && p!=f) p=p->parent;
     if (!p) recomp_cont_invalid();
     while (recomp_cont_head!=f) recomp_cont_leave(recomp_cont_head);
     returned_jump_buffer=buffer;
 }
 uint64_t recomp_cont_jump_restore(RecompContFrame *f,uint32_t buffer) {
-    if (recomp_cont_head!=f) recomp_cont_invalid();
+    if (recomp_cont_current()!=f) recomp_cont_invalid();
     SavedJump *j=find_jump(f,buffer);
     if (!j) recomp_cont_invalid();
     for (size_t i=0;i<f->local_count;++i) {
@@ -234,7 +251,7 @@ uint64_t recomp_cont_jump_return(RecompContFrame *f) {
 RecompContFrame *recomp_cont_transfer_owner(uint32_t frame_ebp) {
     if (recovery || !frame_ebp) recomp_cont_invalid();
     RecompContFrame *owner=0;
-    for (RecompContFrame *f=recomp_cont_head;f;f=f->parent) {
+    for (RecompContFrame *f=recomp_cont_current();f;f=f->parent) {
         for (size_t i=0;i<f->local_count;++i) {
             const RecompContLocal v = cont_local_at(f, i);
             if (v.size==4 && !strcmp(v.name,"ebp") &&
@@ -248,6 +265,7 @@ RecompContFrame *recomp_cont_transfer_owner(uint32_t frame_ebp) {
     return owner;
 }
 static void prepare_transfer(RecompContFrame *owner, uint64_t site, uint32_t jump_buffer) {
+    recomp_cont_current();
     if (recovery || !(site || jump_buffer)) recomp_cont_invalid();
     uint32_t count=0;
     for (RecompContFrame *f=owner;f;f=f->parent) {
@@ -325,7 +343,7 @@ static size_t snapshot_depth(void) {
     /* A call site records its suspended caller, not the native callee's
      * execution. The leaf must be a loop or described kernel-wait boundary. */
     size_t depth=0;
-    for (RecompContFrame *f=recomp_cont_head; f; f=f->parent) {
+    for (RecompContFrame *f=recomp_cont_current(); f; f=f->parent) {
         if (!snapshot_site_valid(f->function, f->site, f == recomp_cont_head) ||
             depth==UINT32_MAX || f->local_count>UINT32_MAX) return 0;
         ++depth;
@@ -429,6 +447,7 @@ int recomp_cont_load(FILE *in) {
     recovery_next=0;return 1;
 }
 void recomp_cont_discard_root(void) {
+    recomp_cont_current();
     while(recomp_cont_head) recomp_cont_leave(recomp_cont_head);
     if(recovery) discard_recovery(recovery,recovery_count);
     recovery=NULL;recovery_count=recovery_next=0;returned_jump_buffer=0;

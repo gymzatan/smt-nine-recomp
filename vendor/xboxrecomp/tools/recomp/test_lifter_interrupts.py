@@ -80,6 +80,13 @@ void xbox_ReportFatalError(const char *reason, unsigned code) { abort(); }
 NV2AState *nv2a_get_state(void) { abort(); } /* PCI is outside this IF fixture. */
 int xbox_CheckpointFrozen(void) { return 0; }
 static HANDLE ready, proceed;
+static DWORD WINAPI other_raised(LPVOID arg) {
+    assert(xbox_KfRaiseIrql(DISPATCH_LEVEL) == PASSIVE_LEVEL);
+    SetEvent(ready);
+    assert(WaitForSingleObject(proceed,5000) == WAIT_OBJECT_0);
+    xbox_KfLowerIrql(PASSIVE_LEVEL);
+    return 0;
+}
 static DWORD WINAPI other_mask(LPVOID arg) {
     assert(xbox_CpuInterruptFlag() == 1);
     xbox_CpuCli(); xbox_CpuCli(); SetEvent(ready);
@@ -121,6 +128,27 @@ int main(void) {
     SetEvent(proceed); assert(WaitForSingleObject(t,5000) == WAIT_OBJECT_0);
     assert(xbox_IrqlBlocksInterrupts());
     xbox_CpuSti(); xbox_CpuCompleteStiShadow(); assert(!xbox_IrqlBlocksInterrupts());
+    CloseHandle(t);
+
+    /* The first owner can leave and rejoin while a second owner is still
+     * raised. Its record must neither hide nor free the other owner's. */
+    ResetEvent(ready); ResetEvent(proceed);
+    unsigned start = (unsigned)xbox_IrqlTransitions();
+    assert(xbox_KfRaiseIrql(DISPATCH_LEVEL) == PASSIVE_LEVEL);
+    t=CreateThread(0,0,other_raised,0,0,0); assert(t);
+    assert(WaitForSingleObject(ready,5000) == WAIT_OBJECT_0);
+    xbox_KfLowerIrql(PASSIVE_LEVEL);
+    assert(xbox_IrqlRaisedCount() == 1 && xbox_IrqlBlocksInterrupts());
+    xbox_IrqlDumpHolders();
+    assert(xbox_KfRaiseIrql(DISPATCH_LEVEL) == PASSIVE_LEVEL);
+    assert(xbox_IrqlRaisedCount() == 2);
+    xbox_IrqlDumpHolders();
+    SetEvent(proceed); assert(WaitForSingleObject(t,5000) == WAIT_OBJECT_0);
+    assert(xbox_IrqlRaisedCount() == 1 && xbox_IrqlBlocksInterrupts());
+    xbox_IrqlDumpHolders();
+    xbox_KfLowerIrql(PASSIVE_LEVEL);
+    assert(!xbox_IrqlBlocksInterrupts() && (unsigned)xbox_IrqlTransitions() - start == 6);
+    xbox_IrqlDumpHolders();
     CloseHandle(t); CloseHandle(ready); CloseHandle(proceed); return 0;
 }
 '''
@@ -133,4 +161,11 @@ int main(void) {
             '/Fe:'+str(work/'interrupts.exe'), '/link', '/OPT:REF', 'kernel32.lib'],
             cwd=work, capture_output=True, text=True, errors='replace')
         assert result.returncode == 0, result.stdout+result.stderr
-        subprocess.run([str(work/'interrupts.exe')], check=True, timeout=12)
+        run = subprocess.run([str(work/'interrupts.exe')], check=True, timeout=12,
+                             stderr=subprocess.PIPE, text=True)
+        dumps = run.stderr.split('[IRQLHOLD] depth=')[1:]
+        holders = [[line.split()[2] for line in block.splitlines() if '[IRQLHOLD]   tid ' in line]
+                   for block in dumps]
+        assert list(map(len, holders)) == [1, 2, 1, 0]
+        assert holders[0] != holders[2]
+        assert sorted(holders[1]) == sorted(holders[0] + holders[2])

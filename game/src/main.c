@@ -251,12 +251,13 @@ static void print_guest_context(void *rip)
              * Declared here rather than included: main.c does not pull in
              * recomp_types.h, and recomp_manual.c spells it the same way. */
             extern volatile uint32_t g_icall_trace[16];
-            extern volatile uint32_t g_icall_trace_idx;
+            extern volatile uint64_t g_icall_count;
+            const uint64_t count = g_icall_count;
 
             fprintf(stderr, "  recent ICALL targets:");
             for (k = 0; k < 16; k++)
                 fprintf(stderr, " %08X",
-                        g_icall_trace[(g_icall_trace_idx + k) & 15]);
+                        g_icall_trace[(count + k) & 15]);
             fprintf(stderr, "\n");
 
             /* The frame unfiltered. The pointers and lengths handed to

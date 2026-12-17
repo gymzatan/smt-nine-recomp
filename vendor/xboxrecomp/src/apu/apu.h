@@ -42,7 +42,11 @@ void mcpx_apu_submit_vp_sequence(MCPXAPUState *d, const uint32_t writes[][2], un
 
 #ifdef _WIN32
 /* Only the three volume packets checked by the native code generator. */
-void mcpx_apu_submit_generated_volume_values(MCPXAPUState *d, const uint32_t *values, unsigned count);
+/* The fixed method count identifies a packet whose lock arguments are
+ * implicit. Arguments are voice/bin, format/A/B/C, or voice/A/B/C. */
+void mcpx_apu_submit_generated_volume_routing(MCPXAPUState *d, const uint32_t *values);
+void mcpx_apu_submit_generated_volume_format(MCPXAPUState *d, const uint32_t *values);
+void mcpx_apu_submit_generated_volume_select(MCPXAPUState *d, const uint32_t *values);
 #endif
 
 void mcpx_ac97_init(void);

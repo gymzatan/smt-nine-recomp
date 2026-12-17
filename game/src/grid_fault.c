@@ -103,6 +103,7 @@ resolved:
 }
 
 extern const unsigned char grid_poll_thread_fault[],grid_poll_pending_fault[];
+extern uint32_t smt9_cmp32_flags(uint32_t, uint32_t);
 extern const unsigned char gsp_poll_return_F5265[],gsp_poll_return_F5277[],gsp_poll_return_F5402[],gsp_poll_return_F5410[];
 static int grid_poll_fault_materialize(EXCEPTION_POINTERS *exception)
 {
@@ -154,14 +155,18 @@ static int grid_poll_fault_materialize(EXCEPTION_POINTERS *exception)
     GridFrame snapshot = *frame;
     memcpy(&snapshot.ax, spills + 544, 4);
     memcpy(&snapshot.cx, spills + 548, 4);
-    memcpy(&snapshot.dx, spills + 552, 4);
-    memcpy(&snapshot.flags, spills + 560, 4);
+    snapshot.dx = (uint32_t)walk.R13;
     snapshot.pc = target;
     snapshot.bx = (uint32_t)walk.Rbx;
     snapshot.si = (uint32_t)walk.Rsi;
     snapshot.di = (uint32_t)walk.Rdi;
     snapshot.bp = (uint32_t)walk.Rbp;
     snapshot.sp = (uint32_t)walk.R12;
+    /* The loop comparison completed before entering the poll. Restore
+     * its arithmetic flags from the original operands, without a guest read. */
+    uint32_t left, right;
+    grid_boundary_operands(&snapshot, &left, &right);
+    snapshot.flags = smt9_cmp32_flags(left, right);
     /* The original exception contains the continuously owned hardware x87;
      * the unwound context is only the source of nonvolatile integer registers. */
     memcpy(snapshot.fx, &original->FltSave, sizeof snapshot.fx);

@@ -164,7 +164,11 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
 }
 
 /* FE dispatch owns the APU mutex for the whole method. */
-static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
+static
+#ifdef _MSC_VER
+__forceinline
+#endif
+void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
     assert(v < MCPX_HW_MAX_VOICES);
 
@@ -182,7 +186,7 @@ static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
 {
     assert(v < MCPX_HW_MAX_VOICES);
-    uint64_t mask = 1ULL << (v % 64);
+    uint64_t mask = 1ULL << (v & 63u);
     return (qatomic_read(&d->vp.voice_locked[v / 64]) & mask) != 0;
 }
 
@@ -233,6 +237,18 @@ void fe_set_hrir(MCPXAPUState *d, uint32_t method, uint32_t argument)
  * Front-End method dispatch
  * ============================================================ */
 
+static
+#ifdef _MSC_VER
+__declspec(noinline)
+#endif
+void fe_trace_voice(MCPXAPUState *d, uint32_t method, uint32_t argument)
+{
+    fprintf(stderr, "  [APUSSL] tid=%lu method=%03X arg=%08X voice=%u write_base=%u table=%08X\n",
+            (unsigned long)GetCurrentThreadId(),
+            method, argument, d->regs[NV_PAPU_FECV], d->vp.ssl_base_page,
+            d->regs[NV_PAPU_VPSSLADDR]);
+}
+
 static inline void fe_trace_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 {
     if (g_dbg.trace_enabled && method == SE2FE_IDLE_VOICE)
@@ -246,14 +262,18 @@ static inline void fe_trace_method(MCPXAPUState *d, uint32_t method, uint32_t ar
          (method >= NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET && method < NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET + 512))) ||
         (g_dbg.trace_enabled &&
          (method == NV1BA0_PIO_VOICE_LOCK || method == NV1BA0_PIO_VOICE_ON)))
-        fprintf(stderr, "  [APUSSL] tid=%lu method=%03X arg=%08X voice=%u write_base=%u table=%08X\n",
-                (unsigned long)GetCurrentThreadId(),
-                method, argument, d->regs[NV_PAPU_FECV], d->vp.ssl_base_page,
-                d->regs[NV_PAPU_VPSSLADDR]);
+        fe_trace_voice(d, method, argument);
 }
 
 static inline void fe_publish_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 {
+    /* Until NINE's ISR resumes the front end, the two decode registers
+     * belong to the idle trap. Keep the VP's own idle-list selection
+     * intact. Guest commands still update the selected voice and RAM. */
+    if (method != SE2FE_IDLE_VOICE &&
+        (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) ==
+            NV_PAPU_FECTL_FEMETHMODE_TRAPPED)
+        return;
     d->regs[NV_PAPU_FEDECMETH] = method;
     d->regs[NV_PAPU_FEDECPARAM] = argument;
 }
@@ -263,7 +283,13 @@ static inline void fe_select_voice(MCPXAPUState *d, uint32_t argument)
     d->regs[NV_PAPU_FECV] = argument;
 }
 
-static inline void fe_set_voice_lock(MCPXAPUState *d, uint32_t argument)
+static
+#ifdef _MSC_VER
+__forceinline
+#else
+inline
+#endif
+void fe_set_voice_lock(MCPXAPUState *d, uint32_t argument)
 {
     voice_lock(d, (uint16_t)d->regs[NV_PAPU_FECV], argument & 1);
 }
@@ -667,22 +693,25 @@ void mcpx_apu_submit_vp_sequence(MCPXAPUState *d, const uint32_t writes[][2], un
 }
 
 #ifdef _WIN32
-static inline void fe_record_voice_register(MCPXAPUState *d, uint32_t method,
+static __forceinline void fe_record_voice_register(MCPXAPUState *d, uint32_t method,
                                             hwaddr offset, uint32_t argument)
 {
     fe_publish_method(d, method, argument);
     voice_write_register(d, offset, argument);
 }
 
-static inline void fe_begin_generated_volume(MCPXAPUState *d, const uint32_t *values)
+static __forceinline void fe_set_generated_voice_lock(MCPXAPUState *d, bool locked)
 {
-    const uint32_t voice = values[0];
+    fe_trace_method(d, NV1BA0_PIO_VOICE_LOCK, locked);
+    fe_publish_method(d, NV1BA0_PIO_VOICE_LOCK, locked);
+    fe_set_voice_lock(d, locked);
+}
+
+static __forceinline void fe_begin_generated_volume(MCPXAPUState *d, uint32_t voice)
+{
     fe_publish_method(d, NV1BA0_PIO_SET_CURRENT_VOICE, voice);
     fe_select_voice(d, voice);
-    const uint32_t lock = values[1];
-    fe_trace_method(d, NV1BA0_PIO_VOICE_LOCK, lock);
-    fe_publish_method(d, NV1BA0_PIO_VOICE_LOCK, lock);
-    fe_set_voice_lock(d, lock);
+    fe_set_generated_voice_lock(d, true);
 }
 
 _Static_assert(NV_PAVS_VOICE_TAR_VOLB == NV_PAVS_VOICE_TAR_VOLA + sizeof(uint32_t) &&
@@ -716,7 +745,7 @@ __declspec(noinline) static void fe_invalid_volume_span(
     (void)mcpx_apu_phys(first + offset, sizeof(uint32_t));
 }
 
-static inline void fe_commit_generated_volume(MCPXAPUState *d, const uint32_t *values)
+static __forceinline void fe_commit_generated_volume(MCPXAPUState *d, const uint32_t *values)
 {
     /* Under d->lock the selected voice and its physical RAM binding stay fixed. */
     const hwaddr first = voice_register_address(d, (uint16_t)d->regs[NV_PAPU_FECV],
@@ -727,13 +756,10 @@ static inline void fe_commit_generated_volume(MCPXAPUState *d, const uint32_t *v
         return;
     }
     fe_write_volume_prefix(d, ram + first, values, 3);
-    const uint32_t unlock = values[3];
-    fe_trace_method(d, NV1BA0_PIO_VOICE_LOCK, unlock);
-    fe_publish_method(d, NV1BA0_PIO_VOICE_LOCK, unlock);
-    fe_set_voice_lock(d, unlock);
+    fe_set_generated_voice_lock(d, false);
 }
 
-void mcpx_apu_submit_generated_volume_values(MCPXAPUState *d, const uint32_t *values, unsigned count)
+static __forceinline void submit_volume(MCPXAPUState *d, const uint32_t *values, unsigned count)
 {
     if (!count) return;
     if (!d) {
@@ -745,16 +771,16 @@ void mcpx_apu_submit_generated_volume_values(MCPXAPUState *d, const uint32_t *va
     qemu_mutex_lock(&d->lock);
     switch (count) {
     case 3:
-        fe_begin_generated_volume(d, values);
-        fe_record_voice_register(d, NV1BA0_PIO_SET_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN, values[2]);
+        fe_begin_generated_volume(d, values[0]);
+        fe_record_voice_register(d, NV1BA0_PIO_SET_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN, values[1]);
         break;
     case 5:
         fe_record_voice_register(d, NV1BA0_PIO_SET_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT, values[0]);
         fe_commit_generated_volume(d, values + 1);
         break;
     case 6:
-        fe_begin_generated_volume(d, values);
-        fe_commit_generated_volume(d, values + 2);
+        fe_begin_generated_volume(d, values[0]);
+        fe_commit_generated_volume(d, values + 1);
         break;
     default: {
         const uint32_t write[2] = {0x20000u, values[0]};
@@ -763,6 +789,21 @@ void mcpx_apu_submit_generated_volume_values(MCPXAPUState *d, const uint32_t *va
     }
     qemu_mutex_unlock(&d->lock);
 }
+void mcpx_apu_submit_generated_volume_routing(MCPXAPUState *device, const uint32_t *values)
+{
+    submit_volume(device, values, 3);
+}
+
+void mcpx_apu_submit_generated_volume_format(MCPXAPUState *device, const uint32_t *values)
+{
+    submit_volume(device, values, 5);
+}
+
+void mcpx_apu_submit_generated_volume_select(MCPXAPUState *device, const uint32_t *values)
+{
+    submit_volume(device, values, 6);
+}
+
 #endif
 
 void mcpx_apu_mmio_write_vp_sequence(MCPXAPUState *d, const uint32_t writes[][2], unsigned count)
@@ -1484,6 +1525,9 @@ static void voice_process(MCPXAPUState *d,
  * Simplified single-threaded version (no worker threads initially)
  * ============================================================ */
 
+_Static_assert(NV_PAVS_VOICE_TAR_PITCH_LINK >= NV_PAVS_VOICE_PAR_STATE,
+               "The link word must cover the bounds check for the preceding state word");
+
 void mcpx_apu_vp_frame(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
@@ -1504,11 +1548,15 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             }
 
             uint16_t v = (uint16_t)d->regs[current];
-            d->regs[next] = VOICE_GET_FIXED_MASK(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+            const hwaddr link_addr = voice_register_address(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK);
+            const uint8_t *link = mcpx_apu_phys(link_addr, sizeof(uint32_t));
+            d->regs[next] = GET_MASK(*(const uint32_t *)link,
+                                    NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
 
-            if (!VOICE_GET_FIXED_MASK(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
+            /* The validated link word lies after the state word in this descriptor. */
+            const uint32_t *state = (const uint32_t *)(link -
+                (NV_PAVS_VOICE_TAR_PITCH_LINK - NV_PAVS_VOICE_PAR_STATE));
+            if (!GET_MASK(*state, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
                 fe_methods(d, SE2FE_IDLE_VOICE, v, NULL, 0);
             } else {
                 /* The original dispatcher waits for VOICE_LOCK before

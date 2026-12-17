@@ -31,6 +31,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 /**
  * Spread bits of v into even bit positions.
@@ -399,15 +402,27 @@ int d3d8_dxt_decode_block_rect(const uint8_t *block, uint32_t fmt,
     c[0] = color_alpha | d3d8_dxt_rgb565(c0);
     c[1] = color_alpha | d3d8_dxt_rgb565(c1);
     /* Only DXT1 uses the three-colour, transparent-selector mode. */
-    c[2] = color_alpha;
     if (c0 > c1 || block_bytes == 16) {
-        c[3] = color_alpha;
+#if defined(_M_X64) || defined(__x86_64__)
+        /* Widen the two BGRA colors and compute both 2:1 blends in parallel.
+         * 21846 / 65536 gives exact floor(v / 3) for 0 <= v <= 765. */
+        const __m128i endpoints = _mm_unpacklo_epi8(
+            _mm_setr_epi32((int)c[0], (int)c[1], 0, 0), _mm_setzero_si128());
+        const __m128i swapped = _mm_shuffle_epi32(endpoints, _MM_SHUFFLE(1, 0, 3, 2));
+        const __m128i sum = _mm_add_epi16(_mm_add_epi16(endpoints, endpoints), swapped);
+        const __m128i thirds = _mm_mulhi_epu16(sum, _mm_set1_epi16(21846));
+        const __m128i colors = _mm_packus_epi16(thirds, thirds);
+        c[2] = (uint32_t)_mm_cvtsi128_si32(colors);
+        c[3] = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(colors, 4));
+#else
+        c[2] = c[3] = color_alpha;
         for (i = 0; i < 3; i++) {
             uint32_t sh = i * 8, m0 = (c[0] >> sh) & 0xFFu, m1 = (c[1] >> sh) & 0xFFu;
             /* 683 / 2048 gives exact floor(v / 3) for 0 <= v <= 765. */
             c[2] |= (((2 * m0 + m1) * 683u) >> 11) << sh;
             c[3] |= (((m0 + 2 * m1) * 683u) >> 11) << sh;
         }
+#endif
     } else {
         /* Average each byte independently, dropping each lane's low bit
          * before shifting so it cannot carry into the adjacent colour. */

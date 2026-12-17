@@ -25,12 +25,13 @@ typedef struct GridCrtFaultScope {
     int cf, nested;
 } GridCrtFaultScope;
 
-static void grid_crt_commit_tail(GridCrtFaultScope *scope,const GridFrame *owner){
-    if(owner->crt_tail_kind && !scope->tail_committed){
-        uint32_t value=owner->crt_tail_fa;
+/* The bypass tail ends in CMP. The ordinary tail either found equality
+ * or completed AND, both of which clear CF. A retry keeps any edits. */
+static void grid_crt_commit_tail(GridCrtFaultScope *scope, uint32_t value, int bypass){
+    if(!scope->tail_committed){
         scope->tail_values[1]=value;scope->tail_values[2]=0x27fu;
         scope->tail_values[3]=(uint32_t)(int32_t)(int16_t)value;scope->tail_values[4]=0x27fu;
-        scope->tail_values[5]=owner->crt_tail_kind==1 && owner->crt_tail_word<0x27fu;
+        scope->tail_values[5]=bypass && value<0x27fu;
         scope->tail_committed=1;
     }
 }
@@ -73,7 +74,7 @@ static int grid_crt_fault_begin_local(CONTEXT *c, GridCrtFaultScope *scope,int r
     f->di = (uint32_t)c->Rdi; f->bp = (uint32_t)c->Rbp;
     f->flags = (g_eflags & ~0x8D5u) | (c->EFlags & 0x8D5u);
     f->pc = pc; f->crt_return = (uint32_t)c->R11;
-    f->crt_entry_flags = (uint32_t)c->R13;
+    f->crt_entry_flags = (uint32_t)c->R13 & 1u;
     RecompFpuState canonical, live;
     smt9_grid_materialize_entry_fp();
     recomp_fp_capture(&canonical);
@@ -141,7 +142,10 @@ static int grid_crt_fault_begin_local(CONTEXT *c, GridCrtFaultScope *scope,int r
         if(recomp_cont_enter(&scope->tail,alternate?0x23E48Eu:0x23E49Bu,scope->tail_locals,6))recomp_cont_invalid();
         scope->tail_entered=1;
     }
-    if(tail)grid_crt_commit_tail(scope,owner);
+    /* At either first load the old word is not available yet. Later
+     * fault sites still have the completed operand in R9D. */
+    if(tail && pc!=0x23E48Eu && pc!=0x23E49Bu)
+        grid_crt_commit_tail(scope,(uint16_t)c->R9,owner->crt_policy!=0);
     recomp_fp_capture(&scope->baseline);
     return 1;
 }
@@ -244,7 +248,7 @@ int grid_crt_resume_identity(GridFrame *owner,GridLocals *locals,RecompContFrame
     uint32_t return_pc=owner->crt_return;
     uint32_t ip=owner->crt_last_fp_pc;
     grid_publish_cpu(owner,ip,0x1feu,ip==0x23ACA5u?0x34611eu:owner->sp+8u);
-    if(identity->tail_entered){grid_crt_commit_tail(identity,owner);assert(phase==3);grid_crt_generated_resume_tail(&identity->tail);recomp_cont_leave(&identity->ac59);}
+    if(identity->tail_entered){assert(phase==3);grid_crt_commit_tail(identity,owner->crt_tail_fa,0);grid_crt_generated_resume_tail(&identity->tail);recomp_cont_leave(&identity->ac59);}
     else grid_crt_generated_resume_ac59(phase,owner->crt_ac60_word,&identity->ac59);
     assert(recomp_cont_current()==&identity->ac50);
     grid_crt_identity_release(owner);
