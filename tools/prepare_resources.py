@@ -6,7 +6,7 @@ import hashlib
 import json
 import shutil
 import sys
-from common import ROOT, digest
+from common import ROOT, digest, write_if_changed
 
 sys.path.insert(0, str(ROOT/'writers'))
 import write_script_binaries as writer
@@ -53,7 +53,7 @@ def scripts(retail, chinese, only=None):
             binary, applied = writer.apply_json_to_script_v2(source, data, char_map, is_scriptf=is_female)
             target = chinese/'Media'/directory/name
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(binary)
+            write_if_changed(target, binary)
             records.append({'path':target.relative_to(chinese).as_posix(), 'records':applied, 'sha256':digest(target)})
             print(f'Built {directory}/{name}: {applied} translations', flush=True)
     return records

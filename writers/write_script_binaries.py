@@ -22,6 +22,7 @@ from mgp_vm import (
     load_mgs_from_bytes,
     opcode_length,
     STOP_OPCODES,
+    TEXT_FAMILY_NAMES,
 )
 
 
@@ -1774,7 +1775,7 @@ def _plan_layout_rewrite_slices(
             except ValueError as exc:
                 fail(file_name, "marker_raw 非法", offset=payload.get("offset"))
                 raise exc
-            marker_raw = reading_wait_marker(original_page)
+            marker_raw = reading_wait_marker(original_page, parts)
             marker_start = int(marker_offset) - int(scene_abs_start)
             marker_end = marker_start + int(marker_length)
             if len(marker_raw) != int(marker_length):
@@ -2674,11 +2675,14 @@ def _rewrite_scene_code(
     return bytes(new_code), relocated_labels
 
 
-def reading_wait_marker(page):
-    """Keep the approved ten-second interval for native dialogue page waits."""
+def reading_wait_marker(page, parts):
+    """Apply the reading interval to dialogue while preserving location transitions."""
     raw = bytes.fromhex(str(page.get("marker_raw") or ""))
     if (page.get("stop_opcode") == 4 and page.get("stop_kind") == "timed_wait"
             and len(raw) == 5 and raw[0] == 0x04):
+        last_part = parts[page["part_start"] + page["part_count"] - 1]
+        if TEXT_FAMILY_NAMES.get(_part_opcode_raw(last_part)[0]) == "ui_text":
+            return raw
         return b"\x04\x00\x00\x80\xbf"
     return raw
 
@@ -2887,7 +2891,7 @@ def _plan_paragraph_rewrite(
         terminal = decode_opcode_event(scene, marker_start)
         if terminal is None or terminal.raw != marker_raw:
             fail(file_name, "段落终止指令与原VM不一致", offset=scene_abs_start + marker_start)
-        marker_raw = reading_wait_marker(last_page)
+        marker_raw = reading_wait_marker(last_page, parts)
     control_lines = payload.get("native_jp_lines")
     if control_lines is not None:
         if not isinstance(control_lines, list) or len(control_lines) != len(parts):
@@ -3135,7 +3139,7 @@ def _rewrite_single_scene_nested_v2(
     for payload in entries:
         for page in payload.get("pages", []):
             raw = bytes.fromhex(str(page.get("marker_raw") or ""))
-            normalized = reading_wait_marker(page)
+            normalized = reading_wait_marker(page, payload["parts"])
             if normalized == raw:
                 continue
             position = int(page["marker_offset"]) - scene_abs_start

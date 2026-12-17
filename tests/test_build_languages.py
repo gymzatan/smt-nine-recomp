@@ -60,9 +60,18 @@ def test_build_language_dependencies_and_resume(tmp_path,monkeypatch,chinese,dir
         calls.append('retail');write('data/japanese/default.xbe')
     def fonts():
         assert chinese;calls.append('fonts');write('data/chinese/Media/SysFont/font.xpr')
-    def scripts(*args):
+    def scripts(*args,only=None):
         assert chinese
-        for directory in ('Script','Scriptf'):write('data/chinese/Media/'+directory+'/script.mgp')
+        if only is not None:
+            assert only=={'RL.mgp'}
+            calls.append('real-world-scripts')
+        for directory in ('Script','Scriptf'):
+            media='data/chinese/Media/'+directory+'/'
+            if only is None:
+                write(media+'script.mgp')
+                write(media+'RL.mgp')
+            else:
+                (tmp_path/media/'RL.mgp').write_bytes(b'corrected timed transitions')
     def images(with_chinese):
         assert with_chinese==chinese;calls.append('images')
         write('runtime/native_game_jp.xbe')
@@ -164,7 +173,16 @@ def test_build_language_dependencies_and_resume(tmp_path,monkeypatch,chinese,dir
     assert calls.count('images')==(2 if chinese else 1)
     assert calls.count('generation')==3
     assert not {'ffmpeg','ffprobe'} & set(calls[previous_calls:])
-    assert all(p.read_bytes()==content for p,content in protected.items())
+    assert calls.count('real-world-scripts')==int(chinese)
+    for path,content in protected.items():
+        if path.name=='RL.mgp' and path.is_relative_to(tmp_path/'data/chinese'):
+            assert path.read_bytes()==b'corrected timed transitions'
+        else:
+            assert path.read_bytes()==content
+    if chinese:
+        recorded=json.loads(progress_path.read_text())['completed']['scripts']
+        assert len(recorded)==4
+        assert all(build.digest(tmp_path/p)==sha for p,sha in recorded.items())
     assert json.loads((tmp_path/'build/completion.json').read_text())['with_chinese']==chinese
     final=json.loads((tmp_path/'build/completion.json').read_text())
     assert all(final[key]==value for key,value in source_record.items())

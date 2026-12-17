@@ -57,7 +57,7 @@ def build(iso, jobs, resume=False, with_chinese=False, update=False, *, english_
     cmake,ninja,environment = visual_studio()
     def phase(name,action,outputs):
         completed=progress['completed'].get(name)
-        if update and completed is None and name not in ('generation','gpu_dependencies','dsp') and not (name=='images' and action is not None):
+        if update and completed is None and name not in ('generation','gpu_dependencies','dsp') and not (name in ('images','scripts') and action is not None):
             raise ValueError('Missing installed resource receipt for '+name+'; finish the original build first')
         if completed is not None:
             for path,expected in completed.items():
@@ -76,6 +76,13 @@ def build(iso, jobs, resume=False, with_chinese=False, update=False, *, english_
         resources=['base_resources','native_fonts','native_atlases','scripts','rts','staff','subtitles'] if with_chinese else []
         for name in resources+['images','title']:
             phase(name,None,[])
+        if with_chinese:
+            # The installed scripts have passed the receipt check above. Only
+            # the two real-world scripts need to be written again.
+            from prepare_resources import scripts
+            installed=progress['completed'].pop('scripts')
+            phase('scripts',lambda:scripts(japanese,chinese,only={'RL.mgp'}),
+                  [ROOT/path for path in installed])
     if with_chinese and not update:
         phase('base_resources',lambda:shutil.copytree(japanese,chinese,dirs_exist_ok=True),[])
         from prepare_fonts import prepare as fonts

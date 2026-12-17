@@ -5,7 +5,7 @@ import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
-from prepare_resources import hydrate
+from prepare_resources import hydrate, writer
 from audit_source import source_files
 
 
@@ -19,6 +19,17 @@ def test_serialized_reference_reads_only_its_original_source():
     assert 'raw_hex' not in payload['parts'][0]
     with pytest.raises(ValueError,match='identity'):
         hydrate(payload,original[:-1]+b'X')
+
+
+@pytest.mark.parametrize('body', ['020100', '550100', '720100'])
+def test_location_and_dialogue_with_the_same_timed_marker(body):
+    # A location banner can precede a terminal transition without any dialogue.
+    parts = [{'bytecode_raw': '2f0000'}, {'bytecode_raw': body}]
+    transition = bytes.fromhex('040000803f')
+    page = {'part_start': 0, 'part_count': 1, 'stop_opcode': 4,
+            'stop_kind': 'timed_wait', 'marker_raw': transition.hex()}
+    assert writer.reading_wait_marker(page, parts) == transition
+    assert writer.reading_wait_marker({**page, 'part_start': 1}, parts) == bytes.fromhex('04000080bf')
 
 
 def test_source_selection_excludes_local_builds_and_rejects_game_files(tmp_path):
