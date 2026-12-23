@@ -25,9 +25,9 @@ Config 提供 Auto、Vulkan、OpenGL、D3D12 和 D3D11。Auto 在初始化失败
 
 ### 更新
 
-- **已编译的游玩目录：** 关闭游戏和 Config，双击 **Updater.exe**，点击**立即更新**。旧目录若没有更新器，从[发行页](https://github.com/gymzatan/smt-nine-recomp/releases/latest)下载 `Updater.exe`，放在 `smt9_recomp.exe` 旁边即可。自动匹配日文／日中安装，保留游戏数据、设置和存档；也可继续手动使用更新 ZIP 和 `Apply-Update.cmd`。
+- **更新游戏程序（含已导入的英文版）**。先在游戏内普通存档，关闭游戏和 Config。将 [Updater.exe](https://github.com/gymzatan/smt-nine-recomp/releases/latest/download/Updater.exe) 放到游戏根目录的 `smt9_recomp.exe` 旁。如果原更新器只提示日文／中文，替换一次即可。打开后点击**立即更新**。已导入英文 RC3 的目录会显示**游戏本体和英文 RC3**。无需重新编译或导入 ISO。
 - **中文地点和来电计时**　源码更新会重新生成男女主的现实世界脚本。已编译的中文游玩目录请另从[发行页](https://github.com/gymzatan/smt-nine-recomp/releases/latest)下载 `NINE-Chinese-Timing.zip`，解压到游戏根目录后运行 `Apply-Chinese-Timing.cmd`。该修正保留原版来电演出间隔，独立于程序更新器。
-- **源码目录（含已导入英文）：** 运行 `git pull`，再用原构建环境执行 `.\update.cmd`，不需要 ISO。
+- **更新源码或重新编译其他译本**。在原构建环境运行 `git pull`，再执行 `.\update.cmd`。
 
 保留原始游戏数据、设置和普通存档。各语言共用 **`save/UDATA`** 中的普通存档；备份整个 **`save`** 文件夹即可，也可用 **Config → 存档文件夹** 打开。首次使用自动复制旧存档并保留原件。已安装中文的目录同时更新中文运行文本；未安装中文的目录不下载中文资源。[详细更新说明](docs/BUILDING.md#compiled-program-updates)。
 
@@ -58,7 +58,7 @@ Config 在刷新率旁提供“**垂直同步（VSync）**”开关，默认关�
 
 Config 提供“**图形处理：多线程（默认）／单线程**”。多线程让有序图形命令处理与游戏执行并行；单线程在游戏线程中处理相同命令，方便对照和排查问题，不限制整个程序的 CPU 核心数。保存后重新启动游戏生效。
 
-Config 的界面语言与游戏语言独立。**English** 默认采用 randomprojectsfactory 的 RC3 译本。在已经完成本地构建的源码目录打开 Config，选择「导入或更新语言…」，保留语言标识 **English**。导入会使用原构建环境编译英文版程序。可选上游 .xdelta 补丁，再选与补丁匹配的原版日文 XISO，此方式需要把 xdelta3 加到 PATH。也可直接选择符合上游校验值的 RC3 ISO。导入成功后 Config 会选中 English，保存即可在下次启动时使用。更新原有英文版时沿用 **English**，对原版日文 XISO 应用新补丁，普通存档可以继续使用。导入其他译本时请使用独立标识。[英文补丁和校验值](https://github.com/randomprojectsfactory/shin-megami-tensei-nine-english/releases/tag/v1.0.0-rc.3)
+Config 的界面语言与游戏语言独立。**English** 默认采用 randomprojectsfactory 的 RC3 译本。在已经完成本地构建的源码目录打开 Config，选择「导入或更新语言…」，保留语言标识 **English**。导入会使用原构建环境编译英文版程序。可选上游 .xdelta 补丁，再选与补丁匹配的原版日文 XISO，此方式需要把 xdelta3 加到 PATH。也可直接选择符合上游校验值的 RC3 ISO。导入成功后 Config 会选中 English，保存即可在下次启动时使用。程序修复可直接用 **Updater.exe** 安装。更换译本时才需要重新导入。导入其他译本时请使用独立标识。[英文补丁和校验值](https://github.com/randomprojectsfactory/shin-megami-tensei-nine-english/releases/tag/v1.0.0-rc.3)
 
 如果 Config 提示日版程序和本地构建记录不一致，关闭游戏和 Config，在同一目录运行 `Repair-English-Import.cmd`。工具仅在 `runtime/native_game_jp.xbe` 缺失或发生变化时，才用通过校验的日版数据重新生成它。替换前会在 `runtime` 下备份旧文件。重新导入后若仍失败，请提供 `runtime/English-check.log` 和 `runtime/languages/English.import.log`，无需上传游戏文件或镜像。
 

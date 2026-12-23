@@ -1,4 +1,5 @@
-param([string]$Target = $PSScriptRoot, [switch]$CheckOnly, [switch]$FunctionsOnly, [string]$Bundle = $PSScriptRoot)
+param([string]$Target = $PSScriptRoot, [switch]$CheckOnly, [switch]$FunctionsOnly, [string]$Bundle = $PSScriptRoot,
+      [string]$EnglishBundle)
 $ErrorActionPreference = 'Stop'
 
 function Get-SHA256([string]$Path) {
@@ -18,6 +19,49 @@ function Resolve-SafeFile([string]$Root, [string]$Relative) {
         $parent = [IO.Path]::GetDirectoryName($parent)
     }
     return $absolute
+}
+
+function Get-ProfileValue([string]$File, [string]$Section, [string]$Key, [string]$Initial, [int]$Capacity) {
+    if (-not ('NineUpdater.Profile' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System.Text;
+namespace NineUpdater {
+    public static class Profile {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint GetPrivateProfileString(string section, string key, string initial,
+            StringBuilder value, uint size, string path);
+    }
+}
+'@
+    }
+    $value = New-Object Text.StringBuilder $Capacity
+    $length = [NineUpdater.Profile]::GetPrivateProfileString($Section, $Key, $Initial, $value, $Capacity, $File)
+    if ($length -ge $Capacity-1) { throw "Invalid profile value for $Section.$Key" }
+    return $value.ToString()
+}
+
+function Get-InstalledEnglish([string]$Root) {
+    if (Test-Path -LiteralPath (Resolve-SafeFile $Root 'runtime/languages/English.lock')) {
+        throw 'Finish the English import and check again.'
+    }
+    $ini = Resolve-SafeFile $Root 'runtime/languages/English.ini'
+    if (-not (Test-Path -LiteralPath $ini -PathType Leaf)) { return '' }
+    $package = Get-ProfileValue $ini 'Language' 'Package' '' 100
+    if ($package -cnotmatch '^English-[a-f0-9]{8}$' -or
+        (Get-ProfileValue $ini 'Language' 'State' '' 16) -cne 'Ready' -or
+        (Get-ProfileValue $ini 'Language' 'DefaultEnglish' '' 16) -cne '1') {
+        throw 'The English package is not a completed RC3 import. Check it in Config.'
+    }
+    return $package
+}
+
+function New-ProgramCopy([string]$SourceRoot, [string]$TargetRoot, $Entry) {
+    $name = [string]$Entry.path
+    $source = Resolve-SafeFile $SourceRoot ('payload/' + $name)
+    $installed = Resolve-SafeFile $TargetRoot $name
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Get-SHA256 $source) -ne $Entry.sha256) { throw "Update payload is missing or damaged: $name" }
+    return [pscustomobject]@{Source=$source; Destination=$installed; Hash=$Entry.sha256}
 }
 
 if ($FunctionsOnly) { return }
@@ -44,12 +88,36 @@ foreach ($entry in $manifest.files) {
     if ($name -notmatch '^(smt9_recomp\.exe|Config\.exe|Updater\.exe|LICENSE|THIRD_PARTY\.md|CONTROLS\.zh-CN\.md|backends/[^/]+/[^/]+\.dll|backends/opengl/WINED3D_COPYING\.LIB|backends/vulkan/DXC_LICENSE_(LLVM|MS)|LICENSES/[^/]+|runtime/(native_game(_jp)?\.xbe|title_layers\.bin|fonts/font[234]\.bin))$') { throw "Not a program update file: $name" }
     if ($seen.ContainsKey($name)) { throw "Repeated update path: $name" }
     $seen[$name] = $true
-    $source = Resolve-SafeFile $bundle ('payload/' + $name)
-    $installed = Resolve-SafeFile $destination $name
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Get-SHA256 $source) -ne $entry.sha256) { throw "Update payload is missing or damaged: $name" }
-    $copies += [pscustomobject]@{Source=$source; Destination=$installed; Hash=$entry.sha256}
+    $copies += New-ProgramCopy $bundle $destination $entry
 }
 if (-not $seen.ContainsKey('smt9_recomp.exe') -or -not $seen.ContainsKey('Config.exe')) { throw 'The update is missing its programs.' }
+if ($EnglishBundle) {
+    # Resolve the registered package on this computer. Never accept a destination from the download.
+    $package = Get-InstalledEnglish $destination
+    if (-not $package) { throw 'The installed English package is missing.' }
+    $englishRoot = Resolve-SafeFile $destination ('runtime/languages/packages/' + $package)
+    $english = Get-Content -LiteralPath (Resolve-SafeFile $EnglishBundle 'UPDATE_MANIFEST.json') -Raw | ConvertFrom-Json
+    if ($english.format -cne 'smt-nine-program-update' -or $english.language_resources -cne 'English' -or
+        $english.source_commit -cnotmatch '^[0-9a-f]{40}$' -or $english.source_commit -cne $manifest.source_commit -or
+        @($english.required_files).Count -ne 1 -or $english.required_files[0].path -cne 'native_game.xbe' -or
+        @($english.files).Count -ne 1 -or $english.files[0].path -cne 'bin/smt9_recomp.exe') {
+        throw 'The English program update does not match the base release.'
+    }
+    $image = Resolve-SafeFile $englishRoot 'native_game.xbe'
+    if (-not (Test-Path -LiteralPath $image -PathType Leaf) -or (Get-SHA256 $image) -ne $english.required_files[0].sha256) {
+        throw 'The installed English game image does not match this release. Check your RC3 import in Config.'
+    }
+    $program = New-ProgramCopy $EnglishBundle $englishRoot $english.files[0]
+    if (-not (Test-Path -LiteralPath $program.Destination -PathType Leaf)) { throw 'The installed English program is missing.' }
+    # The graphics loader resolves backend libraries relative to each executable.
+    $englishBin = Resolve-SafeFile $englishRoot 'bin'
+    foreach ($entry in $manifest.files) {
+        if ($entry.path -cmatch '^backends/(opengl|vulkan)/[^/]+\.dll$') {
+            $copies += New-ProgramCopy $bundle $englishBin $entry
+        }
+    }
+    $copies += $program
+}
 $pending = @($copies | Where-Object { -not (Test-Path -LiteralPath $_.Destination -PathType Leaf) -or (Get-SHA256 $_.Destination) -ne $_.Hash })
 if ($CheckOnly) {
     [pscustomobject]@{ChangedFiles=$pending.Count; PayloadFiles=$copies.Count; SourceCommit=$manifest.source_commit}
