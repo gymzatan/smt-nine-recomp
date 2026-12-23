@@ -420,6 +420,8 @@ struct MCPXAPUState {
  * Forward declarations for APU sub-module functions
  * ============================================================ */
 
+void mcpx_apu_read_voice_buffer(MCPXAPUState *d, uint32_t addr, void *dst, size_t len);
+
 /* VP functions */
 void mcpx_apu_vp_init(MCPXAPUState *d);
 void mcpx_apu_vp_finalize(MCPXAPUState *d);

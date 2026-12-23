@@ -104,6 +104,12 @@ static void scatter_gather_rw(MCPXAPUState *d, hwaddr sge_base,
     }
 }
 
+void mcpx_apu_read_voice_buffer(MCPXAPUState *d, uint32_t addr, void *dst, size_t len)
+{
+    /* Voice SGEs can refer to the same CPU-backed DMA pages as GP and EP. */
+    scatter_gather_rw(d, d->regs[NV_PAPU_VPSGEADDR], UINT32_MAX, dst, addr, len, false);
+}
+
 static void gp_scratch_rw(void *opaque, uint8_t *ptr, uint32_t addr, size_t len,
                           bool dir)
 {

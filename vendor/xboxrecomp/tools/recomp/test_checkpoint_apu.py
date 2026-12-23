@@ -218,6 +218,13 @@ static int attenuation_case(void) {
 
 static void sge_voice_boundaries(MCPXAPUState *d) {
     uint8_t *ram=d->ram_ptr;
+    uint32_t cpu=xbox_HeapAlloc(8192,4096);
+    assert(cpu);
+    uint32_t page0=(uint32_t)xbox_MmGetPhysicalAddress((void *)(uintptr_t)cpu);
+    uint32_t page1=(uint32_t)xbox_MmGetPhysicalAddress((void *)(uintptr_t)(cpu+4096));
+    uint8_t *alias=(uint8_t *)(xbox_GetMemoryOffset()+cpu);
+    assert(xbox_ResolvePhysicalBuffer(page0,4096)==alias);
+    assert(xbox_ResolvePhysicalBuffer(page1,4096)==alias+4096);
     for(unsigned adpcm=0;adpcm<2;adpcm++)for(unsigned channels=1;channels<=2;channels++)
     for(unsigned unaligned=0;unaligned<2;unaligned++)for(unsigned width=0;width<(adpcm?1:4);width++) {
         uint32_t *voice=seed_tone(d);
@@ -235,10 +242,14 @@ static void sge_voice_boundaries(MCPXAPUState *d) {
         voice_set_mask(d,64,NV_PAVS_VOICE_CUR_PSL_START,NV_PAVS_VOICE_CUR_PSL_START_BA,4090);
         voice_set_mask(d,64,NV_PAVS_VOICE_PAR_NEXT,NV_PAVS_VOICE_PAR_NEXT_EBO,adpcm?191:31);
         for(unsigned i=0;i<0x3000;i++){ram[0x20000+i]=(uint8_t)(i*73+19);ram[0x28000+i]=(uint8_t)(i*31+47);}
-        float observed[3][32][2];memset(observed,0x5a,sizeof observed);
-        for(unsigned call=0;call<3;call++) {
-            ((uint32_t*)(ram+0x3000))[0]=(call==1?0x28000:0x20000)+(unaligned?1:0);
-            ((uint32_t*)(ram+0x3000))[2]=(call==1?0x29000:0x21000)+(unaligned?3:0);
+        /* The last pass reads the first tone through real heap DMA mappings. */
+        memcpy(alias,ram+0x20000,8192);
+        float observed[4][32][2];memset(observed,0x5a,sizeof observed);
+        for(unsigned call=0;call<4;call++) {
+            unsigned tone=call==1?0x28000:0x20000;
+            d->physical_resolve=call==3?xbox_ResolvePhysicalBuffer:physical;
+            ((uint32_t*)(ram+0x3000))[0]=(call==3?page0:tone)+(unaligned?1:0);
+            ((uint32_t*)(ram+0x3000))[2]=(call==3?page1:tone+4096)+(unaligned?3:0);
             voice_set_mask(d,64,NV_PAVS_VOICE_PAR_OFFSET,NV_PAVS_VOICE_PAR_OFFSET_CBO,0);
             uint32_t start_voice[32];memcpy(start_voice,voice,sizeof start_voice);
             assert(voice_get_samples(d,64,observed[call],32)==32);
@@ -254,7 +265,9 @@ static void sge_voice_boundaries(MCPXAPUState *d) {
         }
         assert(memcmp(observed[0],observed[1],sizeof observed[0]));
         assert(!memcmp(observed[0],observed[2],sizeof observed[0]));
+        assert(!memcmp(observed[0],observed[3],sizeof observed[0]));
     }
+    d->physical_resolve=physical;
     puts("SGE voice boundaries: 20 cases passed");
 }
 

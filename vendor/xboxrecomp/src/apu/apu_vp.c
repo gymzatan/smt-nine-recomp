@@ -819,24 +819,6 @@ void mcpx_apu_mmio_write_vp_sequence(MCPXAPUState *d, const uint32_t writes[][2]
 }
 
 /* ============================================================
- * SGE data pointer resolution
- * ============================================================ */
-
-static hwaddr get_data_ptr(const MCPXAPUState *d, unsigned int max_sge, uint32_t addr,
-                           uint32_t *current_entry, uint32_t *current_base)
-{
-    unsigned int entry = addr / TARGET_PAGE_SIZE;
-    assert(entry <= max_sge);
-    if (entry != *current_entry) {
-        hwaddr sge_base = d->regs[NV_PAPU_VPSGEADDR];
-        *current_base =
-            ldl_le_phys(address_space_memory, sge_base + entry * 4 * 2);
-        *current_entry = entry;
-    }
-    return *current_base + addr % TARGET_PAGE_SIZE;
-}
-
-/* ============================================================
  * Envelope processing
  * ============================================================ */
 
@@ -1111,8 +1093,11 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         exit(5);
     }
 
-    uint32_t current_sge_entry = UINT32_MAX;
-    uint32_t current_sge_base = 0;
+    uint8_t pcm[NUM_SAMPLES_PER_FRAME * 2 * sizeof(uint32_t)];
+    const uint8_t *pcm_frame = pcm;
+    int pcm_end = 0;
+    static const unsigned sample_bytes[] = { 1, 2, 4, 4 };
+    size_t frame_bytes = (channels - 1) * container_size + sample_bytes[sample_size];
     int sample_count = 0;
     for (; (sample_count < num_samples_requested) && (cbo <= ebo);
          sample_count++, cbo++) {
@@ -1126,16 +1111,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                     memcpy(adpcm_block, mcpx_apu_phys(addr, block_size),
                            block_size);
                 } else {
-                    linear_addr += ba;
-                    for (unsigned int word_index = 0;
-                         word_index < (9 * samples_per_block); word_index++) {
-                        hwaddr addr = get_data_ptr(d,
-                                                   0xFFFFFFFF, linear_addr,
-                                                   &current_sge_entry, &current_sge_base);
-                        adpcm_block[word_index] =
-                            ldl_le_phys(address_space_memory, addr);
-                        linear_addr += 4;
-                    }
+                    mcpx_apu_read_voice_buffer(d, ba + linear_addr, adpcm_block, block_size);
                 }
                 adpcm_decode_block(adpcm_decoded, (uint8_t *)adpcm_block,
                                    block_size, channels);
@@ -1149,34 +1125,40 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                     adpcm_decoded[block_position * channels + 1]);
             }
         } else {
-            hwaddr addr;
             if (stream) {
-                addr = segment_offset + cbo * block_size;
-            } else {
-                uint32_t linear_addr = ba + cbo * (uint32_t)block_size;
-                addr = get_data_ptr(d, 0xFFFFFFFF,
-                                    linear_addr, &current_sge_entry,
-                                    &current_sge_base);
+                pcm_frame = mcpx_apu_phys(segment_offset + cbo * block_size, frame_bytes);
+            } else if (sample_count == pcm_end) {
+                /* Read interleaved frames together, without reading past EBO or
+                 * assuming that a padded sample stride equals the channel width. */
+                size_t count = num_samples_requested - sample_count;
+                size_t capacity = 1 + (sizeof(pcm) - frame_bytes) / block_size;
+                if (count > capacity) count = capacity;
+                if (count > ebo - cbo + 1) count = ebo - cbo + 1;
+                mcpx_apu_read_voice_buffer(d, ba + cbo * (uint32_t)block_size, pcm,
+                                           (count - 1) * block_size + frame_bytes);
+                pcm_frame = pcm;
+                pcm_end = sample_count + (int)count;
             }
 
             for (unsigned int channel = 0; channel < channels; channel++) {
+                const uint8_t *src = pcm_frame + channel * container_size;
                 uint32_t ival;
+                int16_t sval;
                 float fval;
                 switch (sample_size) {
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_U8:
-                    ival = ldub_phys(address_space_memory, addr);
-                    fval = uint8_to_float((uint8_t)(ival & 0xff));
+                    fval = uint8_to_float(*src);
                     break;
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16:
-                    ival = lduw_le_phys(address_space_memory, addr);
-                    fval = int16_to_float((int16_t)(ival & 0xffff));
+                    memcpy(&sval, src, sizeof(sval));
+                    fval = int16_to_float(sval);
                     break;
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24:
-                    ival = ldl_le_phys(address_space_memory, addr);
+                    memcpy(&ival, src, sizeof(ival));
                     fval = int24_to_float(ival);
                     break;
                 case NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S32:
-                    ival = ldl_le_phys(address_space_memory, addr);
+                    memcpy(&ival, src, sizeof(ival));
                     fval = int32_to_float(ival);
                     break;
                 default:
@@ -1184,8 +1166,8 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                     break;
                 }
                 samples[sample_count][channel] = fval;
-                addr += container_size;
             }
+            if (!stream && sample_count + 1 < pcm_end) pcm_frame += block_size;
         }
 
         if (!stereo) {
