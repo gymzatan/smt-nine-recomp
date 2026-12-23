@@ -63,6 +63,8 @@ Config also offers **Graphics processing: Multithreaded (default) / Single-threa
 
 The default **English** game translation is the RC3 patch by randomprojectsfactory. In a locally built source checkout, open Config, choose **Import / update language…** and keep the language ID **English**. The importer builds the translated Windows executable with the tools from the original build. Select the upstream .xdelta patch, then the matching Japanese XISO. This route requires xdelta3 on PATH. You can also select the verified RC3 ISO. Once the import succeeds, Config selects English for you. Click **Save** and restart the game. To update an existing English install and keep your ordinary saves, reuse **English** and apply the new patch to the original Japanese XISO. Use a separate ID for another translation. [English patch and checksums](https://github.com/randomprojectsfactory/shin-megami-tensei-nine-english/releases/tag/v1.0.0-rc.3)
 
+If Config reports that the installed Japanese file differs from the build, close the game and Config and run `Repair-English-Import.cmd` beside Config. It checks the local build record and only restores a missing or changed `runtime/native_game_jp.xbe` from verified Japanese data. It backs up a changed file under `runtime` before replacement. Retry the import. If it still fails, send `runtime/English-check.log` and `runtime/languages/English.import.log`. Keep disc images and game files private.
+
 To install English during the first build, put `xdelta3` on PATH and pass the downloaded patch alongside the matching Japanese XISO.
 
 ```bat

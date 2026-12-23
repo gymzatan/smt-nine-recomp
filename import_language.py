@@ -27,6 +27,9 @@ from tools.recomp import config
 from tools.recomp.translator import BatchTranslator
 from game_patches import _prepare_original_layout, prepare_battle_camera
 
+sys.path.insert(0, str(ROOT / 'tools'))
+from japanese_image import verify_japanese_image
+
 
 def digest(path):
     with path.open('rb') as stream:
@@ -167,9 +170,18 @@ def prepare_imported_code(image, original):
     parsed, retail = XBEParser(str(image)).parse(), XBEParser(str(original)).parse()
     original_count = len(retail.sections)
     original_sections = parsed.sections[:original_count]
-    layout = lambda sections: [(s.name, s.virtual_addr, s.raw_addr, s.raw_size) for s in sections]
-    if layout(original_sections) != layout(retail.sections):
-        raise ValueError('Imported executable section layout differs from the supported NINE build.')
+
+    def layout(section):
+        return (section.name, section.virtual_addr, section.raw_addr, section.raw_size)
+
+    for i, expected in enumerate(retail.sections):
+        actual = original_sections[i] if i < len(original_sections) else None
+        if actual is None or layout(actual) != layout(expected):
+            print(f'{image.name} SHA-256 {hashlib.sha256(source).hexdigest()}')
+            print(f'{original.name} SHA-256 {hashlib.sha256(baseline).hexdigest()}')
+            raise ValueError(f'Imported executable section {i+1} differs from the supported NINE build. '
+                             f'Expected {layout(expected)}, found {layout(actual) if actual is not None else "missing"} '
+                             '(name, virtual address, file offset, size).')
 
     # New sections carry translation tables and code reached from original
     # functions. The existing function addresses and file offsets must hold.
@@ -415,6 +427,7 @@ def run(args):
         args.name = args.id
     if not args.name or len(args.name)>79 or any(c in args.name for c in '\r\n[]"'):
         raise ValueError('Invalid language display name.')
+    verify_japanese_image(ROOT)
     if not args.english_patch:
         image_sha = digest(args.iso)
         if args.id == 'English' and image_sha != ENGLISH_RC3_IMAGE:

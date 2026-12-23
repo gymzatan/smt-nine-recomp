@@ -326,6 +326,79 @@ def test_recommended_english_patch_uses_only_the_verified_disc_and_patch(tmp_pat
     assert len(commands) == 1
 
 
+def write_japanese_record(root, importer):
+    image = root/'runtime/native_game_jp.xbe'
+    image.parent.mkdir(exist_ok=True)
+    image.write_bytes(b'Japanese reference')
+    record = root/'build/localization/images.json'
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({'japanese_sha256': importer.digest(image)}))
+    return image
+
+
+@pytest.mark.parametrize('state', ['valid', 'changed', 'missing', 'bad_source', 'wrong_build'])
+def test_import_reference_check_and_explicit_repair(tmp_path, monkeypatch, state):
+    monkeypatch.syspath_prepend(str(ROOT))
+    import import_language as importer
+    import game_patches
+    image = write_japanese_record(tmp_path, importer)
+    correct = image.read_bytes()
+    source = tmp_path/'data/japanese/default.xbe'
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b'original')
+    manifest = tmp_path/'config/retail.json'
+    manifest.parent.mkdir()
+    manifest.write_text(json.dumps({'files': [{'path': 'default.xbe', 'sha256': importer.digest(source)}]}))
+    if state == 'bad_source':
+        source.write_bytes(b'other disc')
+    if state == 'missing':
+        image.unlink()
+    elif state != 'valid':
+        image.write_bytes(b'wrong reference')
+    calls = []
+    def prepare(retail, target):
+        assert retail == source and target != image
+        calls.append(retail)
+        target.write_bytes(b'unrelated' if state == 'wrong_build' else correct)
+        return target
+    monkeypatch.setattr(game_patches, '_prepare_original_layout', prepare)
+    monkeypatch.setattr(importer, 'ROOT', tmp_path)
+    if state != 'valid':
+        args = SimpleNamespace(iso=tmp_path/'unused.iso', id='English', name=None, english_patch=True)
+        with pytest.raises(ValueError, match='Repair-English-Import'):
+            importer.run(args)
+        assert not calls and not (image.parent/'languages').exists()
+    if state in ('bad_source', 'wrong_build'):
+        with pytest.raises(ValueError, match='default.xbe|does not match build'):
+            importer.verify_japanese_image(tmp_path, repair=True)
+        assert image.read_bytes() == b'wrong reference'
+    else:
+        importer.verify_japanese_image(tmp_path, repair=True)
+        importer.verify_japanese_image(tmp_path)
+        assert image.read_bytes() == correct
+    assert len(calls) == (0 if state in ('valid', 'bad_source') else 1)
+    backups = [p.read_bytes() for p in image.parent.glob('*.bak')]
+    assert backups == ([b'wrong reference'] if state == 'changed' else [])
+
+
+@pytest.mark.parametrize('missing', [True, False])
+def test_import_reports_first_mismatched_original_section(tmp_path, monkeypatch, missing):
+    monkeypatch.syspath_prepend(str(ROOT))
+    import import_language as importer
+    original, image = tmp_path/'japanese.xbe', tmp_path/'english.xbe'
+    original.write_bytes(b'jp')
+    image.write_bytes(b'en')
+    first = SimpleNamespace(name='.text', virtual_addr=10, raw_addr=5, raw_size=1)
+    last = SimpleNamespace(name='image', virtual_addr=12, raw_addr=7, raw_size=3)
+    wrong = SimpleNamespace(**{**vars(last), 'raw_size': 4})
+    tables = {str(original): [first, last], str(image): [first] if missing else [first, wrong]}
+    monkeypatch.setattr(importer, 'XBEParser', lambda path: SimpleNamespace(
+        parse=lambda: SimpleNamespace(sections=tables[path])))
+    with pytest.raises(ValueError, match='section 2 differs') as error:
+        importer.prepare_imported_code(image, original)
+    assert ('found missing' if missing else "found ('image', 12, 7, 4)") in str(error.value)
+
+
 def test_default_english_iso_cannot_replace_an_install_with_another_translation(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location('nine_english_iso', ROOT/'import_language.py')
     importer = importlib.util.module_from_spec(spec)
@@ -335,6 +408,7 @@ def test_default_english_iso_cannot_replace_an_install_with_another_translation(
     languages.mkdir(parents=True)
     registration = languages/'English.ini'
     registration.write_bytes(b'previous installation')
+    write_japanese_record(tmp_path, importer)
     image = tmp_path/'translated.iso'
     image.write_bytes(b'other translation')
     args = SimpleNamespace(iso=image, id='english', name=None, english_patch=None)

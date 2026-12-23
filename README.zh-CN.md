@@ -60,6 +60,8 @@ Config 提供“**图形处理：多线程（默认）／单线程**”。多线
 
 Config 的界面语言与游戏语言独立。**English** 默认采用 randomprojectsfactory 的 RC3 译本。在已经完成本地构建的源码目录打开 Config，选择「导入或更新语言…」，保留语言标识 **English**。导入会使用原构建环境编译英文版程序。可选上游 .xdelta 补丁，再选与补丁匹配的原版日文 XISO，此方式需要把 xdelta3 加到 PATH。也可直接选择符合上游校验值的 RC3 ISO。导入成功后 Config 会选中 English，保存即可在下次启动时使用。更新原有英文版时沿用 **English**，对原版日文 XISO 应用新补丁，普通存档可以继续使用。导入其他译本时请使用独立标识。[英文补丁和校验值](https://github.com/randomprojectsfactory/shin-megami-tensei-nine-english/releases/tag/v1.0.0-rc.3)
 
+如果 Config 提示日版程序和本地构建记录不一致，关闭游戏和 Config，在同一目录运行 `Repair-English-Import.cmd`。工具仅在 `runtime/native_game_jp.xbe` 缺失或发生变化时，才用通过校验的日版数据重新生成它。替换前会在 `runtime` 下备份旧文件。重新导入后若仍失败，请提供 `runtime/English-check.log` 和 `runtime/languages/English.import.log`，无需上传游戏文件或镜像。
+
 首次构建时也可直接安装英文。将 `xdelta3` 加到 PATH，并提供上游补丁和与它匹配的原版日文 XISO。
 
 ```bat
