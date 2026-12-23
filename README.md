@@ -27,7 +27,7 @@ Config offers Auto, Vulkan, OpenGL, D3D12 and D3D11. Auto tries **Vulkan → Ope
 
 ### Update
 
-- **Update the game, including imported English.** Save in game, then close the game and Config. Place [Updater.exe](https://github.com/gymzatan/smt-nine-recomp/releases/latest/download/Updater.exe) beside the top-level `smt9_recomp.exe`. If your updater only mentions Japanese and Chinese, replace it once. Open it and choose **Update now**. With English RC3 installed, the window should show **Base game + English RC3**. No rebuild or ISO is needed.
+- **Update the game, including imported English.** Save in game, then close the game and Config. Open **Updater.exe** in the game folder and choose **Update now**. The same step upgrades Updater.exe when needed. If you have English RC3 and the old window only lists Japanese and Chinese, let it finish, close it, then reopen **Updater.exe** and choose **Update now** for **Base game + English RC3**. Only download [Updater.exe](https://github.com/gymzatan/smt-nine-recomp/releases/latest/download/Updater.exe) separately if it is missing, then place it beside the top-level `smt9_recomp.exe`. No rebuild or ISO is needed.
 - **Update the source or rebuild a custom translation.** Run `git pull`, then `.\update.cmd` in the original build environment.
 
 Original game data, settings and ordinary saves are kept. All languages share ordinary saves in **`save/UDATA`**; back up the **`save`** folder or open it with **Config → Save folder**. Old saves are copied automatically on first use, with originals retained. Chinese-enabled installations also receive Chinese runtime text updates; Japanese-only installations do not. [Update details](docs/BUILDING.md#compiled-program-updates).

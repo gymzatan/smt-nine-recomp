@@ -25,7 +25,7 @@ Config 提供 Auto、Vulkan、OpenGL、D3D12 和 D3D11。Auto 在初始化失败
 
 ### 更新
 
-- **更新游戏程序（含已导入的英文版）**。先在游戏内普通存档，关闭游戏和 Config。将 [Updater.exe](https://github.com/gymzatan/smt-nine-recomp/releases/latest/download/Updater.exe) 放到游戏根目录的 `smt9_recomp.exe` 旁。如果原更新器只提示日文／中文，替换一次即可。打开后点击**立即更新**。已导入英文 RC3 的目录会显示**游戏本体和英文 RC3**。无需重新编译或导入 ISO。
+- **更新游戏程序（含已导入的英文版）**。先在游戏内普通存档，关闭游戏和 Config。打开游戏目录里的 **Updater.exe**，点击**立即更新**，更新器也会一并升级。如果已导入英文 RC3，但旧窗口只提示日文和中文，等更新完成后关闭窗口，重新打开 **Updater.exe**，确认显示**游戏本体和英文 RC3** 后再点一次**立即更新**。只有缺少更新器时才需单独下载 [Updater.exe](https://github.com/gymzatan/smt-nine-recomp/releases/latest/download/Updater.exe)，放到游戏根目录的 `smt9_recomp.exe` 旁。无需重新编译或导入 ISO。
 - **中文地点和来电计时**　源码更新会重新生成男女主的现实世界脚本。已编译的中文游玩目录请另从[发行页](https://github.com/gymzatan/smt-nine-recomp/releases/latest)下载 `NINE-Chinese-Timing.zip`，解压到游戏根目录后运行 `Apply-Chinese-Timing.cmd`。该修正保留原版来电演出间隔，独立于程序更新器。
 - **更新源码或重新编译其他译本**。在原构建环境运行 `git pull`，再执行 `.\update.cmd`。
 
